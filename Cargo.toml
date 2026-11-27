@@ -21,7 +21,6 @@ members = [
     "crates/gpui_util",
     "crates/gpui_web",
     "crates/gpui_wgpu",
-    "crates/gpui_windows",
     "crates/http_client",
     "crates/http_client_tls",
     "crates/path",
@@ -71,7 +70,6 @@ gpui_shared_string = { path = "crates/gpui_shared_string" }
 gpui_util = { path = "crates/gpui_util" }
 gpui_web = { path = "crates/gpui_web", default-features = false }
 gpui_wgpu = { path = "crates/gpui_wgpu" }
-gpui_windows = { path = "crates/gpui_windows", default-features = false }
 http_client = { path = "crates/http_client" }
 http_client_tls = { path = "crates/http_client_tls" }
 path = { path = "crates/path" }

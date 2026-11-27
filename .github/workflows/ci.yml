@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -60,10 +60,6 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo test -p gpui_macos fast::menu -- --nocapture
 
-      - name: Link GPUI Fast with GPUI Pre
-        if: runner.os == 'Windows'
-        run: cargo test -p gpui_perf --features fast,upstream --test windows_manifest_coexistence
-
       # Scroll layer tiles must match drawing directly, byte for byte, on
       # each renderer; these run on the runner's GPU.
       - name: Test scroll layers on Metal
@@ -73,10 +69,6 @@ jobs:
       - name: Test GPU-written dynamic textures on WGPU
         if: runner.os == 'macOS'
         run: cargo test -p gpui_wgpu --features test-support fast::dynamic_textures -- --nocapture
-
-      - name: Test scroll layers on Direct3D
-        if: runner.os == 'Windows'
-        run: cargo test -p gpui_windows --features test-support fast::layers -- --nocapture
 
       - name: Check gpui_perf
         run: cargo check -p gpui_perf --all-targets

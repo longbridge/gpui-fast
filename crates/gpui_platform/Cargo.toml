@@ -20,8 +20,8 @@ multithreaded = ["gpui_web/multithreaded"]
 bench-support = ["gpui/bench-support", "gpui_macos/bench-support", "gpui_wgpu/bench-support"]
 font-kit = ["gpui_macos/font-kit"]
 inspector = ["gpui/inspector"]
-test-support = ["gpui/test-support", "gpui_macos/test-support", "gpui_windows/test-support", "gpui_wgpu/test-support"]
-screen-capture = ["gpui/screen-capture", "gpui_macos/screen-capture", "gpui_windows/screen-capture", "gpui_linux/screen-capture"]
+test-support = ["gpui/test-support", "gpui_macos/test-support", "gpui_wgpu/test-support"]
+screen-capture = ["gpui/screen-capture", "gpui_macos/screen-capture", "gpui_linux/screen-capture"]
 runtime_shaders = ["gpui_macos/runtime_shaders", "gpui_ios/runtime_shaders"]
 wayland = ["gpui_linux/wayland"]
 x11 = ["gpui_linux/x11"]
@@ -65,10 +65,6 @@ gpui_macos.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 gpui_ios.workspace = true
-
-[target.'cfg(target_os = "windows")'.dependencies]
-gpui_windows.workspace = true
-gpui = { workspace = true, features = ["windows-manifest"] }
 
 [target.'cfg(all(any(target_os = "linux", target_os = "freebsd"), not(target_env = "ohos")))'.dependencies]
 gpui_linux.workspace = true

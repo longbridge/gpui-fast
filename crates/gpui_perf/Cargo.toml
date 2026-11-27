@@ -18,10 +18,6 @@ name = "gpui_perf"
 path = "src/main.rs"
 
 [[example]]
-name = "windows_idle_frames"
-required-features = ["fast"]
-
-[[example]]
 name = "content_mask"
 required-features = ["fast"]
 
@@ -36,10 +32,6 @@ required-features = ["fast"]
 [[example]]
 name = "linux_webview"
 required-features = ["fast"]
-
-[[test]]
-name = "windows_manifest_coexistence"
-required-features = ["fast", "upstream"]
 
 [features]
 default = ["fast"]

@@ -25,7 +25,6 @@ tracked = [
     "crates/gpui_util",
     "crates/gpui_web",
     "crates/gpui_wgpu",
-    "crates/gpui_windows",
     "crates/http_client",
     "crates/http_client_tls",
     "crates/path",

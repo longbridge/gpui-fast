@@ -63,10 +63,6 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     cfg_select! {
         target_os = "ios" => gpui_ios::current_platform(headless),
         target_os = "macos" => Rc::new(gpui_macos::MacPlatform::new(headless)),
-        target_os = "windows" => Rc::new(
-            gpui_windows::WindowsPlatform::new(headless)
-                .expect("failed to initialize Windows platform"),
-        ),
         all(
             any(target_os = "linux", target_os = "freebsd"),
             not(target_env = "ohos")
