@@ -641,7 +641,8 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
   float alpha;
   if (shadow.blur_radius == 0.) {
     float distance = quad_sdf(input.position.xy, shadow.shape_bounds,
-                              shadow.shape_corner_radii, 0.0);
+                              shadow.shape_corner_radii,
+                              shadow.shape_corner_smoothing);
     alpha = saturate(0.5 - distance);
   } else {
     float2 origin = float2(shadow.shape_bounds.origin.x, shadow.shape_bounds.origin.y);

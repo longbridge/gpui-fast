@@ -138,9 +138,9 @@ pub(crate) fn active(window: &Window, cx: &App) -> bool {
 /// Filtered layers, backdrops and custom shaders are drawn only by the renderers' own pass
 /// loops, which composite no layer tiles. A window whose last frame held any of them draws
 /// without layers. ponytail: decided from the last frame, so the frame a filter first appears
-/// in still composites its layers and draws the filter plainly; teach the pass loops to
-/// composite tiles if that frame matters.
-fn draws_filters(scene: &crate::Scene) -> bool {
+/// in still composites its layers and draws the filter plainly, and `Window::draw` asks for
+/// the next frame at once; teach the pass loops to composite tiles if that frame matters.
+pub(crate) fn draws_filters(scene: &crate::Scene) -> bool {
     !scene.effects.is_empty() || !scene.backdrops.is_empty() || !scene.shaders.is_empty()
 }
 

@@ -73,14 +73,17 @@ fn least_common_multiple(left: u64, right: u64) -> u64 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+/// The first 16 bytes are the layout custom shaders read as `GpuiShaderGlobals`
+/// (`crates/gpui/src/shader/prelude.wgsl`), which Metal's `CustomShaderGlobals` shares, so
+/// `viewport_size`, `premultiplied_alpha` and `pad` have to stay in front.
 pub(crate) struct GlobalParams {
     pub(crate) viewport_size: [f32; 2],
+    pub(crate) premultiplied_alpha: u32,
+    pub(crate) pad: u32,
     pub(crate) path_paint_base: u32,
     pub(crate) path_curve_base: u32,
     pub(crate) depth_scale: f32,
     pub(crate) quad_count: u32,
-    pub(crate) premultiplied_alpha: u32,
-    pub(crate) pad: u32,
 }
 
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -2872,6 +2875,26 @@ impl WgpuRendererCore {
             .retain(|texture_id, _| texture_ids.contains(texture_id));
 
         for texture_id in texture_ids {
+            // A dynamic texture's id never reaches the atlas. ponytail: rebuilt every frame like
+            // the fast path's `polychrome_bind_group`, since its view can change under one id.
+            if let Some(id) = gpui::DynamicTextureId::from_atlas_texture_id(texture_id) {
+                let Some(view) = self.fast_dynamic_textures.view(id) else {
+                    self.resources_mut()
+                        .atlas_texture_bind_groups
+                        .remove(&texture_id);
+                    continue;
+                };
+                let bind_group =
+                    self.create_texture_bind_group("dynamic_texture_bind_group", &view);
+                self.resources_mut().atlas_texture_bind_groups.insert(
+                    texture_id,
+                    CachedTextureBindGroup {
+                        texture_generation: 0,
+                        bind_group,
+                    },
+                );
+                continue;
+            }
             let Some(texture_info) = self.atlas.get_texture_info(texture_id) else {
                 self.resources_mut()
                     .atlas_texture_bind_groups

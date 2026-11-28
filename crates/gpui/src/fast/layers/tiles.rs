@@ -258,6 +258,7 @@ fn hash_primitive(primitive: &Primitive, tile: &Bounds<ScaledPixels>, hasher: &m
             hash_hsla(&shadow.color, hasher);
             hash_bounds(&shadow.shape_bounds, hasher);
             hash_corners(&shadow.shape_corner_radii, hasher);
+            hash_f32(shadow.shape_corner_smoothing, hasher);
             hasher.write_u8(shadow.inset.as_bool() as u8);
         }
         Primitive::Quad(quad) => {
@@ -268,6 +269,7 @@ fn hash_primitive(primitive: &Primitive, tile: &Bounds<ScaledPixels>, hasher: &m
             hash_background(&quad.background, hasher);
             hash_hsla(&quad.border_color, hasher);
             hash_corners(&quad.corner_radii, hasher);
+            hash_f32(quad.corner_smoothing, hasher);
             hash_edges(&quad.border_widths, hasher);
         }
         Primitive::Path(path) => {

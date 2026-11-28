@@ -23,7 +23,7 @@ pub type DrawOrder = u32;
 pub type SpanId = u64;
 
 /// Where a named span sits among a scene's paint operations, with the bounds it was given.
-struct PaintSpan {
+pub(crate) struct PaintSpan {
     operations: Range<usize>,
     bounds: Bounds<Pixels>,
 }
@@ -66,7 +66,7 @@ pub struct Scene {
     pub(crate) primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<usize>,
     pending_layers: VecDeque<Layer>,
-    spans: FxHashMap<SpanId, PaintSpan>,
+    pub(crate) spans: FxHashMap<SpanId, PaintSpan>,
     span_stack: Vec<(SpanId, usize, Bounds<Pixels>)>,
     pub shadows: Vec<Shadow>,
     pub backdrops: Vec<Backdrop>,
@@ -81,7 +81,7 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
-    animations: Vec<SpriteAnimation>,
+    pub(crate) animations: Vec<SpriteAnimation>,
     pub(crate) sort_scratch: crate::fast::scene::SortScratch,
     pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
     pub(crate) fast_quad_pieces: Option<smallvec::SmallVec<[Quad; 5]>>,
@@ -1246,7 +1246,12 @@ impl Primitive {
             Primitive::Shader(shader) => shader.opacity *= fade,
             Primitive::Path(path) => path.paint.color = path.paint.color.opacity(fade),
             Primitive::Underline(underline) => underline.color = underline.color.opacity(fade),
-            Primitive::MonochromeSprite(sprite) => sprite.color = sprite.color.opacity(fade),
+            Primitive::MonochromeSprite(sprite) => {
+                sprite.color = sprite.color.opacity(fade);
+                // Its animation id indexes the scene it came from; kept, it would take over
+                // another sprite's animation in this one. It keeps the pose it was painted in.
+                sprite.animation = SpriteAnimationId::NONE;
+            }
             Primitive::SubpixelSprite(sprite) => sprite.color = sprite.color.opacity(fade),
             Primitive::PolychromeSprite(sprite) => sprite.opacity *= fade,
             Primitive::Surface(_) | Primitive::NativeView(_) => {}
@@ -2254,6 +2259,54 @@ mod tests {
     fn batch_labels(scene: &mut Scene) -> Vec<String> {
         scene.finish();
         scene.batches().map(|batch| batch.label()).collect()
+    }
+
+    #[test]
+    fn a_replayed_sprite_leaves_the_animations_of_the_scene_it_lands_in_alone() {
+        let sprite = |color: Hsla| MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: crate::AtlasTile {
+                texture_id: crate::AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Monochrome,
+                },
+                tile_id: crate::TileId(0),
+                padding: 0,
+                bounds: Bounds {
+                    origin: point(crate::DevicePixels(0), crate::DevicePixels(0)),
+                    size: size(crate::DevicePixels(1), crate::DevicePixels(1)),
+                },
+            },
+            bounds: square(0.),
+            content_mask: ContentMask { bounds: square(0.) },
+            color,
+            transformation: TransformationMatrix::unit(),
+        };
+        let animation = || {
+            SpriteAnimation::new(
+                crate::TimedTransformation::new(std::time::Duration::from_secs(1)),
+                Point::default(),
+                1.,
+            )
+        };
+        let live = crate::hsla(0.1, 1., 0.5, 1.);
+
+        let mut prev_scene = Scene::default();
+        prev_scene.push_span(1, Bounds::default());
+        prev_scene.insert_animated_sprite(sprite(crate::hsla(0.6, 1., 0.5, 1.)), animation());
+        prev_scene.pop_span();
+        prev_scene.finish();
+
+        // The fading sprite covers the live one, so it is drawn after it.
+        let mut scene = Scene::default();
+        scene.insert_animated_sprite(sprite(live), animation());
+        assert!(scene.replay_span(1, &prev_scene, 0.5));
+        scene.finish();
+
+        assert_eq!(scene.monochrome_sprites.len(), 2);
+        let animated = scene.animations[0].sprite_index;
+        assert_eq!(scene.monochrome_sprites[animated].color, live);
     }
 
     #[test]

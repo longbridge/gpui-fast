@@ -4096,6 +4096,14 @@ impl Window {
         if self.focus != focus_before_listeners {
             self.refresh();
         }
+        // Scroll layers were chosen from the previous frame, so a filter, backdrop or custom
+        // shader that first appeared in this one was drawn plainly on the tile path. Draw again
+        // now that `fast::layers::active` sees it, or a static frame keeps the unfiltered image.
+        if !self.rendered_frame.scene.layers.frames.is_empty()
+            && crate::fast::layers::draws_filters(&self.rendered_frame.scene)
+        {
+            self.refresh();
+        }
         self.needs_present.set(true);
 
         #[cfg(feature = "profiler")]
@@ -5364,8 +5372,17 @@ impl Window {
         let sin = size.width.0 / diagonal;
 
         // A corner's inner border edge is a quarter ellipse around the
-        // corner's center, with the border widths taken off its radius.
+        // corner's center, with the border widths taken off its radius. The
+        // shaders inset a smoothed corner's inner edge by the wider of its two
+        // borders on both axes, so the interior here does the same.
+        let smoothed = quad.corner_smoothing > 0.0;
         let corner_inset = |radius: ScaledPixels, width_x: ScaledPixels, width_y: ScaledPixels| {
+            let (width_x, width_y) = if smoothed {
+                let width = width_x.max(width_y);
+                (width, width)
+            } else {
+                (width_x, width_y)
+            };
             point(
                 width_x.max(radius - (radius - width_x) * cos),
                 width_y.max(radius - (radius - width_y) * sin),

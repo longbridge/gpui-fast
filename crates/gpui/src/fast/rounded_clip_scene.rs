@@ -178,6 +178,12 @@ pub(crate) fn compile(scene: &mut Scene) {
     }
     compiled.fast_rounded_clip.compiled = true;
     compiled.sort_scratch = mem::take(&mut scene.sort_scratch);
+    // The original spans index `operations`, which the compiled scene keeps; its own index the
+    // root's shorter stream and miss every span inside a clip. The animations go along, and
+    // `Scene::finish` points them at the root's sprites. ponytail: an animated sprite inside a
+    // clip lands in a clip's scene and stays still; move animations per clip scene if that shows.
+    compiled.spans = mem::take(&mut scene.spans);
+    compiled.animations = mem::take(&mut scene.animations);
     *scene = compiled;
 }
 
