@@ -192,10 +192,12 @@ fn note_piece(
 /// Where along `line`, unwrapped, the index `LineLayout::index_for_x` finds
 /// changes, and the index from there on: the x of each glyph, in order, with
 /// the index of the last glyph, in the order the runs hold them, at or before
-/// it. Before the first, it finds 0. Taking the glyphs by x rather than in
-/// the runs' order finds the same for text running right to left or in both
-/// directions.
+/// it. Before the first, it finds 0. Text that does not read left to right
+/// finds the cluster under x instead.
 fn index_steps(line: &WrappedLineLayout) -> Vec<(Pixels, usize)> {
+    if !line.unwrapped_layout.reads_left_to_right() {
+        return line.unwrapped_layout.bidi_index_steps();
+    }
     let mut glyphs: Vec<_> = line
         .unwrapped_layout
         .runs

@@ -581,7 +581,7 @@ fn add_content(
         border_color: Hsla::from(rgba(0x222222ff)),
         corner_radii: Corners::all(ScaledPixels(12.)),
         border_widths: Edges::all(ScaledPixels(3.)),
-        ..Default::default()
+        ..quad(Bounds::default(), Hsla::default())
     });
     // The shadow's tail crosses the tile edge its bounds stop short of.
     scene.insert_primitive(Shadow {
@@ -594,7 +594,7 @@ fn add_content(
         shape_bounds: at(380., 420., 120., 70.),
         shape_corner_radii: Corners::all(ScaledPixels(6.)),
         inset: false.into(),
-        pad: 0,
+        shape_corner_smoothing: 0.,
     });
     scene.insert_primitive(Quad {
         bounds: at(600., 600., 300., 200.),
@@ -605,7 +605,7 @@ fn add_content(
             linear_color_stop(rgba(0x0000ffff), 1.),
         ),
         corner_radii: Corners::all(ScaledPixels(20.)),
-        ..Default::default()
+        ..quad(Bounds::default(), Hsla::default())
     });
     scene.insert_primitive(Underline {
         order: 0,
@@ -621,7 +621,7 @@ fn add_content(
         bounds: at(700., 200., 200., 200.),
         content_mask: mask(at(490., 250., 300., 100.)),
         background: Hsla::from(rgba(0x44aa44ff)).into(),
-        ..Default::default()
+        ..quad(Bounds::default(), Hsla::default())
     });
 
     if paths == Paths::With {
@@ -721,7 +721,7 @@ fn add_covered_paths(
         border_color: Hsla::from(rgba(0x222222ff)),
         corner_radii: Corners::all(ScaledPixels(9.)),
         border_widths: Edges::all(ScaledPixels(1.)),
-        ..Default::default()
+        ..quad(Bounds::default(), Hsla::default())
     });
     scene.insert_primitive(MonochromeSprite {
         order: 0,
@@ -822,7 +822,13 @@ pub(super) fn quad(bounds: Bounds<ScaledPixels>, color: Hsla) -> Quad {
         bounds,
         content_mask: no_mask(),
         background: color.into(),
-        ..Default::default()
+        border_style: Default::default(),
+        border_color: Hsla::default(),
+        corner_radii: Corners::default(),
+        border_widths: Edges::default(),
+        order: 0,
+        corner_smoothing: 0.,
+        pad: 0,
     }
 }
 
@@ -972,7 +978,6 @@ impl Harness {
     ) -> Vec<u8> {
         let (width, height) = (size.width.0 as u32, size.height.0 as u32);
         self.write_globals(width, height);
-        self.atlas.before_frame();
 
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("harness_target"),

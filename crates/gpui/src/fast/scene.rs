@@ -4,8 +4,8 @@
 //! the bounds tree replays.
 
 use crate::{
-    DrawOrder, MonochromeSprite, PaintSurface, PaintedPath, PolychromeSprite, Quad, Scene, Shadow,
-    SubpixelSprite, Underline,
+    Backdrop, DrawOrder, MonochromeSprite, PaintSurface, PaintedPath, PolychromeSprite, Quad,
+    Scene, Shadow, SubpixelSprite, Underline,
 };
 use std::mem;
 
@@ -15,6 +15,7 @@ use std::mem;
 pub(crate) struct SortScratch {
     permutation: Permutation,
     shadows: Vec<Shadow>,
+    backdrops: Vec<Backdrop>,
     quads: Vec<Quad>,
     paths: Vec<PaintedPath>,
     underlines: Vec<Underline>,
@@ -187,6 +188,11 @@ impl Scene {
                     lines.push(format!("rounded clip {clip:?}"))
                 }
                 crate::PaintOperation::Primitive(..) => {}
+                crate::PaintOperation::StartFilter(bounds, _, _, filter) => {
+                    lines.push(format!("filter {bounds:?} {filter:?}"))
+                }
+                crate::PaintOperation::EndFilter => lines.push("end filter".into()),
+                crate::PaintOperation::StartSpan(..) | crate::PaintOperation::EndSpan => {}
             }
         }
         lines.extend(self.shadows.iter().map(|shadow| format!("{shadow:?}")));
@@ -258,6 +264,7 @@ pub(crate) fn sort_in_drawing_order(scene: &mut Scene) {
         };
     }
     sort!(shadows, |shadow: &Shadow| shadow.order);
+    sort!(backdrops, |backdrop: &Backdrop| backdrop.order);
     sort!(quads, |quad: &Quad| quad.order);
     sort!(paths, |path: &PaintedPath| path.order);
     sort!(underlines, |underline: &Underline| underline.order);
@@ -265,6 +272,9 @@ pub(crate) fn sort_in_drawing_order(scene: &mut Scene) {
     sort_sprites!(subpixel_sprites);
     sort_sprites!(polychrome_sprites);
     sort!(surfaces, |surface: &PaintSurface| surface.order);
+    scene
+        .shaders
+        .sort_by_key(|shader| (shader.order, shader.shader));
 }
 
 #[cfg(test)]
@@ -523,7 +533,9 @@ pub(crate) fn set_draw_order(primitive: &mut crate::scene::Primitive, order: Dra
     use crate::scene::Primitive;
     match primitive {
         Primitive::Shadow(p) => p.order = order,
+        Primitive::Backdrop(p) => p.order = order,
         Primitive::Quad(p) => p.order = order,
+        Primitive::Shader(p) => p.order = order,
         Primitive::Path(p) => p.order = order,
         Primitive::Underline(p) => p.order = order,
         Primitive::MonochromeSprite(p) => p.order = order,
@@ -685,7 +697,13 @@ pub(crate) fn replay_flat_layer(
                 end = Some(index);
                 break;
             }
-            PaintOperation::StartLayer(_) | PaintOperation::FastRoundedClip(_) => return None,
+            // Filters and spans keep their own bookkeeping: the general path handles them.
+            PaintOperation::StartLayer(_)
+            | PaintOperation::FastRoundedClip(_)
+            | PaintOperation::StartFilter(..)
+            | PaintOperation::EndFilter
+            | PaintOperation::StartSpan(..)
+            | PaintOperation::EndSpan => return None,
         }
     }
     let end = end?;

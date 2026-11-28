@@ -1476,9 +1476,14 @@ mod tests {
         run_task_to_completion(&foreground_executor, task);
 
         let events = trace_scope.finish();
+        // Asked of this thread's journal: `frame_events` is process-wide, and
+        // tests drawing windows on other threads land in it.
         assert!(
-            events.frame_events.is_empty(),
-            "no window was involved, so no frame events should be recorded"
+            !events.foreground_events().any(|event| matches!(
+                event,
+                ForegroundEvent::Draw(_) | ForegroundEvent::Present(_)
+            )),
+            "no window was involved, so no frames should be journaled"
         );
 
         let report = BenchReport::default();

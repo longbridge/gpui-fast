@@ -53,7 +53,9 @@ fn clipped(primitive: &Primitive) -> Bounds<ScaledPixels> {
 fn clip_to(primitive: &mut Primitive, mask: &Bounds<ScaledPixels>) {
     let content_mask = match primitive {
         Primitive::Shadow(p) => &mut p.content_mask,
+        Primitive::Backdrop(p) => &mut p.content_mask,
         Primitive::Quad(p) => &mut p.content_mask,
+        Primitive::Shader(p) => &mut p.content_mask,
         Primitive::Path(p) => &mut p.paint.content_mask,
         Primitive::Underline(p) => &mut p.content_mask,
         Primitive::MonochromeSprite(p) => &mut p.content_mask,
@@ -92,6 +94,11 @@ fn expand_layer(
             PaintOperation::FastRoundedClip(clip) => {
                 crate::fast::rounded_clip::record(&mut scratch, clip.translated(translation))
             }
+            // A frame holding filters is drawn without tiles, so its layers are never verified.
+            PaintOperation::StartFilter(..)
+            | PaintOperation::EndFilter
+            | PaintOperation::StartSpan(..)
+            | PaintOperation::EndSpan => {}
         }
     }
     scratch.finish();
@@ -219,6 +226,8 @@ fn describe(primitive: &Primitive) -> String {
         ),
         Primitive::Surface(p) => format!("surface {:?} {:?}", p.bounds, p.content_mask),
         Primitive::NativeView(p) => format!("native view {:?} {:?}", p.bounds, p.content_mask),
+        Primitive::Backdrop(p) => format!("backdrop {:?} {:?}", p.bounds, p.content_mask),
+        Primitive::Shader(p) => format!("shader {:?} {:?}", p.bounds, p.content_mask),
     }
 }
 

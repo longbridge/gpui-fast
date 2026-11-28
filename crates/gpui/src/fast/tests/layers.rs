@@ -211,7 +211,7 @@ fn content_in_parts_draws_each_tile_as_one_scene_does() {
                         shape_bounds: sp(100., y + 150., 300., 40.),
                         shape_corner_radii: Default::default(),
                         inset: false.into(),
-                        pad: 0,
+                        shape_corner_smoothing: 0.,
                     }
                     .into(),
                 ));
@@ -229,6 +229,7 @@ fn content_in_parts_draws_each_tile_as_one_scene_does() {
             PaintOperation::FastRoundedClip(clip) => {
                 crate::fast::rounded_clip::record(&mut whole, *clip)
             }
+            _ => unreachable!("these rows paint no filters or spans"),
         }
     }
     whole.finish();
@@ -244,6 +245,7 @@ fn content_in_parts_draws_each_tile_as_one_scene_does() {
                 PaintOperation::StartLayer(bounds) => PaintOperation::StartLayer(*bounds),
                 PaintOperation::EndLayer => PaintOperation::EndLayer,
                 PaintOperation::FastRoundedClip(clip) => PaintOperation::FastRoundedClip(*clip),
+                _ => unreachable!("these rows paint no filters or spans"),
             })
             .collect();
         LayerPart {
@@ -300,7 +302,7 @@ fn translation_moves_every_position_a_primitive_carries() {
         shape_bounds: sp(5., 6., 7., 8.),
         shape_corner_radii: Default::default(),
         inset: false.into(),
-        pad: 0,
+        shape_corner_smoothing: 0.,
     };
     let Primitive::Shadow(moved) = translate(shadow.into()) else {
         unreachable!()
@@ -1655,7 +1657,7 @@ mod footprints {
             shape_bounds: sp(400., 100., 100., 100.),
             shape_corner_radii: Default::default(),
             inset: false.into(),
-            pad: 0,
+            shape_corner_smoothing: 0.,
         }
     }
 

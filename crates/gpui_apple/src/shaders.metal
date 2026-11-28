@@ -37,8 +37,10 @@ float dash_alpha(float t, float period, float length, float dash_velocity,
 float quarter_ellipse_sdf(float2 point, float2 radii);
 float pick_corner_radius(float2 center_to_point, Corners_ScaledPixels corner_radii);
 float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
-               Corners_ScaledPixels corner_radii);
-float quad_sdf_impl(float2 center_to_point, float corner_radius);
+               Corners_ScaledPixels corner_radii, float corner_smoothing);
+float2 corner_shape(float radius, float smoothing, float2 half_size);
+float superellipse_sdf(float2 point, float radius, float exponent);
+float quad_sdf_impl(float2 center_to_point, float corner_radius, float corner_exponent);
 float4 over(float4 below, float4 above);
 float radians(float degrees);
 
@@ -63,17 +65,52 @@ struct QuadFragmentInput {
   PreparedBackground background;
 };
 
+// The device pixels `bounds` reach into: the bounds grown out to whole pixels, so an edge that
+// falls between pixels still draws the pixel it partly covers. Bounds on the pixel grid stay as
+// they are.
+Bounds_ScaledPixels pixel_cover(Bounds_ScaledPixels bounds) {
+  float2 origin = floor(float2(bounds.origin.x, bounds.origin.y));
+  float2 far_edge = ceil(float2(bounds.origin.x + bounds.size.width,
+                                bounds.origin.y + bounds.size.height));
+  Bounds_ScaledPixels cover = bounds;
+  cover.origin.x = origin.x;
+  cover.origin.y = origin.y;
+  cover.size.width = far_edge.x - origin.x;
+  cover.size.height = far_edge.y - origin.y;
+  return cover;
+}
+
+// How much of the pixel centred on `position` the bounds cover: 1 inside them, and the share
+// left where an edge falls through the pixel.
+float pixel_coverage(float2 position, Bounds_ScaledPixels bounds) {
+  float2 origin = float2(bounds.origin.x, bounds.origin.y);
+  float2 near_edge = max(position - 0.5, origin);
+  float2 far_edge =
+      min(position + 0.5, origin + float2(bounds.size.width, bounds.size.height));
+  float2 overlap = saturate(far_edge - near_edge);
+  return overlap.x * overlap.y;
+}
+
+// Whether every pixel the bounds reach into is fully covered by them.
+bool on_pixel_grid(Bounds_ScaledPixels bounds) {
+  Bounds_ScaledPixels cover = pixel_cover(bounds);
+  return cover.origin.x == bounds.origin.x && cover.origin.y == bounds.origin.y &&
+         cover.size.width == bounds.size.width &&
+         cover.size.height == bounds.size.height;
+}
+
 constant float4 CULLED_POSITION = float4(0., 0., 0., 1.);
 
 float quad_depth(uint quad_id, float depth_scale) {
   return saturate(float(quad_id + 1u) * depth_scale);
 }
 
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
+// Opaque rectangles are drawn by the opaque pass instead of the quad pass. One off the pixel
+// grid only partly covers its edge pixels, so it is left to the blended quad pass.
 bool is_opaque_rectangle(Quad quad) {
   return quad.background.tag == 0u && quad.background.solid.a >= 1.0 &&
          !has_rounded_corners(quad.corner_radii) &&
-         !has_border(quad.border_widths);
+         !has_border(quad.border_widths) && on_pixel_grid(quad.bounds);
 }
 
 vertex QuadFragmentInput quad_vertex(
@@ -91,13 +128,16 @@ vertex QuadFragmentInput quad_vertex(
   }
 
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
-  ClippedVertex clipped =
-      clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
+  // A quad off the pixel grid draws every pixel its edges fall through, and the fragment
+  // shader fades them by how much of each it covers.
+  ClippedVertex clipped = clip_to_mask(unit_vertex, pixel_cover(quad.bounds),
+                                       quad.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
   device_position.z = quad_depth(quad_id, *depth_scale);
   float4 border_color = hsla_to_rgba(quad.border_color);
-  bool simple = !is_shaped(quad) && quad.background.tag == 0u;
+  bool simple = !is_shaped(quad) && quad.background.tag == 0u &&
+                on_pixel_grid(quad.bounds);
   PreparedBackground background = prepare_background(quad.background);
 
   return QuadFragmentInput{
@@ -119,6 +159,15 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                                        quad.bounds, input.position.xy);
   bool unrounded = !has_rounded_corners(quad.corner_radii);
 
+  // A quad off the pixel grid partly covers the pixels its edges fall through. On the grid
+  // this is 1 for every pixel drawn.
+  float coverage = pixel_coverage(input.position.xy, quad.bounds);
+
+  // Fast path when the quad is not rounded and doesn't have any border
+  if (unrounded && !has_border(quad.border_widths)) {
+    return background * float4(1.0, 1.0, 1.0, coverage);
+  }
+
   float2 size = float2(quad.bounds.size.width, quad.bounds.size.height);
   float2 half_size = size / 2.0;
   float2 point = input.position.xy - float2(quad.bounds.origin.x, quad.bounds.origin.y);
@@ -128,8 +177,10 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   // minimum distance between the center of the pixel and the edge.
   const float antialias_threshold = 0.5;
 
-  // Radius of the nearest corner
-  float corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
+  // How far along the edges the nearest corner reaches, and the exponent of its curve
+  float2 corner = corner_shape(pick_corner_radius(center_to_point, quad.corner_radii),
+                               quad.corner_smoothing, half_size);
+  float corner_radius = corner.x;
 
   // Width of the nearest borders
   float2 border = float2(
@@ -176,11 +227,11 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
   // Fast path for points that must be part of the background
   if (is_within_inner_straight_border && !is_near_rounded_corner) {
-    return background;
+    return background * float4(1.0, 1.0, 1.0, coverage);
   }
 
   // Signed distance of the point to the outside edge of the quad's border
-  float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+  float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius, corner.y);
 
   // Approximate signed distance of the point to the inside edge of the quad's
   // border. It is negative outside this edge (within the border), and
@@ -198,9 +249,10 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   } else if (is_beyond_inner_straight_border) {
     // Fast path for points that must be outside the inner edge
     inner_sdf = -1.0;
-  } else if (reduced_border.x == reduced_border.y) {
-    // Fast path for circular inner edge.
-    inner_sdf = -(outer_sdf + reduced_border.x);
+  } else if (reduced_border.x == reduced_border.y || corner.y != 2.0) {
+    // Fast path for circular inner edge. A smoothed corner offsets its outer edge by the
+    // wider border, since its inner edge has no exact form either way.
+    inner_sdf = -(outer_sdf + max(reduced_border.x, reduced_border.y));
   } else {
     float2 ellipse_radii = max(float2(0.0), float2(corner_radius) - reduced_border);
     inner_sdf = quarter_ellipse_sdf(corner_center_to_point, ellipse_radii);
@@ -391,7 +443,9 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
     color = over(background, border_color);
   }
 
-  return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));
+  // The distance field knows nothing of how much of the pixel the quad covers, so a quad
+  // thinner than a pixel would come out stronger than the share of the pixel it fills.
+  return color * float4(1.0, 1.0, 1.0, min(coverage, saturate(antialias_threshold - outer_sdf)));
 }
 
 // Returns the dash velocity of a corner given the dash velocity of the two
@@ -587,7 +641,7 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
   float alpha;
   if (shadow.blur_radius == 0.) {
     float distance = quad_sdf(input.position.xy, shadow.shape_bounds,
-                              shadow.shape_corner_radii);
+                              shadow.shape_corner_radii, 0.0);
     alpha = saturate(0.5 - distance);
   } else {
     float2 origin = float2(shadow.shape_bounds.origin.x, shadow.shape_bounds.origin.y);
@@ -602,8 +656,10 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
     // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
     alpha = 1. - alpha;
+    // An inset shadow's bounds are the element's, whose corners the shape shares.
     float element_distance =
-        quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
+        quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii,
+                 shadow.shape_corner_smoothing);
     alpha *= saturate(0.5 - element_distance);
   }
 
@@ -762,7 +818,7 @@ fragment float4 polychrome_sprite_fragment(
     color.b = grayscale;
   }
   float distance =
-      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii, 0.0);
   color.a *= input.opacity * saturate(0.5 - distance);
   return color;
 }
@@ -1158,31 +1214,62 @@ float pick_corner_radius(float2 center_to_point, Corners_ScaledPixels corner_rad
 // Signed distance of the point to the quad's border - positive outside the
 // border, and negative inside.
 float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
-               Corners_ScaledPixels corner_radii) {
+               Corners_ScaledPixels corner_radii, float corner_smoothing) {
     float2 half_size = float2(bounds.size.width, bounds.size.height) / 2.0;
     float2 center = float2(bounds.origin.x, bounds.origin.y) + half_size;
     float2 center_to_point = point - center;
-    float corner_radius = pick_corner_radius(center_to_point, corner_radii);
+    float2 corner = corner_shape(pick_corner_radius(center_to_point, corner_radii),
+                                 corner_smoothing, half_size);
     float2 corner_to_point = fabs(center_to_point) - half_size;
-    float2 corner_center_to_point = corner_to_point + corner_radius;
-    return quad_sdf_impl(corner_center_to_point, corner_radius);
+    float2 corner_center_to_point = corner_to_point + corner.x;
+    return quad_sdf_impl(corner_center_to_point, corner.x, corner.y);
+}
+
+// How much further along each edge a fully smoothed corner starts than a round one, as a share
+// of its radius. The same as `SQUIRCLE_REACH` in gpui.
+constant float SQUIRCLE_REACH = 0.528665;
+
+// The shape of a corner of `radius` smoothed by `smoothing`: how far along each edge it starts,
+// and the exponent of the superellipse it follows, 2 for a circular arc. The exponent is picked
+// so that the corner crosses its diagonal where a round corner of `radius` would, which keeps
+// it the same size to the eye. A corner with no room to reach further stays round.
+float2 corner_shape(float radius, float smoothing, float2 half_size) {
+    if (smoothing <= 0.0 || radius <= 0.0) {
+        return float2(radius, 2.0);
+    }
+    float room = min(half_size.x, half_size.y);
+    float extent = max(radius, min(radius * (1.0 + SQUIRCLE_REACH * smoothing), room));
+    float inset = (1.0 - sqrt(0.5)) * radius / extent;
+    return float2(extent, -1.0 / log2(1.0 - inset));
+}
+
+// Signed distance from a point, measured from a corner's center, to a superellipse corner of
+// `radius` and `exponent`. The superellipse's norm divided by the length of its gradient is a
+// true distance near the curve, which is where antialiasing reads it.
+float superellipse_sdf(float2 point, float radius, float exponent) {
+    float2 component = fabs(point);
+    float norm = powr(powr(component.x, exponent) + powr(component.y, exponent), 1.0 / exponent);
+    if (norm <= 0.0) {
+        return -radius;
+    }
+    float slope = length(powr(component / norm, float2(exponent - 1.0)));
+    return (norm - radius) / slope;
 }
 
 // Implementation of quad signed distance field
-float quad_sdf_impl(float2 corner_center_to_point, float corner_radius) {
+float quad_sdf_impl(float2 corner_center_to_point, float corner_radius, float corner_exponent) {
     if (corner_radius == 0.0) {
         // Fast path for unrounded corners
         return max(corner_center_to_point.x, corner_center_to_point.y);
     } else {
-        // Signed distance of the point from a quad that is inset by corner_radius
-        // It is negative inside this quad, and positive outside
-        float signed_distance_to_inset_quad =
-            // 0 inside the inset quad, and positive outside
-            length(max(float2(0.0), corner_center_to_point)) +
-            // 0 outside the inset quad, and negative inside
-            min(0.0, max(corner_center_to_point.x, corner_center_to_point.y));
-
-        return signed_distance_to_inset_quad - corner_radius;
+        // 0 inside the quad inset by corner_radius, and positive outside
+        float2 outside = max(float2(0.0), corner_center_to_point);
+        // 0 outside the inset quad, and negative inside
+        float inside = min(0.0, max(corner_center_to_point.x, corner_center_to_point.y));
+        if (corner_exponent == 2.0) {
+            return length(outside) + inside - corner_radius;
+        }
+        return superellipse_sdf(outside, corner_radius, corner_exponent) + inside;
     }
 }
 
@@ -1352,4 +1439,209 @@ bool has_border(Edges_ScaledPixels border_widths) {
 
 bool is_shaped(Quad quad) {
   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
+}
+
+struct FilterVertexOutput {
+  float4 position [[position]];
+  float2 uv;
+};
+
+struct FilterFragmentInput {
+  float4 position [[position]];
+  float2 uv;
+};
+
+vertex FilterVertexOutput filter_vertex(uint unit_vertex_id [[vertex_id]]) {
+  float2 unit_vertex = float2(float(unit_vertex_id & 1u),
+                              0.5 * float(unit_vertex_id & 2u));
+  return FilterVertexOutput{
+      float4(unit_vertex.x * 2.0 - 1.0, 1.0 - unit_vertex.y * 2.0, 0.0, 1.0),
+      unit_vertex};
+}
+
+struct BackdropFragmentInput {
+  float4 position [[position]];
+  uint backdrop_id [[flat]];
+};
+
+vertex BackdropFragmentInput backdrop_vertex(
+    uint vertex_id [[vertex_id]], uint backdrop_id [[instance_id]],
+    constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  Backdrop backdrop = backdrops[backdrop_id];
+  ClippedVertex clipped = clip_to_mask(unit_vertex, backdrop.bounds,
+                                       backdrop.content_mask.bounds);
+  return BackdropFragmentInput{
+      to_device_position_impl(clipped.position, viewport_size), backdrop_id};
+}
+
+// A backdrop replaces what it covers with the blurred copy of it rather than laying that copy
+// over it: `dst = mix(dst, blurred, k)`, k being the coverage times the instance's opacity.
+// Over an opaque frame the two are one picture, since a copy of alpha one hides whatever it
+// covers; over a see-through window they are not, and laying it over left `a + a(1 - a)`
+// where the window asked for `a`. The mix is two draws over one instance buffer:
+// `backdrop_punch_fragment` for `dst *= (1 - k)`, then this one, added on top.
+fragment float4 backdrop_fragment(
+    BackdropFragmentInput input [[stage_in]],
+    constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(FilterInputIndex_ViewportSize)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  Backdrop backdrop = backdrops[input.backdrop_id];
+  float2 position = input.position.xy;
+  float2 extent = float2(float(viewport_size->width), float(viewport_size->height));
+  float4 sampled = source.sample(source_sampler, position / extent);
+  float distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
+  float coverage = saturate(0.5 - distance);
+
+  return sampled * coverage * backdrop.opacity;
+}
+
+// The hole the blurred copy lands in: alpha alone, blended so what it covers keeps `1 - k` of
+// itself, colour and alpha together.
+fragment float4 backdrop_punch_fragment(
+    BackdropFragmentInput input [[stage_in]],
+    constant Backdrop *backdrops [[buffer(FilterInputIndex_Backdrops)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(FilterInputIndex_ViewportSize)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  Backdrop backdrop = backdrops[input.backdrop_id];
+  float2 position = input.position.xy;
+  float distance = quad_sdf(position, backdrop.bounds, backdrop.corner_radii, backdrop.corner_smoothing);
+  float coverage = saturate(0.5 - distance);
+
+  return float4(0.0, 0.0, 0.0, coverage * backdrop.opacity);
+}
+
+// A narrow blur runs `gaussian_fragment` across and then down at full resolution, with `radius`
+// as its standard deviation. It pairs neighbouring taps into one bilinear fetch placed between
+// them by their weights, which halves the fetches, and relies on sampling a texture of the same
+// size as the target, so every pair lands between two texel centres along the axis.
+fragment float4 gaussian_fragment(
+    FilterFragmentInput input [[stage_in]],
+    constant BlurParams *params [[buffer(FilterInputIndex_Params)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float2 texel = float2(params->direction[0], params->direction[1]) /
+                 float2(source.get_width(), source.get_height());
+  float sigma = max(params->radius, 0.0001);
+  float reach = min(ceil(sigma * 3.0), 24.0);
+  float spread = 2.0 * sigma * sigma;
+
+  float4 total = source.sample(source_sampler, input.uv);
+  float weight = 1.0;
+  for (float inner = 1.0; inner <= reach; inner += 2.0) {
+    float outer = inner + 1.0;
+    float inner_weight = exp(-inner * inner / spread);
+    float outer_weight = outer <= reach ? exp(-outer * outer / spread) : 0.0;
+    float pair = inner_weight + outer_weight;
+    float2 at = texel * ((inner * inner_weight + outer * outer_weight) / pair);
+    total += pair * source.sample(source_sampler, input.uv + at);
+    total += pair * source.sample(source_sampler, input.uv - at);
+    weight += pair * 2.0;
+  }
+
+  return total / weight;
+}
+
+// A dual Kawase blur: `kawase_down_fragment` halves the image with five taps and
+// `kawase_up_fragment` grows it back with eight. The down pass takes the offset in half texels
+// of what it reads and the up pass in quarter texels, which keeps its ring of taps from going
+// hollow.
+fragment float4 kawase_down_fragment(
+    FilterFragmentInput input [[stage_in]],
+    constant BlurParams *params [[buffer(FilterInputIndex_Params)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float2 half_step =
+      0.5 * params->radius / float2(source.get_width(), source.get_height());
+  float2 flipped = float2(half_step.x, -half_step.y);
+
+  float4 total = source.sample(source_sampler, input.uv) * 4.0;
+  total += source.sample(source_sampler, input.uv - half_step);
+  total += source.sample(source_sampler, input.uv + half_step);
+  total += source.sample(source_sampler, input.uv - flipped);
+  total += source.sample(source_sampler, input.uv + flipped);
+  return total / 8.0;
+}
+
+fragment float4 kawase_up_fragment(
+    FilterFragmentInput input [[stage_in]],
+    constant BlurParams *params [[buffer(FilterInputIndex_Params)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float2 half_step =
+      0.25 * params->radius / float2(source.get_width(), source.get_height());
+  float2 flipped = float2(half_step.x, -half_step.y);
+  float2 across = float2(half_step.x * 2.0, 0.0);
+  float2 down = float2(0.0, half_step.y * 2.0);
+
+  float4 total = source.sample(source_sampler, input.uv + across);
+  total += source.sample(source_sampler, input.uv - across);
+  total += source.sample(source_sampler, input.uv + down);
+  total += source.sample(source_sampler, input.uv - down);
+  total += source.sample(source_sampler, input.uv + half_step) * 2.0;
+  total += source.sample(source_sampler, input.uv - half_step) * 2.0;
+  total += source.sample(source_sampler, input.uv + flipped) * 2.0;
+  total += source.sample(source_sampler, input.uv - flipped) * 2.0;
+  return total / 12.0;
+}
+
+fragment float4 blit_fragment(
+    FilterFragmentInput input [[stage_in]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  return source.sample(source_sampler, input.uv);
+}
+
+fragment float4 mask_fragment(
+    FilterFragmentInput input [[stage_in]],
+    constant MaskParams *params [[buffer(FilterInputIndex_Params)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(FilterInputIndex_ViewportSize)]],
+    texture2d<float> source [[texture(FilterInputIndex_Source)]]) {
+  constexpr sampler source_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  float2 extent = float2(float(viewport_size->width), float(viewport_size->height));
+  float2 destination_point = input.position.xy;
+  float2 origin = float2(params->transform_origin[0], params->transform_origin[1]);
+  float2 translation = float2(params->translation[0], params->translation[1]);
+  float2 source_point = origin + (destination_point - translation - origin) / params->scale;
+  float2 source_origin = float2(params->source_bounds.origin.x,
+                                params->source_bounds.origin.y);
+  float2 source_end = source_origin + float2(params->source_bounds.size.width,
+                                              params->source_bounds.size.height);
+  if (any(source_point < source_origin) || any(source_point >= source_end) ||
+      any(source_point < float2(0.0)) || any(source_point >= extent)) {
+    return float4(0.0);
+  }
+
+  float top = source_point.y - params->fade_bounds.origin.y;
+  float bottom = params->fade_bounds.origin.y + params->fade_bounds.size.height - source_point.y;
+
+  float coverage = 1.0;
+  if (params->fade_top > 0.0) {
+    coverage = min(coverage, smoothstep(0.0, params->fade_top, top));
+  }
+  if (params->fade_bottom > 0.0) {
+    coverage = min(coverage, smoothstep(0.0, params->fade_bottom, bottom));
+  }
+  if (params->fade_left > 0.0) {
+    float left = source_point.x - params->fade_bounds.origin.x;
+    coverage = min(coverage, smoothstep(0.0, params->fade_left, left));
+  }
+  if (params->fade_right > 0.0) {
+    float right = params->fade_bounds.origin.x + params->fade_bounds.size.width - source_point.x;
+    coverage = min(coverage, smoothstep(0.0, params->fade_right, right));
+  }
+
+  return source.sample(source_sampler, source_point / extent) * coverage;
 }

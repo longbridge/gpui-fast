@@ -224,7 +224,7 @@ fn test_copy_nodes_matches_copying_one_by_one() {
             None,
             focus,
         );
-        let a = copy_nodes(&mut actual, &mut actual_source, range.clone(), None, focus);
+        let a = copy_nodes(&mut actual, &mut actual_source, range, None, focus);
         assert_eq!(e, a, "seed {seed}: contains focus");
         assert_same(&expected, &actual, &format!("seed {seed}, whole"));
 

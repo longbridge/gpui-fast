@@ -18,6 +18,9 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        // A frame with layers stays here even when it holds filters, which then draw plainly:
+        // the general path composites no tiles. `fast::layers::active` keeps the next frame off
+        // layers.
         if scene.layers.frames.is_empty() {
             return self.draw_primitives_to_texture(
                 scene,
@@ -214,6 +217,16 @@ impl MetalRenderer {
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, command_encoder)
                 }
+                PrimitiveBatch::Shaders { shader, range } => self.draw_shader_batch(
+                    shader,
+                    range,
+                    instance_bindings,
+                    viewport_size,
+                    depth_scale,
+                    command_encoder,
+                ),
+                // Filters need the offscreen passes of `draw_primitives_to_texture`.
+                PrimitiveBatch::Backdrops(_) => {}
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }

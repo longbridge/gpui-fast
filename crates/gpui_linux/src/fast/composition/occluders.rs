@@ -166,7 +166,7 @@ mod tests {
             shape_bounds: scaled(500., 500., 100., 100.),
             shape_corner_radii: Default::default(),
             inset: false.into(),
-            pad: 0,
+            shape_corner_smoothing: 0.,
         });
         scene.insert_primitive(quad(scaled(10., 10., 100., 50.), everything));
         scene.insert_primitive(quad(scaled(20.5, 20.5, 10., 10.), everything));

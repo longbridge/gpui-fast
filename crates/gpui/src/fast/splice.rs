@@ -876,7 +876,7 @@ impl Window {
             gap.prepainted = Some((node, prepaint));
             self.leave_gap(inherited);
 
-            cursor = gap_range.end.clone();
+            cursor = gap_range.end;
             next_record = gap.record + gap_nested + 1;
         }
         let segment = gaps.len();
@@ -1097,7 +1097,7 @@ impl Window {
                 self.element_id_stack.pop();
             }
             self.leave_gap(inherited);
-            cursor = gap_range.end.clone();
+            cursor = gap_range.end;
         }
         segments.push((cursor.clone(), self.paint_index()));
         self.reuse_paint(cursor..paint_range.end);

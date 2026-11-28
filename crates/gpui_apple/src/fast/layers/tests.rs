@@ -745,7 +745,7 @@ fn add_content(
         shape_bounds: at(380., 420., 120., 70.),
         shape_corner_radii: Corners::all(ScaledPixels(6.)),
         inset: false.into(),
-        pad: 0,
+        shape_corner_smoothing: 0.,
     });
     scene.insert_primitive(Quad {
         bounds: at(600., 600., 300., 200.),

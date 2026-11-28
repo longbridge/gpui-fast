@@ -235,7 +235,19 @@ pub(crate) fn record_frame(
     size: gpui::Size<gpui::DevicePixels>,
     clear_color: wgpu::Color,
 ) -> Result<Option<wgpu::SubmissionIndex>> {
+    if !can_record(scene) {
+        return Ok(None);
+    }
     record_into(renderer, scene, frame_view, size, clear_color).map(Some)
+}
+
+/// Whether this recorder can draw `scene`. Filtered layers, backdrops and custom shaders are
+/// drawn only by the renderer's own pass loop, so a scene holding any of them is left to it,
+/// unless it composites layers, which only this recorder can: those then draw plainly for the
+/// frame, and `gpui::fast::layers::active` keeps the next one off layers.
+pub(crate) fn can_record(scene: &Scene) -> bool {
+    !scene.layers.frames.is_empty()
+        || (scene.effects.is_empty() && scene.backdrops.is_empty() && scene.shaders.is_empty())
 }
 
 /// Records `scene` into `frame_view`, of `size`, cleared to `clear` first, and
@@ -863,6 +875,8 @@ pub(crate) fn draw_scene(
             StepKind::Batch(batch) => batch,
         };
         match batch {
+            // Only reached in a frame with layers (see `can_record`): drawn plainly, skipped here.
+            PrimitiveBatch::Backdrops(_) | PrimitiveBatch::Shaders { .. } => {}
             PrimitiveBatch::Quads(range) => draw_batch(
                 &mut pass,
                 &mut bound,
