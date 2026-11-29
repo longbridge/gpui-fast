@@ -63,8 +63,7 @@ pub struct WindowsWindowState {
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
     pub last_visibility: Cell<Option<WindowVisibility>>,
-    /// Set once `WM_DESTROY` has been handled; the HWND is invalid afterwards.
-    pub destroyed: Cell<bool>,
+    pub(crate) fast_teardown: crate::fast::teardown::Teardown,
     pub direct_manipulation: DirectManipulationHandler,
 
     pub renderer: RefCell<DirectXRenderer>,
@@ -184,7 +183,7 @@ impl WindowsWindowState {
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
             last_visibility: Cell::new(None),
-            destroyed: Cell::new(false),
+            fast_teardown: crate::fast::teardown::Teardown::default(),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
@@ -621,12 +620,7 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
         self.0.dialog_owner.close();
-        // Closing from the title bar destroys the HWND before GPUI drops the
-        // window, so there is nothing left to hide or destroy.
-        if self.0.state.destroyed.get() {
-            return;
-        }
-        unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
+        crate::fast::teardown::hide_window(&self.0.state.fast_teardown, self.0.hwnd);
         // `DestroyWindow` below sends `WM_SHOWWINDOW`; without a callback the
         // resulting visibility report has nothing to notify.
         self.0.state.callbacks.visibility_change.take();
@@ -636,11 +630,7 @@ impl Drop for WindowsWindow {
             .executor
             .spawn(async move {
                 this.dialog_owner.when_idle().await;
-                if this.state.destroyed.get() {
-                    return;
-                }
-                // `RevokeDragDrop` runs in `WM_DESTROY`, while the HWND is still valid.
-                unsafe { DestroyWindow(this.hwnd).log_err() };
+                crate::fast::teardown::destroy_window(&this.state.fast_teardown, this.hwnd);
             })
             .detach();
     }
@@ -705,16 +695,13 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        if self.0.state.destroyed.get() {
-            return self.0.state.mouse_position.get();
-        }
         let scale_factor = self.scale_factor();
         let point = unsafe {
             let mut point: POINT = std::mem::zeroed();
             GetCursorPos(&mut point)
                 .context("unable to get cursor position")
                 .log_err();
-            ScreenToClient(self.0.hwnd, &mut point).ok().log_err();
+            crate::fast::teardown::to_client(&self.0.state.fast_teardown, self.0.hwnd, &mut point);
             point
         };
         logical_point(point.x as f32, point.y as f32, scale_factor)
