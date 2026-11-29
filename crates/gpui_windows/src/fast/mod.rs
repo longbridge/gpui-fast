@@ -29,3 +29,4 @@ pub(crate) mod opaque_tiles;
 pub(crate) mod partial;
 pub(crate) mod rounded_clip;
 pub(crate) mod synthetic_italic;
+pub(crate) mod teardown;
