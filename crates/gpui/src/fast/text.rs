@@ -1149,8 +1149,47 @@ fn resolve_font_uncached(text_system: &crate::TextSystem, font: &crate::Font) ->
         }
     }
     // No fallback has the font as asked: upstream's resolution takes the
-    // first fallback as the stack names it, or panics.
-    text_system.resolve_font_uncached(font)
+    // first fallback as the stack names it.
+    let plain_fallback = text_system
+        .fallback_font_stack
+        .iter()
+        .any(|fallback| cached_font_id(text_system, fallback, fallback, &mut None).is_some());
+    if plain_fallback {
+        return text_system.resolve_font_uncached(font);
+    }
+    // Upstream panics when no fallback resolves either. On macOS that
+    // happens with the system fonts on disk (Menlo, Helvetica, Arial)
+    // present but each with traits CoreText can't read, skipped as
+    // unusable, while the system UI font resolved: draw the text with a
+    // font that resolved rather than take the application down.
+    let Some(font_id) = first_resolved_font(text_system) else {
+        return text_system.resolve_font_uncached(font);
+    };
+    log::error!(
+        "failed to resolve font {font:?} or any of the fallbacks{}; using {font_id:?}, the first font that resolved",
+        font_error
+            .map(|error| format!(" ({error:#})"))
+            .unwrap_or_default(),
+    );
+    text_system.font_ids_by_font.write().insert(
+        font.clone(),
+        crate::text_system::CachedFont::Fallback(font_id),
+    );
+    font_id
+}
+
+/// The first font the text system resolved as asked: the lowest font id,
+/// since platforms number fonts as they load them. Usually the UI font.
+fn first_resolved_font(text_system: &crate::TextSystem) -> Option<crate::FontId> {
+    text_system
+        .font_ids_by_font
+        .read()
+        .values()
+        .filter_map(|cached| match cached {
+            crate::text_system::CachedFont::Direct(font_id) => Some(*font_id),
+            _ => None,
+        })
+        .min_by_key(|font_id| font_id.0)
 }
 
 /// `candidate`'s own font id, looked up once per text system and remembered

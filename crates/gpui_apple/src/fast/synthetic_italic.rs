@@ -26,7 +26,7 @@ pub(crate) struct Italics {
 
 impl Italics {
     pub(crate) fn select(&mut self, fonts: &mut Vec<Font>, base: FontId, italic: bool) -> FontId {
-        if !italic || fonts[base.0].properties().style != Style::Normal {
+        if !italic || crate::fast::font_traits::properties(&fonts[base.0]).style != Style::Normal {
             return base;
         }
         *self.variants.entry(base).or_insert_with(|| {
@@ -75,7 +75,7 @@ pub(crate) fn record_range(
     font: &Font,
     synthetic: bool,
 ) {
-    if synthetic || font.properties().style != Style::Normal {
+    if synthetic || crate::fast::font_traits::properties(font).style != Style::Normal {
         ranges.push(range);
     }
 }
