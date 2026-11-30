@@ -6,6 +6,7 @@ mod dependencies;
 mod dispatch;
 mod dynamic_textures;
 mod em_metrics;
+mod font_resolution;
 mod global_id;
 mod interactive_text;
 mod layers;
