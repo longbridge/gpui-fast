@@ -642,6 +642,13 @@ impl LineLayoutCache {
             } else {
                 SmallVec::new()
             };
+            let (unwrapped_layout, wrap_boundaries) = crate::fast::bidi_wrap::wrap_in_reading_order(
+                unwrapped_layout,
+                wrap_boundaries,
+                text.as_ref(),
+                wrap_width,
+                max_lines,
+            );
             let layout = Arc::new(WrappedLineLayout {
                 unwrapped_layout,
                 wrap_boundaries,
