@@ -2955,3 +2955,127 @@ fn a_cached_view_is_built_again_unless_only_cached_views_in_it_changed() {
     );
     nested.assert_full_redraw_draws(&drawn);
 }
+
+struct TextLeaf {
+    builds: Rc<Cell<usize>>,
+}
+
+impl Render for TextLeaf {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.builds.set(self.builds.get() + 1);
+        // Shape a line during prepaint (as wrapped text and inputs do) so the
+        // retained record holds a non-empty `line_layout_index` range.
+        crate::canvas(
+            |_, window, _| {
+                let style = window.text_style();
+                let run = style.to_run("hello world".len());
+                let _ = window.text_system().shape_line(
+                    "hello world".into(),
+                    style.font_size.to_pixels(window.rem_size()),
+                    &[run],
+                    None,
+                );
+            },
+            |_, (), _, _| {},
+        )
+        .w(px(100.))
+        .h(px(20.))
+    }
+}
+
+struct FontHost {
+    trigger: Entity<FontTrigger>,
+    leaf: Entity<TextLeaf>,
+}
+
+struct FontTrigger {
+    add_fonts: bool,
+}
+
+impl Render for FontTrigger {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.add_fonts {
+            self.add_fonts = false;
+            cx.text_system().add_fonts(Vec::new()).unwrap();
+        }
+        div().h(px(10.))
+    }
+}
+
+impl Render for FontHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().child(self.trigger.clone()).child(self.leaf.clone())
+    }
+}
+
+/// Adding fonts to the text system bumps `font_generation` and clears the line
+/// layout cache; retained subtrees from earlier frames must be invalidated even
+/// when the caller does not call `Window::refresh`.
+#[crate::test]
+fn adding_fonts_invalidates_retained_views_without_refresh(cx: &mut TestAppContext) {
+    let builds = Rc::new(Cell::new(0));
+    let trigger = cx.new(|_| FontTrigger { add_fonts: false });
+    let leaf = cx.new({
+        let builds = builds.clone();
+        move |_| TextLeaf { builds }
+    });
+    let window = cx.add_window(move |_, _| FontHost { trigger, leaf });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(builds.get(), 1);
+        window.draw(cx).clear(cx);
+        assert_eq!(builds.get(), 1);
+        assert!(window.rendered_frame.retained.reused_any());
+
+        cx.text_system().add_fonts(Vec::new()).unwrap();
+        window.draw(cx).clear(cx);
+        assert!(!window.rendered_frame.retained.reused_any());
+        assert_eq!(builds.get(), 2);
+
+        window.draw(cx).clear(cx);
+        assert!(window.rendered_frame.retained.reused_any());
+        assert_eq!(builds.get(), 2);
+    })
+    .unwrap();
+}
+
+/// If fonts are added mid-frame while another view renders, subsequent clean
+/// sibling views must not reuse stale line layout ranges from the previous
+/// font generation, and the next frame must refresh cleanly.
+#[crate::test]
+fn adding_fonts_mid_frame_does_not_panic_and_refreshes_next_frame(cx: &mut TestAppContext) {
+    let builds = Rc::new(Cell::new(0));
+    let trigger = cx.new(|_| FontTrigger { add_fonts: false });
+    let leaf = cx.new({
+        let builds = builds.clone();
+        move |_| TextLeaf { builds }
+    });
+    let window = cx.add_window({
+        let trigger = trigger.clone();
+        move |_, _| FontHost { trigger, leaf }
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(builds.get(), 1);
+
+        trigger.update(cx, |trigger, cx| {
+            trigger.add_fonts = true;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        assert_eq!(builds.get(), 2);
+
+        // Next frame observes the new font generation from `begin_frame` and
+        // rebuilds cleanly before resuming retention.
+        window.draw(cx).clear(cx);
+        assert!(!window.rendered_frame.retained.reused_any());
+        assert_eq!(builds.get(), 3);
+
+        window.draw(cx).clear(cx);
+        assert!(window.rendered_frame.retained.reused_any());
+        assert_eq!(builds.get(), 3);
+    })
+    .unwrap();
+}

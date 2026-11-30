@@ -111,6 +111,9 @@ pub(crate) struct A11yLog {
     /// Whether the frame being drawn logs: accessibility was active as it
     /// began.
     recording: bool,
+    /// Whether the last frame built an accessibility tree (even if replay
+    /// diverged), so its prepaint and paint ranges hold accessibility entries.
+    previous_active: bool,
     /// Whether the last frame was logged, so it can be drawn again from.
     previous_recorded: bool,
     /// Whether a stretch drawn again this frame logged other ops than it
@@ -190,6 +193,7 @@ impl A11yLog {
 
     /// Starts a frame, whether accessibility is active or not.
     pub(crate) fn new_frame(log: &mut Self) {
+        log.previous_active = log.recording;
         log.previous_recorded = log.recording && !mem::take(&mut log.diverged);
         log.recording = false;
     }
@@ -291,11 +295,17 @@ pub(crate) fn actions_index(window: &Window) -> usize {
     window.a11y.nodes.fast.actions.len()
 }
 
-/// Whether accessibility is active but the last frame was drawn without
-/// it, so it logged nothing to draw anything again from.
+/// Whether this frame's accessibility state disagrees with what the last frame
+/// logged: either accessibility is active and the last frame did not leave a
+/// reusable log, or accessibility turned off after a frame that logged nodes
+/// and action listeners whose ranges cannot be copied into an inactive frame.
 #[inline]
 pub(crate) fn stale(a11y: &A11y) -> bool {
-    a11y.is_active() && !a11y.nodes.fast.previous_recorded
+    if a11y.is_active() {
+        !a11y.nodes.fast.previous_recorded
+    } else {
+        a11y.nodes.fast.previous_active
+    }
 }
 
 /// What drawing a stretch again draws from: a log, the finished nodes its
