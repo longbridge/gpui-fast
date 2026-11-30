@@ -58,6 +58,7 @@ mod subscription;
 mod svg_renderer;
 #[path = "fast/tab_stop.rs"]
 mod tab_stop;
+#[path = "fast/taffy.rs"]
 mod taffy;
 mod text_system;
 mod util;
