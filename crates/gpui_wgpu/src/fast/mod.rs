@@ -16,7 +16,6 @@ pub(crate) mod emoji_fonts;
 pub(crate) mod frame;
 pub(crate) mod globals;
 pub(crate) mod layers;
-pub(crate) mod native_gl;
 pub(crate) mod pass_state;
 pub(crate) mod rounded_clip;
 pub(crate) mod surface_format;

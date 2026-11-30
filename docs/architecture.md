@@ -383,8 +383,14 @@ which is how views are almost always placed.
 
 ## Layout
 
-Upstream clears the whole Taffy tree at the end of every frame. gpui-fast
-keeps nodes across frames (`fast/layout.rs`), but keeping them is not the
+Upstream cleared the whole Taffy tree at the end of every frame until
+zed#67222 and zed#67223, which keep nodes by element id path and keep a
+measured leaf's sizes while a key describing its inputs is unchanged.
+gpui-fast had already kept nodes across frames (`fast/layout.rs`), and
+retained views, list rows and scroll layers build on its keys, so
+`taffy.rs` is redirected to `fast/taffy.rs`, which forwards to
+`fast/layout.rs` and serves upstream's keyed measures from it. Keeping
+nodes is not the
 optimization by itself. Taffy discards a node's cached layout, and that of
 every ancestor, whenever the node is written: `set_style`, `set_children`
 and `set_node_context` all dirty it unconditionally, whether the value

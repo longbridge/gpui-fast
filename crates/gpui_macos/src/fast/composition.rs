@@ -43,7 +43,7 @@ mod capture;
 use capture::{PointerCapture, PointerOwner, PointerPhase, PointerRoute, route_pointer_event};
 
 use crate::{
-    MetalFrames, renderer,
+    renderer,
     window::{
         FrameSource, MacWindowState, WINDOW_STATE_IVAR, drop_window_state, get_window_state,
         handle_view_event,
@@ -82,9 +82,9 @@ pub(crate) struct MacComposition {
     input_forwarders: FxHashSet<usize>,
     event_result: gpui::DispatchEventResult,
     forwarding_scroll: bool,
-    /// The window's Metal display link, set aside while it holds native
-    /// views (see [`follow_native_views`]).
-    metal_frames: Option<Rc<MetalFrames>>,
+    /// The window's `CADisplayLink`, set aside while it holds native views
+    /// (see [`follow_native_views`]).
+    view_frames: Option<Rc<gpui_apple::display_link::DisplayLinkFrames>>,
     /// Whether the window's renderers present in the Core Animation
     /// transaction (see [`set_presents_with_transaction`]).
     presents_with_transaction: bool,
@@ -115,7 +115,7 @@ impl MacComposition {
             renderer_context,
             view_order: Vec::new(),
             native_views: Rc::new(Vec::new()),
-            metal_frames: None,
+            view_frames: None,
             presents_with_transaction: false,
             cursor_views: FxHashSet::default(),
             native_cursor: false,
@@ -718,6 +718,14 @@ extern "C" fn dealloc_overlay_view(this: &AnyObject, _: Sel) {
 /// scene with that surface's renderer, or the whole scene on the window's
 /// view until the window composes.
 pub(crate) fn draw_composed(window_state: &Rc<Mutex<MacWindowState>>, scene: ComposedScene<'_>) {
+    // As upstream's `draw` does: the view link keeps ticking after a present.
+    let view_frames = match &window_state.lock().frame_source {
+        FrameSource::View(view_frames) => Some(view_frames.clone()),
+        FrameSource::DisplayLink(_) => None,
+    };
+    if let Some(view_frames) = view_frames {
+        view_frames.did_present();
+    }
     draw_surfaces(window_state, scene);
     // After the overlays' input regions are written: a GPUI overlay opened
     // under a still pointer takes the cursor back from the view below.
@@ -1086,14 +1094,12 @@ unsafe fn create_gpui_surface(
     })
 }
 
-/// Paces the window's frames to fit its native views. A `CAMetalDisplayLink`
-/// presents each drawable a refresh after the Core Animation transaction
-/// that moves the window's native views, so they would lead the GPUI content
-/// around them by a frame while it scrolls. While the window holds native
-/// views it draws from the `CVDisplayLink` instead, presenting in that
-/// transaction (see [`present_for_native_views`]), and gets its Metal link
-/// back once they are gone. The switch waits for the frame being drawn to
-/// end: a Metal link attached during a frame would skip that frame.
+/// Paces the window's frames to fit its native views. While the window
+/// holds native views it draws from the `CVDisplayLink`, presenting in the
+/// Core Animation transaction that moves them (see
+/// [`present_for_native_views`]), so they don't lead the GPUI content around
+/// them by a frame while it scrolls; it gets its `CADisplayLink` back once
+/// they are gone. The switch waits for the frame being drawn to end.
 fn follow_native_views(state: &MacWindowState, window_state: &Rc<Mutex<MacWindowState>>) {
     if !needs_other_frame_source(state) {
         return;
@@ -1103,7 +1109,7 @@ fn follow_native_views(state: &MacWindowState, window_state: &Rc<Mutex<MacWindow
         .foreground_executor
         .spawn(async move {
             if let Some(window_state) = window_state.upgrade() {
-                switch_frame_source(&mut window_state.lock(), &window_state);
+                switch_frame_source(&mut window_state.lock());
             }
         })
         .detach();
@@ -1112,35 +1118,32 @@ fn follow_native_views(state: &MacWindowState, window_state: &Rc<Mutex<MacWindow
 fn needs_other_frame_source(state: &MacWindowState) -> bool {
     let native = !state.fast_composition.native_views.is_empty();
     match &state.frame_source {
-        FrameSource::Metal(_) => native,
-        FrameSource::DisplayLink(_) => !native && state.fast_composition.metal_frames.is_some(),
+        FrameSource::View(_) => native,
+        FrameSource::DisplayLink(_) => !native && state.fast_composition.view_frames.is_some(),
     }
 }
 
-fn switch_frame_source(state: &mut MacWindowState, window_state: &Rc<Mutex<MacWindowState>>) {
+fn switch_frame_source(state: &mut MacWindowState) {
     if !needs_other_frame_source(state) {
         return;
     }
     let frame_source = match &state.frame_source {
-        FrameSource::Metal(metal_frames) => {
-            // Detached rather than paused, as `stop_display_link` does, so
-            // that the renderer takes the layer's own drawables again.
-            metal_frames.replace(None);
-            state.renderer.set_display_link_attached(false);
-            state.fast_composition.metal_frames = Some(metal_frames.clone());
+        FrameSource::View(view_frames) => {
+            view_frames.stop();
+            state.fast_composition.view_frames = Some(view_frames.clone());
             FrameSource::DisplayLink(None)
         }
         FrameSource::DisplayLink(_) => {
-            let Some(metal_frames) = state.fast_composition.metal_frames.take() else {
+            let Some(view_frames) = state.fast_composition.view_frames.take() else {
                 return;
             };
             set_presents_with_transaction(state, false);
-            FrameSource::Metal(metal_frames)
+            FrameSource::View(view_frames)
         }
     };
     // Replacing a `CVDisplayLink` source drops it, which leaves the registry.
     state.frame_source = frame_source;
-    state.start_display_link(window_state);
+    state.start_display_link();
 }
 
 /// Before a frame drawn from the `CVDisplayLink`: while the window holds

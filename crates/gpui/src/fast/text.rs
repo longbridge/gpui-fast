@@ -43,6 +43,9 @@ pub(crate) struct TextMeasureInputs {
     text_style: Rc<TextStyle>,
     font_size: Pixels,
     line_height: Pixels,
+    /// The text system's font generation the text is shaped under: adding
+    /// fonts can change how any text shapes (upstream zed#67223).
+    font_generation: usize,
     /// The layout of the element whose inputs these are, or of a later one
     /// that took the measurement over while leaving the node with these.
     layout: RefCell<TextLayout>,
@@ -134,6 +137,7 @@ impl TextMeasureInputs {
         }
         let (style, other_style) = (&*self.text_style, &*other.text_style);
         if !(self.text == other.text
+            && self.font_generation == other.font_generation
             && self.font_size == other.font_size
             && self.line_height == other.line_height
             && style.white_space == other_style.white_space
@@ -230,6 +234,7 @@ fn measure_inputs(
         text_style,
         font_size,
         line_height,
+        font_generation: window.text_system().font_generation(),
         layout: RefCell::new(layout.clone()),
     }
 }
@@ -382,6 +387,7 @@ fn measure_text(
         text_style,
         font_size,
         line_height,
+        font_generation: _,
         layout,
     } = inputs;
     let layout = &*layout.borrow();
@@ -1254,6 +1260,7 @@ mod tests {
                 text_style,
                 font_size,
                 line_height,
+                font_generation: 0,
                 layout: RefCell::new(TextLayout::default()),
             };
             let probe = |width| Size {

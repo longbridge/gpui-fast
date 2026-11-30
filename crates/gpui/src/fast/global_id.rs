@@ -19,8 +19,8 @@ pub(crate) fn current(window: &mut crate::Window) -> GlobalElementId {
 /// the whole element id stack to be dropped id by id when the frame is done.
 #[derive(Default)]
 pub(crate) struct GlobalIdCache {
-    previous: FxHashMap<u64, GlobalElementId>,
-    current: FxHashMap<u64, GlobalElementId>,
+    previous: FxHashMap<crate::PathHash, GlobalElementId>,
+    current: FxHashMap<crate::PathHash, GlobalElementId>,
 }
 
 impl GlobalIdCache {
