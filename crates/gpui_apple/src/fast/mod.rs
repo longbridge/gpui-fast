@@ -8,6 +8,8 @@
 //! call to it. The logic itself — data structures, algorithms, bookkeeping,
 //! tests — is written here, one file per topic.
 
+#[cfg(all(test, feature = "font-kit"))]
+mod bidi_wrap_tests;
 #[cfg(feature = "font-kit")]
 pub(crate) mod color_bitmap_fonts;
 pub(crate) mod composition;
