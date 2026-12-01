@@ -111,7 +111,10 @@ pub(super) fn route_pointer_event(
 
 #[cfg(test)]
 mod tests {
-    use super::{PointerCapture, PointerOwner, PointerPhase, PointerRoute, route_pointer_event};
+    use super::{
+        PointerCapture, PointerOwner, PointerPhase, PointerRoute, lost_releases,
+        route_pointer_event,
+    };
 
     #[test]
     fn every_button_captures_gpui_or_native_until_release() {
@@ -292,7 +295,6 @@ mod tests {
 
     #[test]
     fn only_a_press_without_held_button_or_queued_release_is_lost() {
-        use super::lost_releases;
         let (left, right) = (1, 1 << 1);
         // The menu took the right-up: right is tracked, not held, nothing queued.
         assert_eq!(lost_releases(right, 0, 0), right);

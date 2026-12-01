@@ -444,7 +444,12 @@ fn release_lost_presses(state: &Rc<Mutex<MacWindowState>>, current: Id) {
         return;
     }
     let held: NSUInteger = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
-    let lost = lost_releases(tracked, held as u64, queued_release_buttons(tracked));
+    // Only a released button needs the queue check, which can run the run loop.
+    let released = lost_releases(tracked, held as u64, 0);
+    if released == 0 {
+        return;
+    }
+    let lost = lost_releases(released, 0, queued_release_buttons(released));
     for number in 0..3u32 {
         let bit = 1u64 << number;
         if lost & bit == 0 {
@@ -463,7 +468,6 @@ fn release_lost_presses(state: &Rc<Mutex<MacWindowState>>, current: Id) {
         };
         unsafe {
             let location: NSPoint = msg_send![current, locationInWindow];
-            let flags: NSUInteger = msg_send![current, modifierFlags];
             let timestamp: f64 = msg_send![current, timestamp];
             let window_number: NSInteger = msg_send![current, windowNumber];
             let event_number: NSInteger = msg_send![current, eventNumber];
@@ -471,7 +475,8 @@ fn release_lost_presses(state: &Rc<Mutex<MacWindowState>>, current: Id) {
                 class!(NSEvent),
                 mouseEventWithType: up_type,
                 location: location,
-                modifierFlags: flags,
+                // Without control, GPUI does not read a left release as a right one.
+                modifierFlags: 0 as NSUInteger,
                 timestamp: timestamp,
                 windowNumber: window_number,
                 context: NIL,
@@ -486,8 +491,8 @@ fn release_lost_presses(state: &Rc<Mutex<MacWindowState>>, current: Id) {
     }
 }
 
-/// The tracked buttons that have a release waiting in the event queue.
-fn queued_release_buttons(tracked: u64) -> u64 {
+/// The `buttons` that have a release waiting in the event queue.
+fn queued_release_buttons(buttons: u64) -> u64 {
     let app: Id = unsafe { msg_send![class!(NSApplication), sharedApplication] };
     let mut queued = 0;
     for (number, kind) in [
@@ -496,7 +501,7 @@ fn queued_release_buttons(tracked: u64) -> u64 {
         (2, NSEventType::OtherMouseUp),
     ] {
         let bit = 1u64 << number;
-        if tracked & bit == 0 {
+        if buttons & bit == 0 {
             continue;
         }
         let mask: NSUInteger = 1 << kind.0;
