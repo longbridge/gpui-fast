@@ -166,7 +166,7 @@ impl PlatformTextSystem for AppleTextSystem {
 
             let candidate_properties = candidates
                 .iter()
-                .map(|font_id| lock.fonts[font_id.0].properties())
+                .map(|font_id| crate::fast::font_traits::properties(&lock.fonts[font_id.0]))
                 .collect::<SmallVec<[_; 4]>>();
 
             let ix = font_kit::matching::find_best_match(
@@ -347,7 +347,6 @@ impl AppleTextSystemState {
                     font.full_name(),
                     font.postscript_name(),
                 );
-                continue;
             }
 
             let Some(postscript_name) = font.postscript_name() else {
