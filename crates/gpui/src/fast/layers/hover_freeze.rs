@@ -8,15 +8,16 @@
 //! costs without layers.
 //!
 //! So for [`HOVER_FREEZE`] after a wheel event, while the pointer stays where
-//! the event was, hover styling is held still: while a frame is drawn,
-//! [`crate::HitboxId::is_hovered`] is false, hover listeners of either
-//! [`HoverListenerMode`] hear nothing, and the hit test a list foretells for
-//! its rows is empty. Only drawing is held. The frame's hit test stays the
-//! geometry under the pointer, so the cursor follows it, and events dispatched
-//! between frames read it: a click at the spot the wheel scrolled under
-//! reaches its handler. When the wheel stops the window is drawn again, and
-//! hover follows the pointer as before. A pointer moved away ends the freeze
-//! at once.
+//! the event was, hover is held still: while a frame is drawn,
+//! [`crate::HitboxId::is_hovered`] is false and the hit test a list foretells
+//! for its rows is empty, and hover listeners of either [`HoverListenerMode`]
+//! hear nothing, as a frame is drawn or as the pointer moves. Nothing else is
+//! held. The frame's hit test stays the geometry under the pointer, so the
+//! cursor follows it, and events dispatched between frames read it: a click at
+//! the spot the wheel scrolled under reaches its handler. When the wheel stops
+//! the window is drawn again, and hover follows the pointer as before. A
+//! pointer moved away, or moved with a button held as a drag is, ends the
+//! freeze at once.
 //!
 //! A pointer on a trackpad drifts while fingers swipe and while momentum
 //! scrolls on: moves of a point or less, often fractional, that add up to
@@ -73,7 +74,7 @@ pub(crate) struct HoverFreeze {
     released: bool,
     fingers: Fingers,
     /// Off in the crate's own tests, which scroll under a still pointer to
-    /// test what hover does as rows move; see [`set_enabled`].
+    /// test what hover does as rows move; see `Window::set_hover_freeze`.
     enabled: bool,
     /// The hover listeners that last heard `true`.
     hovered: Vec<HoveredListener>,
@@ -265,19 +266,28 @@ pub(crate) fn note_wheel(window: &mut Window, cx: &mut App, event: &ScrollEvent)
 
 /// Ends the freeze for the rest of the scroll once an event other than a
 /// wheel's puts the pointer farther than [`HOVER_FREEZE_SLOP`] from where it
-/// was at the last wheel event.
+/// was at the last wheel event, or moves it with a button held: a drag, or
+/// files dragged over the window, whose drop target shows by its hover.
 pub(crate) fn note_pointer(window: &mut Window, event: &PlatformInput) {
-    if matches!(event, PlatformInput::Scroll(_)) {
-        return;
-    }
+    let dragged = match event {
+        PlatformInput::Scroll(_) => return,
+        PlatformInput::MouseMove(event) => event.pressed_button.is_some(),
+        _ => false,
+    };
     let mouse_position = window.mouse_position;
     let freeze = &mut window.fast_layers.hover_freeze;
     if freeze
         .anchor
-        .is_some_and(|anchor| !within_slop(anchor, mouse_position))
+        .is_some_and(|anchor| dragged || !within_slop(anchor, mouse_position))
     {
+        let ended = freeze.held() && !freeze.released && !freeze.hovered.is_empty();
         freeze.moved = true;
         freeze.released = true;
+        // A pointer that stays over the same hitboxes dirties nothing, and only
+        // a frame drawn now tells the listeners scrolled away that hover ended.
+        if ended {
+            window.refresh();
+        }
     }
 }
 
@@ -361,8 +371,9 @@ impl HoverFreeze {
 mod tests {
     use super::{HOVER_FREEZE, frozen};
     use crate::{
-        Context, IntoElement, MouseMoveEvent, PlatformInput, Render, ScrollDelta, ScrollEvent,
-        Styled as _, TestAppContext, TouchPhase, Window, WindowHandle, div, point, px,
+        Context, FileDropEvent, IntoElement, MouseButton, MouseMoveEvent, PlatformInput, Render,
+        ScrollDelta, ScrollEvent, Styled as _, TestAppContext, TouchPhase, Window, WindowHandle,
+        div, point, px,
     };
 
     struct Page;
@@ -453,17 +464,20 @@ mod tests {
     }
 
     fn move_to(cx: &mut TestAppContext, window: WindowHandle<Page>, (x, y): (f32, f32)) {
+        dispatch(
+            cx,
+            window,
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(y)),
+                pressed_button: None,
+                modifiers: Default::default(),
+            }),
+        );
+    }
+
+    fn dispatch(cx: &mut TestAppContext, window: WindowHandle<Page>, event: PlatformInput) {
         window
-            .update(cx, |_, window, cx| {
-                window.dispatch_event(
-                    PlatformInput::MouseMove(MouseMoveEvent {
-                        position: point(px(x), px(y)),
-                        pressed_button: None,
-                        modifiers: Default::default(),
-                    }),
-                    cx,
-                );
-            })
+            .update(cx, |_, window, cx| window.dispatch_event(event, cx))
             .unwrap();
     }
 
@@ -534,6 +548,35 @@ mod tests {
         assert!(held_after_a_pause(cx, window), "rested through an interval");
         wheel_at(cx, window, TouchPhase::Moved, -6., (x + 8., 16.));
         assert!(held_after_a_pause(cx, window), "and still resting");
+    }
+
+    #[crate::test]
+    fn a_drag_within_the_slop_ends_a_held_swipe(cx: &mut TestAppContext) {
+        let window = open(cx);
+        wheel(cx, window, TouchPhase::Started, 0.);
+        wheel(cx, window, TouchPhase::Moved, -12.);
+        dispatch(
+            cx,
+            window,
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(11.), px(10.)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Default::default(),
+            }),
+        );
+        assert!(!is_frozen(cx, window), "a drag");
+
+        let window = open(cx);
+        wheel(cx, window, TouchPhase::Started, 0.);
+        wheel(cx, window, TouchPhase::Moved, -12.);
+        dispatch(
+            cx,
+            window,
+            PlatformInput::FileDrop(FileDropEvent::Pending {
+                position: point(px(11.), px(10.)),
+            }),
+        );
+        assert!(!is_frozen(cx, window), "files dragged over the window");
     }
 
     #[crate::test]
