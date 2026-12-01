@@ -11,6 +11,7 @@ pub(crate) mod atlas;
 pub(crate) mod bind_groups;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod composition;
+pub(crate) mod colr_v1;
 pub(crate) mod dynamic_textures;
 pub(crate) mod emoji_fonts;
 pub(crate) mod frame;
