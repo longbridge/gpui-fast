@@ -2942,6 +2942,7 @@ mod rows {
         Decision, VIEWPORT_HEIGHT, VIEWPORT_WIDTH, compare_with_layers_off, decision, draw,
         expanded_quads, held_rows, open_at, row_color, wheel, with_window,
     };
+    use crate::fast::layers::hover_freeze::{HOVER_FREEZE_SLOP, frozen};
     use crate::{
         AnyWindowHandle, AppContext as _, Bounds, Context, CursorStyle, Entity, IntoElement,
         ListAlignment, ListState, ParentElement as _, Pixels, Render,
@@ -3176,10 +3177,26 @@ mod rows {
         }
     }
 
+    /// Moves the pointer from where [`wheel`] scrolls to `offset` along x and
+    /// down a point, so it stays in the row it was in.
+    fn move_pointer_by(cx: &mut TestAppContext, window: AnyWindowHandle, offset: f32) {
+        with_window(cx, window, |window, cx| {
+            window.dispatch_event(
+                crate::PlatformInput::MouseMove(crate::MouseMoveEvent {
+                    position: crate::point(px(20. + offset), px(21.)),
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }),
+                cx,
+            );
+        });
+    }
+
     /// While a wheel scrolls rows under a still pointer, hover styling is held
     /// still: no row is rendered again for its hover, and the list stays
     /// composited on every frame. The hit test stays the geometry under the
-    /// pointer. A pointer that moves hovers what is under it again at once.
+    /// pointer. A pointer that drifts within the slop leaves hover held; one
+    /// moved past it hovers what is under it again at once.
     #[crate::test]
     fn hover_held_still_while_the_wheel_scrolls_renders_no_row_for_it(cx: &mut TestAppContext) {
         if !crate::fast::layers::COMPILED {
@@ -3214,16 +3231,28 @@ mod rows {
                 "uniform {uniform}: no row rendered for its hover"
             );
 
-            with_window(cx, window, |window, cx| {
-                window.dispatch_event(
-                    crate::PlatformInput::MouseMove(crate::MouseMoveEvent {
-                        position: crate::point(px(21.), px(21.)),
-                        pressed_button: None,
-                        modifiers: Default::default(),
-                    }),
-                    cx,
-                );
-            });
+            move_pointer_by(cx, window, HOVER_FREEZE_SLOP / 2.);
+            assert!(
+                with_window(cx, window, |window, _| frozen(window)),
+                "uniform {uniform}: drift within the slop"
+            );
+            wheel(cx, window, -7.);
+            assert_eq!(
+                decision(cx, window),
+                Some(Decision::Composite),
+                "uniform {uniform}: drifted"
+            );
+            assert_eq!(
+                crate::fast::layers::lists::rows_rendered_for_hover(),
+                for_hover,
+                "uniform {uniform}: no row rendered for the drift"
+            );
+
+            move_pointer_by(cx, window, HOVER_FREEZE_SLOP + 4.);
+            assert!(
+                !with_window(cx, window, |window, _| frozen(window)),
+                "uniform {uniform}: moved past the slop"
+            );
             draw(cx, window);
             assert!(
                 with_window(cx, window, |window, _| {
@@ -3441,7 +3470,8 @@ mod rows {
     /// Material button's, is held still with the rest: a row scrolled under a
     /// still pointer does not start hovering, and the row the pointer was on
     /// does not stop, which could start a transition that keeps the list off
-    /// its layer. A pointer that moves reports it at once.
+    /// its layer. A pointer that drifts within the slop reports nothing; one
+    /// moved past it reports at once.
     #[crate::test]
     fn hover_held_still_reaches_no_input_modality_independent_listener(cx: &mut TestAppContext) {
         use crate::{HoverListenerMode, InteractiveElement as _};
@@ -3497,16 +3527,10 @@ mod rows {
                 "frame {frame}: hover is held still"
             );
         }
-        with_window(cx, window, |window, cx| {
-            window.dispatch_event(
-                crate::PlatformInput::MouseMove(crate::MouseMoveEvent {
-                    position: crate::point(px(21.), px(21.)),
-                    pressed_button: None,
-                    modifiers: Default::default(),
-                }),
-                cx,
-            );
-        });
+        move_pointer_by(cx, window, HOVER_FREEZE_SLOP / 2.);
+        cx.run_until_parked();
+        assert_eq!(*hovers.borrow(), before, "drift within the slop");
+        move_pointer_by(cx, window, HOVER_FREEZE_SLOP + 4.);
         // The row the wheel took away from under it stops, and the one there starts.
         assert_eq!(
             *hovers.borrow(),

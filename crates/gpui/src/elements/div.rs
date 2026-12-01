@@ -3326,7 +3326,9 @@ impl Interactivity {
                     let update_hover = update_hover.clone();
                     let hitbox = hitbox.clone();
                     move |_: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble {
+                        if phase == DispatchPhase::Bubble
+                            && !crate::fast::layers::hover_freeze::frozen(window)
+                        {
                             let is_hovered = has_mouse_down.borrow().is_none()
                                 && !cx.has_active_drag()
                                 && hover_listener_mode.is_hovered(&hitbox, window);
