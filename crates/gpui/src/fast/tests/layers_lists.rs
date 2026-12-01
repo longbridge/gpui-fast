@@ -3217,7 +3217,7 @@ mod rows {
             with_window(cx, window, |window, cx| {
                 window.dispatch_event(
                     crate::PlatformInput::MouseMove(crate::MouseMoveEvent {
-                        position: crate::point(px(21.), px(21.)),
+                        position: crate::point(px(40.), px(21.)),
                         pressed_button: None,
                         modifiers: Default::default(),
                     }),
@@ -3500,7 +3500,7 @@ mod rows {
         with_window(cx, window, |window, cx| {
             window.dispatch_event(
                 crate::PlatformInput::MouseMove(crate::MouseMoveEvent {
-                    position: crate::point(px(21.), px(21.)),
+                    position: crate::point(px(40.), px(21.)),
                     pressed_button: None,
                     modifiers: Default::default(),
                 }),
