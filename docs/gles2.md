@@ -64,7 +64,7 @@ RUST_LOG=info ./gpui-test
 `window_present`, and `gles2_render` (surface acquisition, scene planning,
 bindings/shapes, vertex upload, encoding, submission, presentation).
 `wgpu_frame_timing` reports `gl_submit` (context lock, command replay,
-fallback GLES 2 `glFinish` wait, fence/flush) and `egl_present` (context setup,
+existing GLES 2 `glFinish` wait, fence/flush) and `egl_present` (context setup,
 resolve/blit, swap, context release in tail).
 
 Each line includes a scope-local sample ID, a Unix start timestamp in microseconds,
