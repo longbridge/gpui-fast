@@ -156,6 +156,266 @@ fn rounded_overflow_inside_scroll_tiles_matches_direct_pixels(cx: &mut gpui::Tes
     });
 }
 
+/// What the flat, shaped and simple-image programs draw inside a rounded clip
+/// scope (the clipped set of pipelines, whose scene has no opaque pass: its
+/// opaque rectangles are flat quads there) and in a layer tile's raster is what
+/// the complete programs draw: the clip's content is a mix of opaque and
+/// translucent rectangles, gradients, rounded and bordered cards, and the
+/// frame is drawn as planned (`quad_plan`) and with every batch complete
+/// (`Force::Complete`), directly and through a layer tile. Within a level at a
+/// few pixels, as in `fast::frame::split`: the programs are compiled apart.
+#[cfg(feature = "test-support")]
+#[gpui::test]
+fn planned_programs_draw_clips_and_tiles_as_the_complete_programs_do(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::fast::frame::quad_plan::{FORCE, Fallback, Force, PLANNED, QuadPlan};
+    use gpui::{ParentElement as _, Styled as _};
+
+    fn cards() -> gpui::Div {
+        gpui::div().size(px(64.)).bg(gpui::white()).child(
+            gpui::div()
+                .flex()
+                .flex_wrap()
+                .size(px(64.))
+                .rounded(px(18.))
+                .overflow_hidden()
+                .bg(gpui::rgb(0x203040))
+                .child(gpui::div().size(px(20.)).bg(gpui::red()))
+                .child(
+                    gpui::div()
+                        .size(px(24.))
+                        .m(px(2.))
+                        .bg(gpui::rgba(0x00ff0080)),
+                )
+                .child(
+                    gpui::div()
+                        .size(px(26.))
+                        .rounded(px(9.))
+                        .border_2()
+                        .border_color(gpui::black())
+                        .bg(gpui::rgba(0xffcc0099)),
+                )
+                .child(
+                    gpui::div()
+                        .size(px(30.))
+                        .rounded(px(12.))
+                        .bg(gpui::linear_gradient(
+                            35.,
+                            gpui::linear_color_stop(gpui::rgb(0xff4000), 0.),
+                            gpui::linear_color_stop(gpui::rgb(0x0040ff), 1.),
+                        )),
+                )
+                .child(
+                    gpui::div()
+                        .size(px(30.))
+                        .rounded(px(15.))
+                        .bg(gpui::rgba(0xffffff66)),
+                )
+                .child(
+                    // A dashed border: the batch it is in is drawn whole.
+                    gpui::div()
+                        .size(px(24.))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(gpui::white())
+                        .bg(gpui::rgba(0x0000ff80)),
+                ),
+        )
+    }
+    fn nested() -> gpui::Div {
+        gpui::div().size(px(64.)).bg(gpui::white()).child(
+            gpui::div()
+                .size(px(64.))
+                .rounded(px(24.))
+                .overflow_hidden()
+                .child(
+                    gpui::div()
+                        .size(px(56.))
+                        .ml(px(6.))
+                        .mt(px(3.))
+                        .rounded_tl(px(30.))
+                        .rounded_br(px(7.))
+                        .overflow_hidden()
+                        .child(gpui::div().size(px(40.)).bg(gpui::red()))
+                        .child(gpui::div().size(px(64.)).rounded(px(8.)).bg(gpui::blue()))
+                        .child(gpui::div().size(px(30.)).bg(gpui::rgba(0x00000080))),
+                ),
+        )
+    }
+
+    let compare = |planned: &[u8], forced: &[u8], what: &str| {
+        let differing: Vec<u8> = planned
+            .iter()
+            .zip(forced)
+            .map(|(a, b)| a.abs_diff(*b))
+            .filter(|difference| *difference > 0)
+            .collect();
+        let worst = differing.iter().copied().max().unwrap_or(0);
+        eprintln!("{what}: {} bytes differ, by up to {worst}", differing.len());
+        assert!(
+            worst <= 1 && differing.len() as f64 <= planned.len() as f64 * 0.001,
+            "{what}: {} bytes differ, by up to {worst} levels",
+            differing.len()
+        );
+    };
+    let mut seen_split = false;
+    let mut harness = Harness::new().expect("rounded clipping regression requires a wgpu adapter");
+    for (name, build) in [("cards", cards as fn() -> gpui::Div), ("nested", nested)] {
+        for tiled in [false, true] {
+            let what = format!("{name}, tiled {tiled}");
+            let (pixels, side) = rounded_clip_tests::render_with(cx, build, |scene, size| {
+                let tiled_scene = tiled.then(|| rounded_clip_tests::tiled_scene(scene, size));
+                let scene = tiled_scene.as_ref().unwrap_or(scene);
+                // A tile is rasterized once and kept: forget the earlier
+                // frames', so that each frame rasterizes its own with the
+                // programs it is drawn with.
+                harness.state().layers.clear();
+                PLANNED.with(|planned| planned.borrow_mut().clear());
+                let planned = harness.render(scene, size, rgba(0xffffffff));
+                let plans = PLANNED.with(|planned| planned.borrow().clone());
+                seen_split |= plans.iter().any(|plan| {
+                    matches!(
+                        plan,
+                        QuadPlan::Flat | QuadPlan::Shaped | QuadPlan::FlatThenShaped
+                    )
+                });
+                FORCE.with(|cell| cell.set(Force::Complete));
+                harness.state().layers.clear();
+                let forced = harness.render(scene, size, rgba(0xffffffff));
+                FORCE.with(|cell| cell.set(Force::Off));
+                compare(&planned, &forced, &what);
+                assert!(
+                    plans
+                        .iter()
+                        .any(|plan| !matches!(plan, QuadPlan::Complete(Fallback::Forced))),
+                    "{what}: {plans:?}"
+                );
+                planned
+            });
+            // The clip has to show: its corner is the white around it.
+            assert_ne!(
+                pixel(&pixels, side, 0, 0),
+                pixel(&pixels, side, side / 2, side / 2),
+                "{what}"
+            );
+        }
+    }
+    assert!(seen_split, "no batch was drawn by the small programs");
+}
+
+/// A renderer that keeps its rounded clips' resources from frame to frame
+/// (`rounded_clip::ClipCache`) draws every frame as one that has never drawn
+/// before: frames of different clips in a row, a smaller set after a larger
+/// one (the texture and flags keep what the larger left past the new set), a
+/// larger set after a smaller (the resources grow and are made again), the same
+/// clips twice (nothing is uploaded) and the same clips drawn by a layer tile's
+/// pass. Every frame is compared, byte for byte, with the same scene drawn by a
+/// harness with no history.
+#[cfg(feature = "test-support")]
+#[gpui::test]
+fn kept_clip_resources_do_not_show_the_previous_frames_clips(cx: &mut gpui::TestAppContext) {
+    use gpui::{ParentElement as _, Styled as _};
+    fn single_24() -> gpui::Div {
+        rounded_clip_tests::square_fixture()
+    }
+    fn single_10() -> gpui::Div {
+        gpui::div().size(px(64.)).bg(gpui::white()).child(
+            gpui::div()
+                .size(px(64.))
+                .rounded(px(10.))
+                .overflow_hidden()
+                .child(gpui::div().size(px(64.)).bg(gpui::black())),
+        )
+    }
+    fn many() -> gpui::Div {
+        rounded_clip_tests::sibling_fixture()
+    }
+    fn nested() -> gpui::Div {
+        gpui::div().size(px(64.)).bg(gpui::white()).child(
+            gpui::div()
+                .size(px(64.))
+                .rounded(px(24.))
+                .overflow_hidden()
+                .child(
+                    gpui::div()
+                        .size(px(56.))
+                        .ml(px(6.))
+                        .mt(px(3.))
+                        .rounded_tl(px(30.))
+                        .rounded_br(px(7.))
+                        .overflow_hidden()
+                        .child(gpui::div().size(px(40.)).bg(gpui::red()))
+                        .child(gpui::div().size(px(64.)).bg(gpui::blue())),
+                ),
+        )
+    }
+
+    let mut reused = Harness::new().expect("rounded clipping regression requires a wgpu adapter");
+    let frames: [(&str, fn() -> gpui::Div); 9] = [
+        ("one clip, radius 24", single_24),
+        ("one clip, radius 10", single_10),
+        ("64 clips", many),
+        ("one clip again, after 64", single_24),
+        ("the same clip, twice", single_24),
+        ("nested clips", nested),
+        ("64 clips again", many),
+        ("the same 64, twice", many),
+        ("one clip, radius 10, last", single_10),
+    ];
+    let mut distinct = std::collections::HashSet::new();
+    // Each frame's layer is a new generation, so that the tile cache draws its
+    // tile again (it keeps the tile of a generation it has).
+    let mut generation = 1;
+    for (name, build) in frames {
+        let (pixels, side) = rounded_clip_tests::render_with(cx, build, |scene, size| {
+            let kept = reused.render(scene, size, rgba(0xffffffff));
+            let fresh = Harness::new()
+                .expect("rounded clipping regression requires a wgpu adapter")
+                .render(scene, size, rgba(0xffffffff));
+            assert_eq!(kept, fresh, "{name}: the kept resources changed the frame");
+            // The same clips, drawn by the pass of a layer tile.
+            let mut tiled = rounded_clip_tests::tiled_scene(scene, size);
+            generation += 2;
+            tiled.layers.frames[0].generation = generation;
+            let kept = reused.render(&tiled, size, rgba(0xffffffff));
+            let fresh = Harness::new()
+                .expect("rounded clipping regression requires a wgpu adapter")
+                .render(&tiled, size, rgba(0xffffffff));
+            assert_eq!(kept, fresh, "{name}, through a layer tile");
+            kept
+        });
+        // The clips have to show, or the comparison proves nothing: the
+        // frame's corner is the white around the clip.
+        assert_eq!(pixel(&pixels, side, 0, 0), [255, 255, 255, 255], "{name}");
+        distinct.insert(pixels);
+    }
+    // Five of the frames are different pictures.
+    assert!(distinct.len() >= 4, "{} distinct frames", distinct.len());
+
+    // The resources were kept: the texture and the flags were made again only
+    // when the 64 clips needed more room, and nothing was uploaded for the
+    // clips a frame had as the one before it.
+    let stats = reused.state().clips.stats();
+    eprintln!(
+        "rounded clip cache after {} frames: {stats:?}",
+        frames.len() * 2
+    );
+    // Of 18 frames (each scene drawn directly and through a layer tile), 7
+    // had texture bytes different from the last upload's and 6 flag bytes
+    // (a clip's radius is in the texture only).
+    assert_eq!(
+        stats,
+        crate::fast::rounded_clip::ClipStats {
+            textures_created: 2,
+            buffers_created: 2,
+            bind_groups_created: 2,
+            texture_uploads: 7,
+            flag_uploads: 6,
+        }
+    );
+}
+
 #[test]
 fn a_rasterized_tile_equals_the_same_content_drawn_directly() {
     let Some(mut harness) = Harness::new() else {

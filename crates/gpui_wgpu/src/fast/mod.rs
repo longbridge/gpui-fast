@@ -21,5 +21,7 @@ pub(crate) mod pass_state;
 pub(crate) mod rounded_clip;
 pub(crate) mod surface_format;
 pub(crate) mod synthetic_italic;
+#[cfg(test)]
+pub(crate) mod test_util;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod wgpu_context;

@@ -1,5 +1,6 @@
 mod cosmic_text_system;
 mod fast;
+mod pipelines;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;
