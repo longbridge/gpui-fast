@@ -2835,6 +2835,43 @@ mod policies {
         assert!(composited, "the layer is composited again");
     }
 
+    #[crate::test]
+    fn a_native_view_placement_noted_inside_keeps_it_off_its_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = page(cx, false);
+        let window = handle.into();
+        // A web view hosted in a child window (gpui-webview on Windows):
+        // moved from its element's prepaint, which a composited frame skips,
+        // leaving it where the content was (gpui-kit#4326).
+        let placed = Rc::new(RefCell::new(Vec::new()));
+        let noted = placed.clone();
+        with_extra(cx, handle, move || {
+            let noted = noted.clone();
+            canvas(
+                move |bounds, window, _| {
+                    window.note_native_view_placement();
+                    noted.borrow_mut().push(bounds.origin.y);
+                },
+                |_, _, _, _| {},
+            )
+            .size(px(50.))
+            .into_any_element()
+        });
+        for step in 0..40 {
+            let delta = if step % 20 < 10 { -20. } else { 20. };
+            placed.borrow_mut().clear();
+            let decision = scroll(cx, window, delta);
+            assert_eq!(decision, Some(Decision::Bypass), "step {step}");
+            assert!(!has_record(cx, window), "step {step}");
+            assert!(
+                !placed.borrow().is_empty(),
+                "step {step}: the view is placed"
+            );
+        }
+    }
+
     /// A web view appearing in content held in a layer is prepainted once
     /// into the layer, under the mask that also covers the overscan, before
     /// the container is kept off its layer. It places its native view within
