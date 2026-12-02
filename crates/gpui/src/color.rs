@@ -917,6 +917,22 @@ impl Background {
         }
     }
 
+    /// Whether this is one of the pattern backgrounds (`pattern_slash`,
+    /// `checkerboard`), rather than a solid color or a linear gradient.
+    pub fn is_pattern(&self) -> bool {
+        matches!(
+            self.tag,
+            BackgroundTag::PatternSlash | BackgroundTag::Checkerboard
+        )
+    }
+
+    /// Whether the colors of a gradient are interpolated in sRGB (the
+    /// default), rather than in Oklab (`color_space`). The renderer draws
+    /// only the former with its small quad programs.
+    pub fn is_srgb_interpolated(&self) -> bool {
+        self.color_space == ColorSpace::Srgb
+    }
+
     /// Use specified color space for color interpolation.
     ///
     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/color-interpolation-method>

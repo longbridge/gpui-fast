@@ -1064,6 +1064,7 @@ mod tests {
                     generation: 8,
                     background: Default::default(),
                     tile_size: 64,
+                    tile_height: 0,
                     content: scene_with_texture(texture, painted_version(texture.id)).into(),
                     dirty_tiles: Vec::new(),
                 });

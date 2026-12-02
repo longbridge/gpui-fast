@@ -21,6 +21,7 @@ pub extern crate subsecond;
 extern crate self as gpui;
 
 pub mod colors;
+pub mod frame_trace;
 pub mod prelude;
 pub mod profiler;
 
@@ -136,11 +137,13 @@ pub use fast::composition::{
 pub use fast::dynamic_textures::{
     DynamicTexture, DynamicTextureId, DynamicTexturePlatform, set_dynamic_texture_platform,
 };
+pub use fast::idle_gpu::{IdleGpuWork, clear_idle_gpu_work, set_idle_gpu_work};
 pub use fast::layers::scene::{
     LAYER_TILE_TEXTURE_BASE, LayerContent, LayerFrame, LayerKey, SceneLayers, TileCoord,
     decode_layer_tile, layer_tile_id, layer_tile_texture_id, painted_path_key,
 };
-#[cfg(any(test, feature = "test-support"))]
+pub use fast::layers::{scroll_layer_tiles_on, scroll_layers_log_level, scroll_layers_on};
+#[cfg(any(test, feature = "test-support", feature = "profiler"))]
 pub use fast::stats::LayoutStats;
 pub use geometry::*;
 pub use gestures::*;

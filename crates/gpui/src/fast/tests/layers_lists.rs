@@ -76,6 +76,21 @@ fn row_color(row: usize) -> Hsla {
     crate::hsla((row % 97) as f32 / 97., 0.5, 0.5, 1.)
 }
 
+/// Tile mode (`GPUI_SCROLL_LAYER_TILES`) forced on for the test that holds
+/// this, on its thread.
+struct ForcedTiles;
+
+fn force_tiles() -> ForcedTiles {
+    crate::fast::layers::TILES_FORCED.with(|forced| forced.set(Some(true)));
+    ForcedTiles
+}
+
+impl Drop for ForcedTiles {
+    fn drop(&mut self) {
+        crate::fast::layers::TILES_FORCED.with(|forced| forced.set(None));
+    }
+}
+
 /// The quads `scene` draws, with the layers it composites expanded: each
 /// layer's content moved to where its tiles are composited and clipped to
 /// their viewport, as drawing the content straight into the frame would
@@ -610,6 +625,49 @@ mod uniform {
         );
         assert!(composited >= 18, "composited {composited}");
         assert_eq!(decision(cx, with_layers.into()), Some(Decision::Composite));
+    }
+
+    /// In tile mode a list over an opaque background composites strips as wide
+    /// as the list, rasterized from its rows, and draws what the same list
+    /// draws without layers.
+    #[crate::test]
+    fn tile_mode_composites_strips_and_draws_what_a_window_without_layers_does(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let _tiles = super::force_tiles();
+        let (with_layers, _) = page(cx, 1000);
+        let (without_layers, _) = page(cx, 1000);
+        let composited = compare_with_layers_off(
+            cx,
+            with_layers.into(),
+            without_layers.into(),
+            &[-ROW_HEIGHT; 40],
+            "tiles",
+        );
+        assert!(composited >= 30, "composited {composited}");
+        with_window(cx, with_layers.into(), |window, _| {
+            let frames = &window.rendered_frame.scene.layers.frames;
+            assert_eq!(frames.len(), 1, "one layer composited");
+            let frame = &frames[0];
+            // As wide as the list's clip, which a list without an overflow clip of
+            // its own takes from what is around it (here the 400 px window).
+            assert_eq!(frame.tile_height(), 256, "a strip");
+            assert!(
+                frame.tile_width() >= VIEWPORT_WIDTH as u32 && frame.tile_width() <= 400,
+                "as wide as the list's clip: {}",
+                frame.tile_width()
+            );
+            let sprites = window.rendered_frame.scene.polychrome_sprites.len();
+            assert!(sprites >= 1, "tile quads in the frame");
+            assert!(
+                window.rendered_frame.scene.quads.len() <= 2,
+                "the rows are not replayed into the frame: {} quads",
+                window.rendered_frame.scene.quads.len()
+            );
+        });
     }
 
     #[crate::test]
@@ -1985,6 +2043,8 @@ mod list {
         AtEnd,
         /// Its offset.
         Offset,
+        /// Nothing: the page is a list and a button that never shows.
+        Nothing,
     }
 
     /// A [`ListPage`] that reads where its list is scrolled to as it
@@ -2001,6 +2061,7 @@ mod list {
             let show_button = match self.read {
                 ScrollRead::AtEnd => self.list.state.is_scrolled_to_end() == Some(false),
                 ScrollRead::Offset => self.list.state.logical_scroll_top().item_ix > 0,
+                ScrollRead::Nothing => false,
             };
             div()
                 .flex()
@@ -2024,11 +2085,11 @@ mod list {
         }
     }
 
-    fn scroll_aware_page(
+    fn scroll_aware_window(
         cx: &mut TestAppContext,
         rows: usize,
         read: ScrollRead,
-    ) -> (AnyWindowHandle, Rc<RefCell<Vec<usize>>>) {
+    ) -> (WindowHandle<ScrollAwarePage>, Rc<RefCell<Vec<usize>>>) {
         let rendered = Rc::new(RefCell::new(Vec::new()));
         let log = rendered.clone();
         let window = cx.add_window(move |_, _| ScrollAwarePage {
@@ -2039,7 +2100,16 @@ mod list {
             read,
         });
         open_at(cx, window.into(), 1.);
-        (window.into(), rendered)
+        (window, rendered)
+    }
+
+    fn scroll_aware_page(
+        cx: &mut TestAppContext,
+        rows: usize,
+        read: ScrollRead,
+    ) -> (AnyWindowHandle, Rc<RefCell<Vec<usize>>>) {
+        let (window, log) = scroll_aware_window(cx, rows, read);
+        (window.into(), log)
     }
 
     #[crate::test]
@@ -2079,6 +2149,139 @@ mod list {
                 "step {step}: what the view shows moves with the offset"
             );
         }
+    }
+
+    /// The reasons the lists decided for, since the window was opened, and
+    /// the layer frames (tile strips) its last frame composited.
+    fn reasons(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<&'static str> {
+        with_window(cx, window, |window, _| window.fast_layers.reasons.clone())
+    }
+
+    fn strips_composited(cx: &mut TestAppContext, window: AnyWindowHandle) -> usize {
+        with_window(cx, window, |window, _| {
+            window.rendered_frame.scene.layers.frames.len()
+        })
+    }
+
+    fn layers_demoted(cx: &mut TestAppContext, window: AnyWindowHandle) -> u64 {
+        with_window(cx, window, |window, _| window.layout_stats().layers_demoted)
+    }
+
+    fn tiles_dirtied(cx: &mut TestAppContext, window: AnyWindowHandle) -> u64 {
+        with_window(cx, window, |window, _| window.layout_stats().tiles_dirtied)
+    }
+
+    /// A list whose view reads its offset as it renders can never be
+    /// composited: every scrolled frame is a repaint. The layer is no use,
+    /// and with tiles it costs more than none (the strips are rasterized again
+    /// on every frame), so after a few frames in a row the list is replayed,
+    /// and then drawn without the layer, rasterizing no strip.
+    #[crate::test]
+    fn a_list_repainted_on_every_scrolled_frame_is_demoted_and_rasterizes_no_strip(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let _tiles = super::force_tiles();
+        let (window, _) = scroll_aware_page(cx, 1000, ScrollRead::Offset);
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            wheel(cx, window, -15.);
+            seen.push((decision(cx, window), strips_composited(cx, window)));
+        }
+        let repaint = Some(Decision::Repaint);
+        let bypass = Some(Decision::Bypass);
+        // Not yet a layer, promoted, painted afresh for the offset read with
+        // its strips, and then without them, and demoted by the third.
+        assert_eq!(seen[0], (bypass, 0), "{seen:?}");
+        assert_eq!(seen[1], (repaint, 1), "{seen:?}");
+        assert_eq!(seen[2], (repaint, 1), "{seen:?}");
+        assert_eq!(seen[3], (repaint, 0), "replayed, not tiled: {seen:?}");
+        for (step, frame) in seen.iter().enumerate().skip(4) {
+            assert_eq!(*frame, (bypass, 0), "step {step}: {seen:?}");
+        }
+        assert_eq!(layers_demoted(cx, window), 1);
+        let reasons = reasons(cx, window);
+        assert!(reasons.contains(&"demoted:repaint_streak"), "{reasons:?}");
+        // From here on nothing is rasterized and no layer is kept.
+        let dirtied = tiles_dirtied(cx, window);
+        for _ in 0..20 {
+            wheel(cx, window, -15.);
+            assert_eq!(decision(cx, window), bypass);
+            assert_eq!(strips_composited(cx, window), 0);
+        }
+        assert_eq!(tiles_dirtied(cx, window), dirtied);
+        assert_eq!(layers_demoted(cx, window), 1, "demoted once");
+    }
+
+    /// While the reason lasts the list is not tried on a layer again, however
+    /// long it scrolls: what it costs without a layer, the changes without
+    /// one keep pushing the end of the wait.
+    #[crate::test]
+    fn a_list_whose_view_keeps_reading_its_offset_is_not_given_its_layer_again(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let _tiles = super::force_tiles();
+        let (window, _) = scroll_aware_page(cx, 1000, ScrollRead::Offset);
+        for _ in 0..8 {
+            wheel(cx, window, -15.);
+        }
+        assert_eq!(layers_demoted(cx, window), 1);
+        for step in 0..200 {
+            wheel(cx, window, -15.);
+            assert_eq!(
+                decision(cx, window),
+                Some(Decision::Bypass),
+                "step {step}: still reading"
+            );
+        }
+        assert_eq!(layers_demoted(cx, window), 1);
+        assert!(reasons(cx, window).contains(&"demoted:cooldown_extended"));
+    }
+
+    /// And once the view stops reading it, the list is promoted again after
+    /// the wait, and composites.
+    #[crate::test]
+    fn a_list_whose_view_stops_reading_its_offset_is_promoted_again(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let _tiles = super::force_tiles();
+        let (handle, _) = scroll_aware_window(cx, 1000, ScrollRead::Offset);
+        let window: AnyWindowHandle = handle.into();
+        for _ in 0..8 {
+            wheel(cx, window, -15.);
+        }
+        assert_eq!(layers_demoted(cx, window), 1);
+        handle
+            .update(cx, |page, _, cx| {
+                page.read = ScrollRead::Nothing;
+                cx.notify();
+            })
+            .unwrap();
+        let mut promoted = None;
+        let mut composited = 0;
+        for step in 0..120 {
+            wheel(cx, window, -15.);
+            match decision(cx, window) {
+                Some(Decision::Repaint) if promoted.is_none() => promoted = Some(step),
+                Some(Decision::Composite) => composited += 1,
+                _ => {}
+            }
+        }
+        let promoted = promoted.expect("the list got its layer again");
+        assert!(
+            promoted > 30,
+            "after a wait, not at once: promoted at step {promoted}"
+        );
+        assert!(composited > 40, "composited on {composited} of 120 frames");
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+        assert_eq!(layers_demoted(cx, window), 1, "demoted only the once");
+        assert!(strips_composited(cx, window) >= 1, "from strips again");
     }
 
     #[crate::test]
@@ -2179,20 +2382,133 @@ mod list {
         (window, ticker)
     }
 
+    /// A view of its own in a row of the list that asks for an animation
+    /// frame each time it renders, and is notified each frame, as the
+    /// animation frame it asked for would have it, does not take the list off
+    /// its layer: its row renders again, alone, each frame, drawing what the
+    /// view draws then, and the rest of the list stays composited, as for any
+    /// view of a row that changes (it used to keep the list on today's path
+    /// for as long as it animated).
     #[crate::test]
-    fn an_animating_row_view_keeps_the_list_off_its_layer(cx: &mut TestAppContext) {
+    fn an_animating_row_view_renders_alone_and_the_list_stays_composited(cx: &mut TestAppContext) {
         if !crate::fast::layers::COMPILED {
             return;
         }
         let (window, ticker) = ticker_page(cx, true, false);
-        // The ticker asks for an animation frame each time it renders, and
-        // is notified each frame, as the animation frame it asked for would
-        // have it: what it draws changes every frame, and the list is drawn
-        // on today's path, as a div whose content view animates is.
-        for step in 0..4 {
-            ticker.update(cx, |_, cx| cx.notify());
+        for step in 0..6usize {
+            ticker.update(cx, |ticker, cx| {
+                ticker.color = 50 + step;
+                cx.notify();
+            });
             wheel(cx, window, -2.);
-            assert_eq!(decision(cx, window), Some(Decision::Bypass), "step {step}");
+            assert_eq!(
+                decision(cx, window),
+                Some(Decision::Composite),
+                "step {step}"
+            );
+            let color = format!("{:?}", crate::Background::from(row_color(50 + step)));
+            with_window(cx, window, |window, _| {
+                let quads = expanded_quads(&window.rendered_frame.scene);
+                assert!(
+                    quads.iter().any(|quad| quad.ends_with(&color)),
+                    "step {step}: the row shows what its view rendered"
+                );
+            });
+        }
+    }
+
+    /// The row of the first of a [`TickersPage`]'s tickers. [`promote`] scrolls
+    /// two rows off the top of the list, which the layer still holds (its
+    /// views are the layer's) but which draw nothing and so ask for no
+    /// animation frame: a ticker in one of them is not animating, and the
+    /// tickers must be in the rows that show for `count` of them to animate.
+    const FIRST_TICKER_ROW: usize = 3;
+
+    /// A list whose rows [`FIRST_TICKER_ROW`] and the `count - 1` after it are
+    /// animating [`Ticker`]s.
+    struct TickersPage {
+        state: ListState,
+        tickers: Vec<Entity<Ticker>>,
+    }
+
+    impl Render for TickersPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let tickers = self.tickers.clone();
+            div().size_full().bg(rgb(0xffffff)).child(
+                crate::list(self.state.clone(), move |row, _, _| {
+                    match row
+                        .checked_sub(FIRST_TICKER_ROW)
+                        .and_then(|ix| tickers.get(ix))
+                    {
+                        Some(ticker) => ticker.clone().into_any_element(),
+                        None => div()
+                            .w(px(VIEWPORT_WIDTH))
+                            .h(px(20.))
+                            .bg(row_color(row))
+                            .into_any_element(),
+                    }
+                })
+                .w(px(VIEWPORT_WIDTH))
+                .h(px(VIEWPORT_HEIGHT)),
+            )
+        }
+    }
+
+    /// A [`TickersPage`] of `count` animating tickers scrolled until its list
+    /// has a layer, all of them in rows that show.
+    fn tickers_page(
+        cx: &mut TestAppContext,
+        count: usize,
+    ) -> (AnyWindowHandle, Vec<Entity<Ticker>>) {
+        let handle = cx.add_window(move |_, cx| TickersPage {
+            state: ListState::new(300, ListAlignment::Top, px(0.)).measure_all(),
+            tickers: (0..count)
+                .map(|row| {
+                    cx.new(|_| Ticker {
+                        animate: true,
+                        anchored: false,
+                        surface: None,
+                        color: row,
+                    })
+                })
+                .collect(),
+        });
+        let window: AnyWindowHandle = handle.into();
+        draw(cx, window);
+        draw(cx, window);
+        let tickers = handle
+            .update(cx, |page, _, _| page.tickers.clone())
+            .unwrap();
+        promote(cx, window);
+        (window, tickers)
+    }
+
+    /// A few rows animating at once are rendered again each frame, alone,
+    /// and the list stays composited; more than that and the list is on
+    /// today's path for as long as they animate: rendering that many rows on
+    /// every frame costs more than drawing the list without its layer.
+    #[crate::test]
+    fn more_than_two_animating_rows_keep_the_list_off_its_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        for (count, expected) in [
+            (1, Decision::Composite),
+            (2, Decision::Composite),
+            (3, Decision::Bypass),
+        ] {
+            let (window, tickers) = tickers_page(cx, count);
+            for step in 0..4 {
+                for ticker in &tickers {
+                    ticker.update(cx, |_, cx| cx.notify());
+                }
+                wheel(cx, window, -2.);
+                assert_eq!(
+                    decision(cx, window),
+                    Some(expected),
+                    "{count} animating rows, step {step}"
+                );
+            }
         }
     }
 
@@ -2932,6 +3248,197 @@ mod list {
             extended_frames() - extended > 20,
             "frames kept the rows the layer held"
         );
+    }
+
+    /// How a [`MovingPage`] moves its list.
+    #[derive(Clone, Copy)]
+    enum Moves {
+        /// The clip the list is drawn in moves its top edge up, and the list
+        /// stays where it is: a pager under a collapsing header.
+        Clip,
+        /// The list's own place moves down by a pixel a frame, its clip
+        /// staying where it was.
+        Place,
+    }
+
+    /// A list of rows with hitboxes in a view of its own.
+    struct ClickableRows {
+        state: ListState,
+        rendered: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl Render for ClickableRows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let rendered = self.rendered.clone();
+            crate::list(self.state.clone(), move |row, _, _| {
+                rendered.borrow_mut().push(row);
+                div()
+                    .id(("clickable-row", row))
+                    .w(px(VIEWPORT_WIDTH))
+                    .h(px(row_height(row)))
+                    .bg(row_color(row))
+                    .on_mouse_down(crate::MouseButton::Left, |_, _, _| {})
+                    .into_any_element()
+            })
+            .w(px(VIEWPORT_WIDTH))
+            .h(px(VIEWPORT_HEIGHT))
+        }
+    }
+
+    /// The view around [`ClickableRows`], as a page is around its scene:
+    /// the list lies in a pager moved up by as much as its container's top
+    /// edge is moved down, so that it stays where it is while the container
+    /// clips it from `clip_top` on; `top` is where the list lies.
+    struct MovingPage {
+        rows: Entity<ClickableRows>,
+        clip_top: f32,
+        top: f32,
+    }
+
+    impl Render for MovingPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(rgb(0xffffff)).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .top(px(self.clip_top))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .top(px(self.top - self.clip_top))
+                            .child(self.rows.clone()),
+                    ),
+            )
+        }
+    }
+
+    /// A [`MovingPage`] over a list of 1000 rows, its clip 15 px below the
+    /// top, with or without layers.
+    fn moving_page(
+        cx: &mut TestAppContext,
+        layers: bool,
+    ) -> (
+        WindowHandle<MovingPage>,
+        AnyWindowHandle,
+        Rc<RefCell<Vec<usize>>>,
+    ) {
+        let rendered = Rc::new(RefCell::new(Vec::new()));
+        let log = rendered.clone();
+        let handle = cx.add_window(move |_, cx| MovingPage {
+            rows: cx.new(|_| ClickableRows {
+                state: ListState::new(1000, ListAlignment::Top, px(0.)).measure_all(),
+                rendered: log,
+            }),
+            clip_top: 15.,
+            top: 0.,
+        });
+        let window: AnyWindowHandle = handle.into();
+        if !layers {
+            with_window(cx, window, |window, _| window.set_scroll_layers(false));
+        }
+        open_at(cx, window, 1.);
+        (handle, window, rendered)
+    }
+
+    /// The hitboxes the window's last frame shows any of, as where they are
+    /// and the part of them that may be hit, sorted.
+    fn hit_areas(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
+        with_window(cx, window, |window, _| {
+            let mut areas: Vec<String> = window
+                .rendered_frame
+                .hitboxes
+                .iter()
+                .filter_map(|hitbox| {
+                    let shown = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+                    (!shown.is_empty()).then(|| format!("{:?} {shown:?}", hitbox.bounds))
+                })
+                .collect();
+            areas.sort();
+            areas
+        })
+    }
+
+    /// The list's clip or place moves a pixel a frame while the list scrolls
+    /// a pixel a frame (a header collapsing over a list being scrolled, or a
+    /// list sliding): the frames composite the layer, render no row, and draw
+    /// what the list draws without a layer, its rows' hitboxes included, each
+    /// clipped to the clip it has then.
+    fn composited_while_moving(cx: &mut TestAppContext, moves: Moves) {
+        let (with, with_window_handle, log) = moving_page(cx, true);
+        let (without, without_window_handle, _) = moving_page(cx, false);
+        promote(cx, with_window_handle);
+        wheel(cx, without_window_handle, -20.);
+        wheel(cx, without_window_handle, -20.);
+        // The frames after the promotion grow the overscan, rendering the rows
+        // it takes in: scroll until it has stopped, both alike.
+        for _ in 0..12 {
+            wheel(cx, with_window_handle, -1.);
+            wheel(cx, without_window_handle, -1.);
+        }
+        rendered(&log);
+        for step in 0..10 {
+            let moved = (step + 1) as f32;
+            for handle in [with, without] {
+                handle
+                    .update(cx, |page, _, cx| {
+                        match moves {
+                            Moves::Clip => page.clip_top = 15. - moved,
+                            Moves::Place => page.top = moved,
+                        }
+                        cx.notify();
+                    })
+                    .unwrap();
+            }
+            wheel(cx, with_window_handle, -1.);
+            wheel(cx, without_window_handle, -1.);
+            assert_eq!(
+                decision(cx, with_window_handle),
+                Some(Decision::Composite),
+                "step {step}"
+            );
+            assert_eq!(
+                rendered(&log),
+                BTreeSet::new(),
+                "step {step}: no row rendered"
+            );
+            let quads = |cx: &mut TestAppContext, window| {
+                with_window(cx, window, |window, _| {
+                    expanded_quads(&window.rendered_frame.scene)
+                })
+            };
+            assert_eq!(
+                quads(cx, with_window_handle),
+                quads(cx, without_window_handle),
+                "step {step}: what is drawn"
+            );
+            assert_eq!(
+                hit_areas(cx, with_window_handle),
+                hit_areas(cx, without_window_handle),
+                "step {step}: what can be hit"
+            );
+        }
+    }
+
+    #[crate::test]
+    fn a_list_whose_clip_moves_is_composited_not_painted_again(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        composited_while_moving(cx, Moves::Clip);
+    }
+
+    #[crate::test]
+    fn a_list_that_moves_is_composited_not_painted_again(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        composited_while_moving(cx, Moves::Place);
     }
 }
 

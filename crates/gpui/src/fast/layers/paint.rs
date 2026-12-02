@@ -21,14 +21,15 @@ use crate::{
     fast::{
         dependencies::{DependencyRecording, RenderDependencies},
         layers::{
-            COMPILED, Layer, active, background,
+            Layer, active, background, layers_on,
             policy::{self, Decision},
             record::LayerRecord,
             scene::{
-                LayerContent, LayerFrame, LayerKey, decode_layer_tile, layer_tile_id,
+                LayerContent, LayerFrame, LayerKey, TileSize, decode_layer_tile, layer_tile_id,
                 layer_tile_texture_id, translate_primitive, visible_bounds,
             },
             tiles::{dirty_tiles, tile_hashes},
+            tiles_on,
         },
     },
     point,
@@ -40,6 +41,32 @@ use std::{mem, ops::Range, rc::Rc};
 
 /// The side of a tile, in device pixels.
 pub(crate) const TILE_SIZE: u32 = 512;
+/// The tiles of a scrolling `div`'s layer, and of a list's when it is not in
+/// tile mode.
+pub(crate) const TILES: TileSize = TileSize::square(TILE_SIZE);
+/// The height of the strips a list in tile mode is rasterized in, in device
+/// pixels: a strip is as wide as the list, so a list has one column of them,
+/// and a pass rasterizes a quarter of a 1520-pixel viewport at most.
+pub(crate) const STRIP_HEIGHT: u32 = 256;
+/// The widest viewport that gets strips; a wider one gets squares, so that a
+/// tile never needs a texture wider than the 2048 pixels a GPU with the
+/// smallest limits (GLES 3.0) has to offer.
+const MAX_STRIP_WIDTH: u32 = 1536;
+
+/// The tiles of a list in tile mode whose viewport reaches `right` device
+/// pixels (in content space): strips as wide as that, or squares when the
+/// viewport is wider than [`MAX_STRIP_WIDTH`] or has no width.
+pub(crate) fn list_tile_size(right: f32) -> TileSize {
+    let width = right.ceil();
+    if width >= 1. && width <= MAX_STRIP_WIDTH as f32 {
+        TileSize {
+            width: width as u32,
+            height: STRIP_HEIGHT,
+        }
+    } else {
+        TILES
+    }
+}
 
 /// The layer whose content is being prepainted or painted.
 pub(crate) struct Painting {
@@ -173,7 +200,7 @@ fn begin_scrolling_children(
         scroll_offset,
         without_layer: false,
     };
-    if !COMPILED {
+    if !layers_on() {
         return bypass;
     }
     let Some(id) = id else {
@@ -463,6 +490,16 @@ pub(crate) fn insert_layer(
     };
     if layer.rows.list {
         let content = record.content.clone();
+        if tiles_on() {
+            // A layer painted afresh on frame after frame (see
+            // `policy::LIST_NO_TILES_AFTER_REPAINT_STREAK`) is replayed: its
+            // strips would be rasterized again each time.
+            if !layer.policy.tiles_held_back()
+                && insert_list_tiles(window, id, translation, dirtied)
+            {
+                return;
+            }
+        }
         let viewport = viewports(window).snapped;
         let in_content = Bounds {
             origin: viewport.origin - translation,
@@ -514,10 +551,22 @@ pub(crate) fn insert_tile_quads(
         generation: record.generation,
         background: record.background,
         tile_size: TILE_SIZE,
+        tile_height: 0,
         content: record.content.clone(),
         dirty_tiles: record.dirty_tiles.clone(),
     };
-    let size = TILE_SIZE as f32;
+    insert_frame_quads(scene, frame, viewport, translation);
+}
+
+/// Inserts into `scene` the quads of the tiles of `frame` that show in
+/// `viewport` with its content moved by `translation`, and `frame` itself.
+fn insert_frame_quads(
+    scene: &mut Scene,
+    frame: LayerFrame,
+    viewport: Bounds<ScaledPixels>,
+    translation: Point<ScaledPixels>,
+) {
+    let (width, height) = (frame.tile_width() as f32, frame.tile_height() as f32);
     let content_viewport = Bounds {
         origin: viewport.origin - translation,
         size: viewport.size,
@@ -525,15 +574,15 @@ pub(crate) fn insert_tile_quads(
     let min = content_viewport.origin;
     let max = content_viewport.bottom_right();
     let (x0, y0) = (
-        (min.x.0 / size).floor() as i32,
-        (min.y.0 / size).floor() as i32,
+        (min.x.0 / width).floor() as i32,
+        (min.y.0 / height).floor() as i32,
     );
     let (x1, y1) = (
-        (max.x.0 / size).ceil() as i32,
-        (max.y.0 / size).ceil() as i32,
+        (max.x.0 / width).ceil() as i32,
+        (max.y.0 / height).ceil() as i32,
     );
     scene.push_layer(viewport);
-    let texture_id = layer_tile_texture_id(layer.key);
+    let texture_id = layer_tile_texture_id(frame.key);
     for y in y0..y1 {
         for x in x0..x1 {
             let coord = TileCoord { x, y };
@@ -556,8 +605,8 @@ pub(crate) fn insert_tile_quads(
                     bounds: Bounds {
                         origin: Point::default(),
                         size: size2(
-                            DevicePixels(TILE_SIZE as i32),
-                            DevicePixels(TILE_SIZE as i32),
+                            DevicePixels(frame.tile_width() as i32),
+                            DevicePixels(frame.tile_height() as i32),
                         ),
                     },
                 },
@@ -566,6 +615,55 @@ pub(crate) fn insert_tile_quads(
     }
     scene.pop_layer();
     scene.layers.frames.push(frame);
+}
+
+/// Composites the list layer of `id` from its tiles, if it can be: the layer
+/// holds a plan of tiles ([`crate::fast::layers::record::ListTiles`]) and the
+/// frame has the opaque background the tiles were cleared with under the
+/// list. Otherwise returns false and the caller replays the rows.
+fn insert_list_tiles(
+    window: &mut Window,
+    id: &GlobalElementId,
+    translation: Point<ScaledPixels>,
+    dirtied: usize,
+) -> bool {
+    let viewports = viewports(window);
+    let viewport = viewports.snapped;
+    let background = bake_background(window);
+    let Some(layer) = window.fast_layers.layers.get(id) else {
+        return false;
+    };
+    let Some(record) = layer.record.as_ref() else {
+        return false;
+    };
+    let Some(tiles) = record.list_tiles.as_ref() else {
+        return false;
+    };
+    if background != Some(record.background) || viewport.is_empty() {
+        return false;
+    }
+    let frame = LayerFrame {
+        key: layer.key,
+        generation: record.generation,
+        background: record.background,
+        tile_size: tiles.tile.width,
+        tile_height: tiles.tile.height,
+        content: tiles.content.clone(),
+        dirty_tiles: record.dirty_tiles.clone(),
+    };
+    let overlay = tiles.overlay.clone();
+    insert_frame_quads(&mut window.next_frame.scene, frame, viewport, translation);
+    insert_overlay(
+        &mut window.next_frame.scene,
+        &overlay,
+        translation,
+        viewports,
+    );
+    let stats = &mut window.layout_engine.as_mut().unwrap().retention.stats;
+    stats.layer_frames_composited += 1;
+    stats.tiles_dirtied += dirtied as u64;
+    policy::note_work(window, id, 0.);
+    true
 }
 
 /// Inserts into `scene` the overlay a layer keeps apart from its tiles,
@@ -615,7 +713,7 @@ const PATH_GRID: f32 = 256.;
 /// pixels). On the grid they land on the same positions, as the curve's
 /// coefficients worked out from them again do.
 pub(crate) fn snap_curve(curve: crate::PathCurve) -> crate::PathCurve {
-    if !COMPILED {
+    if !layers_on() {
         return curve;
     }
     let snap_f32 = |p: Point<f32>| Point {
@@ -667,7 +765,7 @@ pub(crate) fn snap_curve(curve: crate::PathCurve) -> crate::PathCurve {
 pub(crate) fn snap_mask(
     mask: crate::ContentMask<ScaledPixels>,
 ) -> crate::ContentMask<ScaledPixels> {
-    if !COMPILED {
+    if !layers_on() {
         return mask;
     }
     crate::ContentMask {
@@ -683,7 +781,7 @@ pub(crate) fn snap_mask(
 /// error away from the same quad painted where it is now. Shrinking keeps
 /// the interior inside the border; the strips around it still cover the rest.
 pub(crate) fn snap_inside(bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
-    if !COMPILED || bounds.is_empty() {
+    if !layers_on() || bounds.is_empty() {
         return bounds;
     }
     let on_grid = |value: ScaledPixels, round: fn(f32) -> f32| {
@@ -894,7 +992,7 @@ fn repaint(
         &painting.id,
         rendered_work as f32 / visible_work.max(1) as f32 * crate::fast::layers::work::REPAINT_COST,
     );
-    let hashes = tile_hashes(&content, TILE_SIZE, region);
+    let hashes = tile_hashes(&content, TILES, region);
 
     let views = crate::fast::layers::invalidate::content_views(window, &painting.prepaint_range);
     let layer = layer_mut(window, &painting.id);
@@ -922,6 +1020,7 @@ fn repaint(
         overlay,
         view_layouts: Rc::new(mem::take(&mut painting.view_layouts)),
         a11y: painting.a11y.take(),
+        list_tiles: None,
     });
     let dirtied = layer
         .record
@@ -1059,7 +1158,7 @@ fn translated_scene(scene: &Scene, delta: Point<ScaledPixels>) -> Scene {
 /// layer's content and content drawn without one land on the same pixels
 /// (spec §5.3).
 pub(crate) fn snap_scroll_offset(window: &Window, offset: Point<Pixels>) -> Point<Pixels> {
-    snap_offset(offset, window.scale_factor(), COMPILED)
+    snap_offset(offset, window.scale_factor(), layers_on())
 }
 
 /// [`snap_scroll_offset`] at `scale_factor`, snapping only when `compiled`,

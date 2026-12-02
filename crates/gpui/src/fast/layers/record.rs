@@ -6,12 +6,32 @@ use crate::{
     Rgba, ScaledPixels, TileCoord,
     fast::{
         dependencies::RenderDependencies,
-        layers::{reuse::KeptLayout, scene::LayerContent},
+        layers::{
+            reuse::KeptLayout,
+            scene::{LayerContent, TileSize},
+        },
     },
     scene::Primitive,
 };
 use collections::FxHashMap;
 use std::{ops::Range, rc::Rc};
+
+/// What a list's layer composites from tiles in tile mode (see
+/// [`crate::fast::layers::tiles_on`]) instead of replaying its rows: the rows'
+/// content without what tiles cannot hold, the size of the tiles it is
+/// rasterized into, and the overlay drawn over them.
+#[derive(Clone)]
+pub(crate) struct ListTiles {
+    /// The rows' parts the tiles are rasterized from, in content space: each
+    /// row's operations without its overlay.
+    pub(crate) content: LayerContent,
+    /// The size of the tiles the hashes of `LayerRecord::tile_hashes` are of.
+    pub(crate) tile: TileSize,
+    /// The paths the rows painted and what they drew over them, in content
+    /// space, in row order: drawn over the tiles in the frame
+    /// (`fast::layers::overlay`).
+    pub(crate) overlay: Rc<[Primitive]>,
+}
 
 /// The content of a scroll container as it was last painted into its layer.
 #[allow(
@@ -70,4 +90,7 @@ pub(crate) struct LayerRecord {
     /// accessibility was active, as painted: a frame compositing the layer
     /// adds it again, moved by the scroll since.
     pub(crate) a11y: Option<Rc<crate::fast::a11y::A11yStretch>>,
+    /// For a list's layer in tile mode whose content can be composited from
+    /// tiles: what its tiles are made from. `None` replays the rows.
+    pub(crate) list_tiles: Option<ListTiles>,
 }

@@ -11,7 +11,7 @@
 use crate::{
     App, Bounds, ContentMask, GlobalElementId, Hitbox, Pixels, PlatformInput, Point, Window,
     elements::ScrollHandleState,
-    fast::layers::{COMPILED, Layer, policy::Decision},
+    fast::layers::{Layer, layers_on, policy::Decision},
     fast::splice::view_entity,
 };
 use collections::FxHashMap;
@@ -120,10 +120,21 @@ impl LayerInput {
 /// painted again otherwise, which the policy does not take for a change of
 /// the content.
 pub(crate) fn decide(window: &mut Window, id: &GlobalElementId, decision: Decision) -> Decision {
+    decide_why(window, id, decision).0
+}
+
+/// [`decide`], and, when it turned a composite into a repaint, why, as a short
+/// static reason for the decision log (see
+/// [`crate::fast::layers::decision_log`]).
+pub(crate) fn decide_why(
+    window: &mut Window,
+    id: &GlobalElementId,
+    decision: Decision,
+) -> (Decision, Option<&'static str>) {
     let frame = window.fast_layers.frame;
     let owner = window.retained_state.subtree_stack.last();
     let Some(layer) = window.fast_layers.layers.get_mut(id) else {
-        return decision;
+        return (decision, None);
     };
     let has_record = layer.record.is_some();
     let input = &mut layer.input;
@@ -131,23 +142,28 @@ pub(crate) fn decide(window: &mut Window, id: &GlobalElementId, decision: Decisi
         input.owner = owner.cloned();
     }
     let rebuild = std::mem::take(&mut input.rebuild);
-    let decision = if decision == Decision::Composite
-        && (rebuild
-            || !has_record
-            || input
-                .ranges_frame
-                .is_none_or(|painted| painted + 1 != frame))
-    {
-        Decision::Repaint
-    } else {
-        decision
-    };
+    let ranges_gap = input
+        .ranges_frame
+        .is_none_or(|painted| painted + 1 != frame);
+    let (decision, why) =
+        if decision == Decision::Composite && (rebuild || !has_record || ranges_gap) {
+            let why = if rebuild {
+                "repaint:input_rebuild"
+            } else if !has_record {
+                "repaint:no_record"
+            } else {
+                "repaint:ranges_gap"
+            };
+            (Decision::Repaint, Some(why))
+        } else {
+            (decision, None)
+        };
     if decision != Decision::Composite {
         // The content is painted at the offset shown, into the layer or
         // straight into the frame.
         input.stale = Point::default();
     }
-    decision
+    (decision, why)
 }
 
 /// Brings the content of every layer that `event` could reach up to date
@@ -167,7 +183,7 @@ pub(crate) fn before_dispatch(window: &mut Window, cx: &mut App, event: &Platfor
     }
     crate::fast::layers::hover_freeze::note_pointer(window, event);
     crate::fast::layers::wheel::begin_dispatch(window, cx, event);
-    if !COMPILED || window.fast_layers.layers.is_empty() {
+    if !layers_on() || window.fast_layers.layers.is_empty() {
         return;
     }
     // The element a move lands on, as last frame hit tested it.
@@ -182,6 +198,15 @@ pub(crate) fn before_dispatch(window: &mut Window, cx: &mut App, event: &Platfor
     };
     let reaches: &dyn Fn(&Window, &Layer) -> bool = match event {
         PlatformInput::Scroll(_) => return,
+        // On a touch screen the platform sends raw contacts, and GPUI turns a
+        // pan into the same scroll events a wheel sends, so a contact that
+        // only continues one (a move of a pan, its end, the touch that catches
+        // a fling) is a wheel for this purpose: rebuilding the layer before
+        // each of them would paint it again on every move of a drag, which
+        // costs more than drawing the list without a layer. A press, a
+        // release that is a tap, a drag a control claimed and a long press
+        // still rebuild: they reach the content with the positions it holds.
+        PlatformInput::Touch(touch) if window.touch_only_scrolls(touch) => return,
         PlatformInput::KeyDown(_)
         | PlatformInput::KeyUp(_)
         | PlatformInput::ModifiersChanged(_) => &focus_inside,
@@ -375,7 +400,7 @@ fn unclip(
 /// is prepainted, whether it is prepainted into a layer, whose scroll then
 /// moves it.
 pub(crate) fn track_handle(window: &Window, handle: &HandleState) {
-    if !COMPILED {
+    if !layers_on() {
         return;
     }
     let key = Rc::as_ptr(handle) as usize;

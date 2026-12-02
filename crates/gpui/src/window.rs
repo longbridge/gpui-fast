@@ -1242,6 +1242,24 @@ enum InputModality {
     Touch,
 }
 
+/// The modality a window starts in: touch on Android and iOS, whose only
+/// pointer is a finger. A window that starts as `Mouse` has the first touch it
+/// ever sees change its modality, which `dispatch_event` answers with
+/// `refresh()`: the press of the first scroll after every launch drew the
+/// whole window from scratch, every view built again and no list on its layer,
+/// and the first pan frame after it painted the rows shown afresh in another
+/// content space.
+fn initial_input_modality() -> InputModality {
+    // `GPUI_INITIAL_MODALITY=mouse`: the old behaviour, for an A/B.
+    if cfg!(any(target_os = "android", target_os = "ios"))
+        && std::env::var("GPUI_INITIAL_MODALITY").as_deref() != Ok("mouse")
+    {
+        InputModality::Touch
+    } else {
+        InputModality::Mouse
+    }
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1272,6 +1290,8 @@ pub struct Window {
     pub(crate) text_style_stack: crate::fast::text_style::TextStyleStack,
     pub(crate) fast_glyph_bounds: crate::fast::glyphs::GlyphBoundsCache,
     pub(crate) fast_layers: crate::fast::layers::WindowLayers,
+    /// The renderer's work for the window's idle time (`fast::idle_gpu`).
+    pub(crate) fast_idle_gpu: crate::fast::idle_gpu::IdleGpu,
     pub(crate) fast_composition: crate::fast::composition::WindowCompositionHandle,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
@@ -1937,6 +1957,7 @@ impl Window {
             let mut deferred_force_render = false;
             let mut frame_pacer = FramePacer::default();
             move |request_frame_options| {
+                let ft_pre_draw = crate::frame_trace::begin();
                 #[cfg(feature = "profiler")]
                 let (_foreground_turn, window_id) = {
                     let foreground_turn = profiler::journal::foreground_turn();
@@ -2023,6 +2044,7 @@ impl Window {
                 // Idle display-link ticks must neither consume a frame slot nor
                 // wake a demand-driven frame source.
                 if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval) {
+                    crate::frame_trace::end_with(crate::frame_trace::tag::SKIPPED, ft_pre_draw, 1);
                     // Don't lose a pending forced render to throttling.
                     deferred_force_render |= force_render;
                     // Deferred by throttling: ask demand-driven platforms to retry.
@@ -2071,8 +2093,11 @@ impl Window {
                     return;
                 }
 
+                crate::frame_trace::end(crate::frame_trace::tag::PRE_DRAW, ft_pre_draw);
                 let pending_next_frame_callbacks = next_frame_callbacks.take();
                 if !pending_next_frame_callbacks.is_empty() {
+                    let ft_next_frame = crate::frame_trace::begin_cpu();
+                    let ft_callbacks = pending_next_frame_callbacks.len() as u32;
                     handle
                         .update(&mut cx, |_, window, cx| {
                             for callback in pending_next_frame_callbacks {
@@ -2086,6 +2111,11 @@ impl Window {
                             )
                         })
                         .log_err();
+                    crate::frame_trace::end_with(
+                        crate::frame_trace::tag::NEXT_FRAME,
+                        ft_next_frame,
+                        ft_callbacks,
+                    );
                 }
 
                 let should_draw = invalidator.is_dirty() || force_render;
@@ -2106,10 +2136,18 @@ impl Window {
                                     // atlas tile references after a GPU device recovery.
                                     window.refresh();
                                 }
+                                let ft = crate::frame_trace::begin_cpu();
                                 let arena_clear_needed = window.draw(cx);
+                                crate::frame_trace::end(crate::frame_trace::tag::DRAW, ft);
+                                let ft = crate::frame_trace::begin_cpu();
                                 window.advance_scene_animations(cx);
+                                crate::frame_trace::end(crate::frame_trace::tag::ADVANCE, ft);
+                                let ft = crate::frame_trace::begin_cpu();
                                 window.present();
+                                crate::frame_trace::end(crate::frame_trace::tag::PRESENT, ft);
+                                let ft = crate::frame_trace::begin_cpu();
                                 arena_clear_needed.clear(cx);
+                                crate::frame_trace::end(crate::frame_trace::tag::ARENA, ft);
                             })
                             .with_context(|| {
                                 format!(
@@ -2122,8 +2160,12 @@ impl Window {
                 } else if needs_present {
                     handle
                         .update(&mut cx, |_, window, cx| {
+                            let ft = crate::frame_trace::begin_cpu();
                             window.advance_scene_animations(cx);
+                            crate::frame_trace::end(crate::frame_trace::tag::ADVANCE, ft);
+                            let ft = crate::frame_trace::begin_cpu();
                             window.present();
+                            crate::frame_trace::end(crate::frame_trace::tag::PRESENT, ft);
                         })
                         .with_context(|| {
                             format!("presenting frame for window {:?}", handle.window_id())
@@ -2131,6 +2173,7 @@ impl Window {
                         .log_err();
                 }
 
+                let ft_follow_up = crate::frame_trace::begin();
                 handle
                     .update(&mut cx, |_, window, _| {
                         if window.invalidator.is_dirty()
@@ -2159,6 +2202,7 @@ impl Window {
                 {
                     invalidator.wake_platform();
                 }
+                crate::frame_trace::end(crate::frame_trace::tag::FOLLOW_UP, ft_follow_up);
                 #[cfg(feature = "profiler")]
                 if !should_draw {
                     profiler::journal::record_frame_skipped(
@@ -2483,6 +2527,7 @@ impl Window {
             text_style_stack: crate::fast::text_style::TextStyleStack::default(),
             fast_glyph_bounds: crate::fast::glyphs::GlyphBoundsCache::default(),
             fast_layers: crate::fast::layers::WindowLayers::default(),
+            fast_idle_gpu: Default::default(),
             fast_composition: crate::fast::composition::WindowCompositionHandle::default(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
@@ -2523,7 +2568,7 @@ impl Window {
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
-            last_input_modality: InputModality::Mouse,
+            last_input_modality: initial_input_modality(),
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -3873,6 +3918,27 @@ impl Window {
         self.last_input_modality == InputModality::Touch
     }
 
+    /// Whether the raw touch event `event`, about to be dispatched, only
+    /// continues a scroll: the next step of a pan (or its end), or the touch
+    /// that catches a fling. Such an event reaches the content as scroll
+    /// events only, as a wheel does, never as a tap, a drag or a long press
+    /// (see `fast::layers::input::before_dispatch`).
+    pub(crate) fn touch_only_scrolls(&self, event: &TouchEvent) -> bool {
+        match event.phase {
+            crate::TouchPhase::Started => self.touch_gestures.has_momentum(),
+            crate::TouchPhase::Moved | crate::TouchPhase::Ended | crate::TouchPhase::Cancelled => {
+                self.touch_gestures.is_panning()
+            }
+        }
+    }
+
+    /// Whether a finger is on the screen or a fling is running: what the
+    /// content is about to see is not known yet (what idle GPU work waits
+    /// for, `fast::idle_gpu`).
+    pub(crate) fn touch_active(&self) -> bool {
+        self.touch_gestures.is_active()
+    }
+
     /// The current state of the keyboard's capslock
     pub fn capslock(&self) -> Capslock {
         crate::fast::dependencies::read_keys(self);
@@ -3976,6 +4042,7 @@ impl Window {
         self.text_system().finish_frame();
         crate::fast::global_id::GlobalIdCache::finish_frame(&mut self.global_ids);
         crate::fast::retained::finish_retained_frame(self);
+        crate::fast::idle_gpu::after_draw(self, cx);
         self.next_frame.finish(&mut self.rendered_frame);
 
         self.invalidator.set_phase(DrawPhase::Focus);

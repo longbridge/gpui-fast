@@ -8,6 +8,7 @@ mod dynamic_textures;
 mod em_metrics;
 mod font_resolution;
 mod global_id;
+mod idle_gpu;
 mod interactive_text;
 mod layers;
 mod layers_lists;

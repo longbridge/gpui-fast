@@ -31,7 +31,7 @@
 
 use collections::FxHashMap;
 
-use crate::fast::layers::COMPILED;
+use crate::fast::layers::layers_on;
 use crate::{
     App, Bounds, EntityId, Interactivity, IsZero, Pixels, PlatformInput, Point, Style, Window, px,
     size,
@@ -51,7 +51,7 @@ struct Before {
 /// a wheel event and the window has a layer whose view's notifications are
 /// counted. Called before the event's listeners run.
 pub(crate) fn begin_dispatch(window: &mut Window, cx: &App, event: &PlatformInput) {
-    let before = (COMPILED
+    let before = (layers_on()
         && matches!(event, PlatformInput::Scroll(_))
         && !window.fast_layers.layers.is_empty())
     .then(|| Before {

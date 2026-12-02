@@ -19,7 +19,7 @@ use std::{cell::RefCell, collections::hash_map::Entry, ops::Range, rc::Rc};
 use collections::{FxHashMap, FxHashSet};
 
 use crate::fast::dependencies::{RenderDependencies, StateVersion};
-use crate::fast::layers::COMPILED;
+use crate::fast::layers::layers_on;
 use crate::fast::layers::record::LayerRecord;
 use crate::{App, EntityId, GlobalElementId, Interactivity, PrepaintStateIndex, Window};
 
@@ -192,7 +192,7 @@ impl ScrollLog {
 /// the scroll handle it tracks, if any.
 /// It is remembered as painted, for scrolls and reads of it to be told apart.
 pub(crate) fn painted_container(window: &mut Window, element: &Interactivity) -> ScrollContainer {
-    if !COMPILED {
+    if !layers_on() {
         return ScrollContainer(None);
     }
     let id = crate::fast::global_id::current(window);
@@ -236,7 +236,7 @@ pub(crate) fn note_scrolled(window: &mut Window, container: &ScrollContainer) {
 /// painted it. A list has no id; its offset is known by its state, and the
 /// list by the id [`painted_list`] remembered it under, if it was painted.
 pub(crate) fn note_list_scrolled(window: &mut Window, version: &StateVersion, view: EntityId) {
-    if !COMPILED {
+    if !layers_on() {
         return;
     }
     let scrolls = &mut window.fast_layers.scrolls;
@@ -359,7 +359,7 @@ pub(crate) struct ListBuilt {
 
 /// Notes that a `list` is being built, by the render of the view holding it.
 pub(crate) fn note_list_built() {
-    if !COMPILED {
+    if !layers_on() {
         return;
     }
     let offsets = OFFSET_READS
@@ -401,7 +401,7 @@ pub(crate) fn list_built(start: usize, end: usize) -> Option<ListBuilt> {
 /// holding the container, as a wheel listener does.
 pub(crate) fn offset_set(version: &StateVersion, moved: bool) {
     crate::fast::dependencies::StateVersion::bump_if(version, moved);
-    if COMPILED && moved {
+    if layers_on() && moved {
         OFFSETS_SET.with_borrow_mut(|set| set.push(ScrollSource::of_state(version)));
     }
 }
@@ -412,7 +412,7 @@ pub(crate) fn offset_set(version: &StateVersion, moved: bool) {
 /// the list's content too, is not moved, and the list is drawn from its
 /// layer. Without layers it is moved, as for any change of the list.
 pub(crate) fn list_offset_set(version: &StateVersion) {
-    if COMPILED {
+    if layers_on() {
         OFFSETS_SET.with_borrow_mut(|set| set.push(ScrollSource::of_state(version)));
     } else {
         version.bump();
@@ -438,7 +438,7 @@ pub(crate) fn note_at_end_read(version: &StateVersion, at_end: Option<bool>) {
 
 #[inline]
 fn note_read(version: &StateVersion, read: Read) {
-    if !COMPILED {
+    if !layers_on() {
         return;
     }
     OFFSET_READS.with_borrow_mut(|log| {
@@ -604,7 +604,7 @@ pub(crate) fn render_read_offset(dependencies: &RenderDependencies, source: &Scr
 /// is not known this frame — the list's layer is not being decided on — it
 /// is taken for a read of the offset.
 pub(crate) fn offset_read_changed(window: &Window, dependencies: &RenderDependencies) -> bool {
-    if !COMPILED {
+    if !layers_on() {
         return false;
     }
     let scrolls = &window.fast_layers.scrolls;
@@ -726,6 +726,12 @@ fn owner_notified_otherwise(window: &Window, id: &GlobalElementId) -> bool {
     }
 }
 
+/// How many of a list's rows may animate in one frame without the list being
+/// given up: each is rendered again, alone, on every frame its animation runs
+/// (see [`animation_frame_requested`]), which costs less than drawing the list
+/// without its layer only while it is a few.
+const MAX_ANIMATING_ROWS: usize = 2;
+
 /// Whether the content of the scroll container `id` asked for an animation
 /// frame while this frame or the last was drawn: an element in it, or a view
 /// drawn inside the container last frame, did. What it animates changes
@@ -739,6 +745,16 @@ fn owner_notified_otherwise(window: &Window, id: &GlobalElementId) -> bool {
 /// container is drawn inside, around the one holding it, leaves the layer
 /// composited; one asked for by the view holding it is seen by
 /// [`owner_animating`].
+///
+/// A list's row that animates through a view of its own — an auto-advancing
+/// pager, a ticking timer — is not the whole list's content: the request
+/// notifies that view on the next frame, and the row it is drawn in, a row
+/// the layer holds, is rendered again, alone, as for any change of what it
+/// reads (see `lists::changed_rows`), while the rest of the list stays
+/// composited. That holds while no more than [`MAX_ANIMATING_ROWS`] rows
+/// animate in the same frame; past that, and for what the view holding the
+/// list asks for from inside its rows (its own elements, which no row owns),
+/// the list is on today's path while the animation runs.
 pub(crate) fn animation_frame_requested(window: &Window, id: &GlobalElementId) -> bool {
     let scrolls = &window.fast_layers.scrolls;
     let requested = scrolls.animation_frames.borrow();
@@ -746,14 +762,57 @@ pub(crate) fn animation_frame_requested(window: &Window, id: &GlobalElementId) -
         return false;
     }
     let mut requests = requested.iter().chain(&scrolls.animation_frames_before);
-    if requests.any(|request| request.inside(id)) {
+    let list = window
+        .fast_layers
+        .layers
+        .get(id)
+        .is_some_and(|layer| layer.rows.list);
+    // The views of rows the layer holds, whose requests are the rows'.
+    let mut row_views: Vec<EntityId> = Vec::new();
+    if list {
+        let owner = owner_view(window);
+        let mut rows: Vec<usize> = Vec::new();
+        for request in requests.by_ref() {
+            if Some(request.view) == owner {
+                if request.inside(id) {
+                    return true;
+                }
+                continue;
+            }
+            let held = crate::fast::layers::lists::rows_of_view(window, id, request.view);
+            if !held.is_empty() {
+                for row in held {
+                    if !rows.contains(&row) {
+                        rows.push(row);
+                    }
+                }
+                if !row_views.contains(&request.view) {
+                    row_views.push(request.view);
+                }
+                continue;
+            }
+            // A view drawn in the list's content that no row holds: the
+            // layer's content, whatever it is, that nothing re-renders alone.
+            if request.inside(id)
+                && crate::fast::layers::lists::any_held_view(window, id, |view| {
+                    view == request.view
+                })
+            {
+                return true;
+            }
+        }
+        if rows.len() > MAX_ANIMATING_ROWS {
+            return true;
+        }
+    } else if requests.any(|request| request.inside(id)) {
         return true;
     }
     let animating = |view: EntityId| {
-        requested
-            .iter()
-            .chain(&scrolls.animation_frames_before)
-            .any(|request| request.view == view)
+        !row_views.contains(&view)
+            && requested
+                .iter()
+                .chain(&scrolls.animation_frames_before)
+                .any(|request| request.view == view)
     };
     any_content_view(window, id, animating)
         || crate::fast::layers::lists::any_held_view(window, id, animating)
@@ -790,7 +849,7 @@ pub(crate) fn owner_animating(window: &Window, id: &GlobalElementId) -> bool {
 /// [`Window::request_animation_frame`] does, and from where: the element
 /// being drawn, and the layer whose content it is drawn in, if any.
 pub(crate) fn note_animation_frame(window: &Window, view: EntityId) {
-    if COMPILED {
+    if layers_on() {
         let request = AnimationRequest {
             view,
             path: window.element_id_stack.global_id(),
@@ -814,13 +873,15 @@ pub(crate) fn note_animation_frame(window: &Window, view: EntityId) {
 /// leave that code with stale bounds, so the container is kept off its
 /// layer as for an anchored element.
 pub(crate) fn note_uncarried(window: &mut Window) {
-    if COMPILED && let Some(id) = window.fast_layers.painting.as_ref().map(|p| p.id.clone()) {
+    if layers_on()
+        && let Some(id) = window.fast_layers.painting.as_ref().map(|p| p.id.clone())
+    {
         window.fast_layers.scrolls.anchored.push(id);
     }
 }
 
 pub(crate) fn note_anchored(window: &mut Window) {
-    if COMPILED && !window.fast_layers.layers.is_empty() {
+    if layers_on() && !window.fast_layers.layers.is_empty() {
         let id = crate::fast::global_id::current(window);
         // A list has no id its rows' ids start with (see
         // `lists::content_prefix`): the layer being painted is noted too.
@@ -902,7 +963,7 @@ pub(crate) fn watched_notifies() -> FxHashMap<EntityId, u64> {
 /// [`crate::App::notify`].
 #[inline]
 pub(crate) fn note_notify(entity: EntityId) {
-    if COMPILED {
+    if layers_on() {
         OWNER_NOTIFIES.with_borrow_mut(|watched| {
             if let Some(notifies) = watched.get_mut(&entity) {
                 notifies.notifies += 1;
@@ -928,12 +989,37 @@ pub(crate) fn scroll_only(
     id: &GlobalElementId,
     record: &LayerRecord,
 ) -> bool {
+    scroll_only_why(window, cx, id, record).is_none()
+}
+
+/// [`scroll_only`]: what stands in the way of the frame being one, if
+/// anything, as a short static reason, from the first of the conditions
+/// above that fails (the same order, so nothing is evaluated that
+/// `scroll_only` would not). For the decision log (see
+/// [`crate::fast::layers::decision_log`]).
+pub(crate) fn scroll_only_why(
+    window: &Window,
+    cx: &App,
+    id: &GlobalElementId,
+    record: &LayerRecord,
+) -> Option<&'static str> {
     let source = window.fast_layers.scrolls.source(id);
-    !changed(window, cx, &record.dependencies, source.as_ref())
-        && window.hovers_unchanged(&record.hovers)
-        && !nested_container_scrolled(window, id)
-        && !content_view_notified(window, id, record)
-        && owner_scrolled_only(window, cx, id, source.as_ref())
+    if changed(window, cx, &record.dependencies, source.as_ref()) {
+        return Some("content_deps_changed");
+    }
+    if !window.hovers_unchanged(&record.hovers) {
+        return Some("hover_changed");
+    }
+    if nested_container_scrolled(window, id) {
+        return Some("nested_container_scrolled");
+    }
+    if content_view_notified(window, id, record) {
+        return Some("content_view_notified");
+    }
+    match owner_change_why(window, cx, id, source.as_ref()) {
+        (OwnerChange::Scrolled, _) => None,
+        (_, why) => Some(why),
+    }
 }
 
 /// The views drawn inside a scroll container's content this frame, which
@@ -1029,13 +1115,24 @@ fn owner_change(
     id: &GlobalElementId,
     source: Option<&ScrollSource>,
 ) -> OwnerChange {
+    owner_change_why(window, cx, id, source).0
+}
+
+/// [`owner_change`], and the reason for it as a short static string, for the
+/// decision log (see [`crate::fast::layers::decision_log`]).
+fn owner_change_why(
+    window: &Window,
+    cx: &App,
+    id: &GlobalElementId,
+    source: Option<&ScrollSource>,
+) -> (OwnerChange, &'static str) {
     let notified = owner_notified_otherwise(window, id);
     let Some(owner) = owner(window) else {
-        return OwnerChange::Changed;
+        return (OwnerChange::Changed, "owner_unknown");
     };
     let Some(index) = window.rendered_frame.retained.find(owner) else {
         // Not drawn last frame as a retained view: nothing tells what it read.
-        return OwnerChange::Changed;
+        return (OwnerChange::Changed, "owner_not_retained");
     };
     let owner = &window.rendered_frame.retained.records[index];
     // A view drawn inside the content renders while the owner lays out,
@@ -1089,15 +1186,18 @@ fn owner_change(
         }
         _ => own,
     };
-    if content_view_dirty
-        || source.is_some_and(|source| render_read_offset(own, source))
-        || offset_read_changed(window, own)
-    {
-        OwnerChange::Changed
-    } else if notified || changed(window, cx, own, source) {
-        OwnerChange::Rerendered
+    if content_view_dirty {
+        (OwnerChange::Changed, "content_view_dirty")
+    } else if source.is_some_and(|source| render_read_offset(own, source)) {
+        (OwnerChange::Changed, "owner_render_read_offset")
+    } else if offset_read_changed(window, own) {
+        (OwnerChange::Changed, "owner_offset_read_changed")
+    } else if notified {
+        (OwnerChange::Rerendered, "owner_notified")
+    } else if changed(window, cx, own, source) {
+        (OwnerChange::Rerendered, "owner_deps_changed")
     } else {
-        OwnerChange::Scrolled
+        (OwnerChange::Scrolled, "scrolled")
     }
 }
 
