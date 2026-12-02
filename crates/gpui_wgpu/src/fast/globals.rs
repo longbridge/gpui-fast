@@ -98,19 +98,36 @@ impl SceneGlobals {
     }
 }
 
+/// How many frames a depth attachment nothing draws into is kept: a scroll
+/// that rasterizes a tile only now and then (a layer's tiles, a size of their
+/// own) would otherwise make it again for each, a texture allocation the GL
+/// driver pays for in the frame that needs it.
+const DEPTH_KEEP_FRAMES: u64 = 600;
+
 /// Depth attachments by size, kept while frames use them.
 #[derive(Default)]
 pub(crate) struct DepthTargets {
-    targets: Vec<(u32, u32, wgpu::Texture, wgpu::TextureView, bool)>,
+    targets: Vec<DepthTarget>,
+    frame: u64,
+}
+
+struct DepthTarget {
+    width: u32,
+    height: u32,
+    #[allow(dead_code, reason = "the view keeps the texture alive")]
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    last_used: u64,
 }
 
 impl DepthTargets {
-    /// Starts a frame: forgets which targets the last frame used.
+    /// Starts a frame: forgets the targets nothing has drawn into for a long
+    /// while.
     pub(crate) fn begin_frame(&mut self) {
-        self.targets.retain(|target| target.4);
-        for target in &mut self.targets {
-            target.4 = false;
-        }
+        self.frame += 1;
+        let frame = self.frame;
+        self.targets
+            .retain(|target| target.last_used + DEPTH_KEEP_FRAMES >= frame);
     }
 
     /// Makes a depth target of `width` by `height` ready for the frame.
@@ -118,9 +135,9 @@ impl DepthTargets {
         if let Some(target) = self
             .targets
             .iter_mut()
-            .find(|target| target.0 == width && target.1 == height)
+            .find(|target| target.width == width && target.height == height)
         {
-            target.4 = true;
+            target.last_used = self.frame;
             return;
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -138,13 +155,19 @@ impl DepthTargets {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.targets.push((width, height, texture, view, true));
+        self.targets.push(DepthTarget {
+            width,
+            height,
+            texture,
+            view,
+            last_used: self.frame,
+        });
     }
 
     pub(crate) fn view(&self, width: u32, height: u32) -> Option<&wgpu::TextureView> {
         self.targets
             .iter()
-            .find(|target| target.0 == width && target.1 == height)
-            .map(|target| &target.3)
+            .find(|target| target.width == width && target.height == height)
+            .map(|target| &target.view)
     }
 }

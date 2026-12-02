@@ -35,10 +35,13 @@ use crate::WgpuAtlas;
 use crate::fast::bind_groups::BindGroupCache;
 use crate::fast::globals::{DepthTargets, SceneGlobals};
 use crate::fast::layers::{TileCache, composite, raster};
+use crate::fast::lean_shaders::PipelineSet;
 use crate::fast::pass_state::PassState;
+use crate::pipelines::PipelineKind;
 use crate::wgpu_renderer::{
     GlobalParams, InstanceData, WgpuBindGroupLayouts, WgpuPipelines, WgpuRendererCore,
 };
+use quad_plan::QuadPlan;
 
 /// The renderer's state that outlives a frame.
 #[derive(Default)]
@@ -47,10 +50,36 @@ pub(crate) struct FrameState {
     pub(crate) globals: SceneGlobals,
     pub(crate) depth: DepthTargets,
     pub(crate) layers: TileCache,
+    /// The rounded clips' data texture, flags and bind group of each scene a
+    /// frame draws, kept from frame to frame.
+    pub(crate) clips: crate::fast::rounded_clip::ClipCache,
     paints: Vec<PathPaint>,
     curves: Vec<PathCurve>,
     tiles: Vec<PathTile>,
     scene_globals: Vec<GlobalParams>,
+}
+
+/// What recording a frame left to do with its commands.
+pub(crate) enum Submitted {
+    /// Submitted, as the submission with this index (the pixel tests wait on
+    /// it).
+    #[cfg_attr(not(all(test, feature = "test-support")), allow(dead_code))]
+    Now(wgpu::SubmissionIndex),
+    /// Not submitted: the host does it, on its render thread
+    /// (`fast::render_thread`), when `FrameTarget::defer_submit` was set.
+    Later(wgpu::CommandBuffer),
+}
+
+impl Submitted {
+    /// The index of the submission, of a frame that was not deferred (the
+    /// pixel tests wait on it).
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn index(self) -> wgpu::SubmissionIndex {
+        match self {
+            Submitted::Now(index) => index,
+            Submitted::Later(_) => unreachable!("the frame's submission was deferred"),
+        }
+    }
 }
 
 /// The GPU objects a frame is recorded with, borrowed from whoever owns them:
@@ -72,6 +101,12 @@ pub(crate) struct FrameTarget<'a> {
     /// The format of the frame's texture, which tiles share.
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) premultiplied_alpha: bool,
+    /// The backend the frame is recorded for: passes and encoders get no
+    /// debug label on GL (`debug_labels`).
+    pub(crate) backend: wgpu::Backend,
+    /// Hand the frame's command buffer back (`Submitted::Later`) instead of
+    /// submitting it.
+    pub(crate) defer_submit: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +168,8 @@ impl FrameHost for WgpuRendererCore {
             gamma_size: size_of::<crate::wgpu_renderer::GammaParams>() as u64,
             format: self.target_format,
             premultiplied_alpha: resources.pipelines.premultiplied_alpha,
+            backend: self.adapter_info.backend,
+            defer_submit: self.defer_submit,
         })
     }
 }
@@ -234,7 +271,7 @@ pub(crate) fn record_frame(
     frame_view: &wgpu::TextureView,
     size: gpui::Size<gpui::DevicePixels>,
     clear_color: wgpu::Color,
-) -> Result<Option<wgpu::SubmissionIndex>> {
+) -> Result<Option<Submitted>> {
     record_into(renderer, scene, frame_view, size, clear_color).map(Some)
 }
 
@@ -246,7 +283,7 @@ pub(crate) fn record_into(
     frame_view: &wgpu::TextureView,
     size: gpui::Size<gpui::DevicePixels>,
     clear: wgpu::Color,
-) -> Result<wgpu::SubmissionIndex> {
+) -> Result<Submitted> {
     // The state is taken for the frame so that it can change while the host
     // lends out the GPU objects.
     let mut state = std::mem::take(host.frame_state());
@@ -262,9 +299,10 @@ fn record_with(
     frame_view: &wgpu::TextureView,
     size: gpui::Size<gpui::DevicePixels>,
     clear: wgpu::Color,
-) -> Result<wgpu::SubmissionIndex> {
+) -> Result<Submitted> {
     state.bind_groups.begin_frame();
     state.depth.begin_frame();
+    state.clips.begin_frame();
 
     // The layer tiles to rasterize before the frame draws them.
     let planned = state
@@ -283,10 +321,10 @@ fn record_with(
     let mut scenes = Vec::with_capacity(rasters.len() + 1);
     let mut raster_indices = Vec::with_capacity(rasters.len());
     for raster in &rasters {
-        let tile_size = scene.layers.frames[raster.layer].tile_size;
+        let layer = &scene.layers.frames[raster.layer];
         raster_indices.push(plan_scene(
             &raster.scene,
-            (tile_size, tile_size),
+            (layer.tile_width(), layer.tile_height()),
             false,
             &mut scenes,
             &mut path_data,
@@ -295,7 +333,10 @@ fn record_with(
     let viewport = (size.width.0 as u32, size.height.0 as u32);
     plan_scene(scene, viewport, false, &mut scenes, &mut path_data);
 
-    let result = upload(host, &state.bind_groups, &scenes, &paints, &curves, &tiles)
+    let mark = gpui::frame_trace::begin_cpu();
+    let uploaded = upload(host, &state.bind_groups, &scenes, &paints, &curves, &tiles);
+    gpui::frame_trace::end(gpui::frame_trace::tag::UPLOAD, mark);
+    let result = uploaded
         .with_context(|| {
             format!(
                 "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites, {} layer tiles to rasterize",
@@ -330,8 +371,10 @@ fn record_with(
             state.globals.write(&target, &globals);
             state.depth.ensure(target.device, viewport.0, viewport.1);
             for raster in &rasters {
-                let tile_size = scene.layers.frames[raster.layer].tile_size;
-                state.depth.ensure(target.device, tile_size, tile_size);
+                let layer = &scene.layers.frames[raster.layer];
+                state
+                    .depth
+                    .ensure(target.device, layer.tile_width(), layer.tile_height());
             }
             let graph = DrawGraph {
                 scenes: &scenes,
@@ -589,11 +632,12 @@ fn record(
     rasters: &[raster::TileRaster],
     raster_indices: &[usize],
     graph: &DrawGraph,
-) -> wgpu::SubmissionIndex {
+) -> Submitted {
+    let mark = gpui::frame_trace::begin_cpu();
     let mut encoder = target
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("main_encoder"),
+            label: crate::debug_labels::hal_label(target.backend, "main_encoder"),
         });
     // Scenes are planned and uploaded tiles first, the frame's own last.
     for (index, tile) in rasters.iter().enumerate() {
@@ -622,7 +666,15 @@ fn record(
             graph,
         },
     );
-    target.queue.submit(std::iter::once(encoder.finish()))
+    let commands = encoder.finish();
+    gpui::frame_trace::end(gpui::frame_trace::tag::RECORD, mark);
+    if target.defer_submit {
+        return Submitted::Later(commands);
+    }
+    let mark = gpui::frame_trace::begin_cpu();
+    let submission = target.queue.submit(std::iter::once(commands));
+    gpui::frame_trace::end(gpui::frame_trace::tag::SUBMIT, mark);
+    Submitted::Now(submission)
 }
 
 /// A scene to draw, where, and with what.
@@ -644,11 +696,16 @@ enum StepKind {
 struct DrawStep {
     scene: usize,
     kind: StepKind,
+    /// The rounded clip scope the step is inside, if any: a step inside one
+    /// is drawn with the clipped set of pipelines and binds the clip group,
+    /// a step outside is drawn with the plain set and binds none.
     clip: Option<usize>,
     /// The viewport depth range the step is drawn with.
     depth: (f32, f32),
     /// For a path batch, its tiles in the frame's path tiles.
     tiles: Range<u32>,
+    /// For a quad batch, which programs draw it (`quad_plan`).
+    quads: QuadPlan,
 }
 
 /// Collects the draws of scene `index`, whose depths map into `range` of the
@@ -683,6 +740,7 @@ fn collect_steps(
             clip: binding,
             depth: range,
             tiles: 0..0,
+            quads: QuadPlan::Nothing,
         });
     }
     let mut quad_cursor = 0u32;
@@ -750,12 +808,21 @@ fn collect_steps(
                 (depth, depth)
             }
         };
+        let quads = match &batch {
+            // A scene that has an opaque pass leaves its opaque rectangles to
+            // it; the content of a rounded clip scope has none.
+            PrimitiveBatch::Quads(range) => {
+                quad_plan::plan(&scene.quads[range.clone()], !plan.clipped, plan.viewport)
+            }
+            _ => QuadPlan::Nothing,
+        };
         steps.push(DrawStep {
             scene: index,
             kind: StepKind::Batch(batch),
             clip: binding,
             depth,
             tiles,
+            quads,
         });
     }
 }
@@ -797,7 +864,8 @@ pub(crate) fn draw_scene(
         &mut clip_sets,
     );
     let clip_data = (!clip_sets.is_empty()).then(|| {
-        target.bind_group_layouts.fast_rounded_clip.clip_sets(
+        state.clips.bind(
+            &target.bind_group_layouts.fast_rounded_clip,
             target.device,
             target.queue,
             &clip_sets,
@@ -810,7 +878,7 @@ pub(crate) fn draw_scene(
     let clip_alignment = clip_data.as_ref().map_or(0, |data| data.1);
 
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some(draw.label),
+        label: crate::debug_labels::hal_label(target.backend, draw.label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: draw.view,
             resolve_target: None,
@@ -837,10 +905,28 @@ pub(crate) fn draw_scene(
         let scene = graph.scenes[step.scene].scene;
         let scene_globals = state.globals.bind_group(step.scene);
         debug_assert!(step.scene < globals.len());
-        let clip_offset = step
-            .clip
-            .map_or(0, |index| (index as u32 + 1) * clip_alignment);
-        pass.set_bind_group(3, clip_binding, &[clip_offset]);
+        // A step inside a rounded clip scope is drawn with the clipped set of
+        // pipelines, whose layouts have the clip group (group 3), bound here
+        // for every such step as it always was; one outside, with the plain
+        // set, which has none: nothing binds group 3 for it. The plain and the
+        // clipped sets share the other bind groups' layouts, so `bound`'s
+        // pipeline and bind-group tracking holds across the two.
+        debug_assert_eq!(
+            step.clip.is_some(),
+            graph.scenes[step.scene].clipped,
+            "a scene is clipped exactly when it is drawn inside a rounded clip"
+        );
+        let set = match step.clip {
+            Some(index) => {
+                let clip_offset = (index as u32 + 1) * clip_alignment;
+                pass.set_bind_group(3, clip_binding, &[clip_offset]);
+                PipelineSet::Clipped
+            }
+            None => PipelineSet::Plain,
+        };
+        // A pipeline nothing has made yet is made here, when its batch is
+        // drawn (`crate::pipelines`).
+        let pipeline = |kind: PipelineKind| pipelines.get(set, kind);
         if viewport != Some(step.depth) {
             pass.set_viewport(
                 0.,
@@ -854,7 +940,11 @@ pub(crate) fn draw_scene(
         }
         let batch = match step.kind {
             StepKind::Opaque => {
-                bound.set_pipeline(&mut pass, &pipelines.opaque_quads);
+                debug_assert!(step.clip.is_none(), "a clip scope has no opaque pass");
+                bound.set_pipeline(
+                    &mut pass,
+                    pipelines.get(PipelineSet::Plain, PipelineKind::Opaque),
+                );
                 bound.set_bind_group(&mut pass, 0, scene_globals);
                 bound.set_bind_group(&mut pass, 1, &upload.quads.group);
                 pass.draw(0..4, 0..scene.quads.len() as u32);
@@ -863,20 +953,40 @@ pub(crate) fn draw_scene(
             StepKind::Batch(batch) => batch,
         };
         match batch {
-            PrimitiveBatch::Quads(range) => draw_batch(
-                &mut pass,
-                &mut bound,
-                scene_globals,
-                &pipelines.quads,
-                &upload.quads,
-                None,
-                range,
-            ),
+            PrimitiveBatch::Quads(range) => {
+                // The programs the batch's quads need (`quad_plan`): each
+                // draws the whole instance range and its vertex shader culls
+                // the quads of the other's class.
+                let (flat, shaped, complete) = match step.quads {
+                    QuadPlan::Nothing => (false, false, false),
+                    QuadPlan::Flat => (true, false, false),
+                    QuadPlan::Shaped => (false, true, false),
+                    QuadPlan::FlatThenShaped => (true, true, false),
+                    QuadPlan::Complete(_) => (false, false, true),
+                };
+                for (wanted, kind) in [
+                    (flat, PipelineKind::QuadsFlat),
+                    (shaped, PipelineKind::QuadsShaped),
+                    (complete, PipelineKind::Quads),
+                ] {
+                    if wanted {
+                        draw_batch(
+                            &mut pass,
+                            &mut bound,
+                            scene_globals,
+                            pipeline(kind),
+                            &upload.quads,
+                            None,
+                            range.clone(),
+                        );
+                    }
+                }
+            }
             PrimitiveBatch::Shadows(range) => draw_batch(
                 &mut pass,
                 &mut bound,
                 scene_globals,
-                &pipelines.shadows,
+                pipeline(PipelineKind::Shadows),
                 &upload.shadows,
                 None,
                 range,
@@ -888,7 +998,7 @@ pub(crate) fn draw_scene(
                 if step.tiles.is_empty() {
                     continue;
                 }
-                bound.set_pipeline(&mut pass, &pipelines.path_tiles);
+                bound.set_pipeline(&mut pass, pipeline(PipelineKind::PathTiles));
                 bound.set_bind_group(&mut pass, 0, scene_globals);
                 bound.set_bind_group(&mut pass, 1, group);
                 let first = graph.paths.tiles_first;
@@ -898,7 +1008,7 @@ pub(crate) fn draw_scene(
                 &mut pass,
                 &mut bound,
                 scene_globals,
-                &pipelines.underlines,
+                pipeline(PipelineKind::Underlines),
                 &upload.underlines,
                 None,
                 range,
@@ -912,7 +1022,7 @@ pub(crate) fn draw_scene(
                     &mut pass,
                     &mut bound,
                     scene_globals,
-                    &pipelines.mono_sprites,
+                    pipeline(PipelineKind::MonoSprites),
                     &upload.monochrome_sprites,
                     Some(&texture),
                     range,
@@ -927,10 +1037,7 @@ pub(crate) fn draw_scene(
                     &mut pass,
                     &mut bound,
                     scene_globals,
-                    pipelines
-                        .subpixel_sprites
-                        .as_ref()
-                        .unwrap_or(&pipelines.mono_sprites),
+                    pipeline(pipelines.subpixel_kind()),
                     &upload.subpixel_sprites,
                     Some(&texture),
                     range,
@@ -948,11 +1055,16 @@ pub(crate) fn draw_scene(
                     ) else {
                         continue;
                     };
+                    let kind = if quad_plan::sprites_are_simple(&sprites[run.clone()]) {
+                        PipelineKind::PolySpritesSimple
+                    } else {
+                        PipelineKind::PolySprites
+                    };
                     draw_batch(
                         &mut pass,
                         &mut bound,
                         scene_globals,
-                        &pipelines.poly_sprites,
+                        pipeline(kind),
                         &upload.polychrome_sprites,
                         Some(&texture_bind_group("layer_tile_bind_group", view)),
                         run,
@@ -964,11 +1076,20 @@ pub(crate) fn draw_scene(
                 else {
                     continue;
                 };
+                // A batch of plain images needs none of the rounded-corner and
+                // grayscale code; a batch with any other is drawn whole with
+                // the complete program.
+                let kind =
+                    if quad_plan::sprites_are_simple(&scene.polychrome_sprites[range.clone()]) {
+                        PipelineKind::PolySpritesSimple
+                    } else {
+                        PipelineKind::PolySprites
+                    };
                 draw_batch(
                     &mut pass,
                     &mut bound,
                     scene_globals,
-                    &pipelines.poly_sprites,
+                    pipeline(kind),
                     &upload.polychrome_sprites,
                     Some(&texture),
                     range,
@@ -1038,5 +1159,14 @@ fn draw_batch(
     );
 }
 
+// Which programs draw a batch of quads, and of images.
+pub(crate) mod quad_plan;
+
 #[cfg(all(test, feature = "test-support", not(target_family = "wasm")))]
 mod tests;
+
+#[cfg(all(test, feature = "test-support", not(target_family = "wasm")))]
+mod shaped;
+
+#[cfg(all(test, feature = "test-support", not(target_family = "wasm")))]
+mod split;

@@ -102,10 +102,8 @@ fn read_background(cursor: ptr<function, InstanceCursor>) -> Background {
         read_word(cursor),
         read_hsla(cursor),
         read_f32(cursor),
-        array<LinearColorStop, 2>(
-            read_color_stop(cursor),
-            read_color_stop(cursor),
-        ),
+        read_color_stop(cursor),
+        read_color_stop(cursor),
         read_word(cursor),
     );
 }
@@ -172,15 +170,13 @@ fn load_quad(instance_id: u32) -> Quad {
             texel2.w,
             Hsla(values3.x, values3.y, values3.z, values3.w),
             values4.x,
-            array<LinearColorStop, 2>(
-                LinearColorStop(
-                    Hsla(values4.y, values4.z, values4.w, values5.x),
-                    values5.y,
-                ),
-                LinearColorStop(
-                    Hsla(values5.z, values5.w, values6.x, values6.y),
-                    values6.z,
-                ),
+            LinearColorStop(
+                Hsla(values4.y, values4.z, values4.w, values5.x),
+                values5.y,
+            ),
+            LinearColorStop(
+                Hsla(values5.z, values5.w, values6.x, values6.y),
+                values6.z,
             ),
             texel6.w,
         ),

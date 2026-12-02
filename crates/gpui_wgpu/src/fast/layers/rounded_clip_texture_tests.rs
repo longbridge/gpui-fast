@@ -19,6 +19,7 @@ fn texture_renderer() -> crate::wgpu_renderer::WgpuHeadlessRenderer {
         wgpu::CompositeAlphaMode::Opaque,
         false,
         true,
+        crate::pipelines::Policy::Eager,
     );
     let (instances, capacity) = crate::wgpu_renderer::WgpuRendererCore::create_instance_texture(
         device,

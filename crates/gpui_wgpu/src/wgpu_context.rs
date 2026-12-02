@@ -374,7 +374,7 @@ impl WgpuContext {
         let descriptor = wgpu::InstanceDescriptor {
             backends,
             flags: wgpu::InstanceFlags::default(),
-            backend_options: wgpu::BackendOptions::default(),
+            backend_options: crate::debug_labels::backend_options(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display: Some(Box::new(WebDisplaySource)),
         };
@@ -490,7 +490,8 @@ impl WgpuContext {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             flags: wgpu::InstanceFlags::default(),
-            backend_options: wgpu::BackendOptions::default(),
+            // The GL backend's debug functions are off: see `debug_labels`.
+            backend_options: crate::debug_labels::backend_options(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,
         })

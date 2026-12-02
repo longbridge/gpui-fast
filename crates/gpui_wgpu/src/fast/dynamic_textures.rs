@@ -294,7 +294,11 @@ impl TextureStaging {
 
         let encoder = self.encoder.get_or_insert_with(|| {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("dynamic_texture_upload"),
+                // None on GL (`debug_labels`), once per flush.
+                label: crate::debug_labels::hal_label(
+                    device.adapter_info().backend,
+                    "dynamic_texture_upload",
+                ),
             })
         });
         encoder.copy_buffer_to_texture(
