@@ -78,3 +78,26 @@ Logging itself can affect frame pacing; capture short runs and compare with logg
 
 This app pins Git revisions. Local fork edits require Cargo path patches (including
 wgpu) or newly published revisions before they appear in a tablet build.
+
+## Surface RT performance
+
+The GLES 2 renderer trims rounded fills and borders to avoid unnecessary
+fragment work, skips transparent fills, and folds a leading opaque full-window
+background into the render-pass clear when its coverage is exact. Primitive
+order, content masks, translucent colors, and rounded edges remain respected.
+Set `GPUI_GLES2_SHAPE_TRIMMING=0` or `GPUI_GLES2_CLEAR_BACKGROUND=0` to disable
+the respective optimization for comparisons.
+
+When the platform requests compositor-paced presentation, the renderer uses
+Immediate mode only if the EGL configuration supports a zero swap interval;
+otherwise it retains FIFO. The pinned companion wgpu revision enables
+GL_APPLE_sync fences only when the extension and all required functions are
+available. Unsupported contexts retain the synchronous GLES 2 fallback.
+The backend also caches texture sampler parameters within a command buffer
+and avoids a temporary CPU allocation when copying between distinct buffers.
+
+On the tablet, controlled full-window background comparisons averaged about
+50 FPS with folding enabled versus 39–41 FPS without it. These measurements
+include scene and compositor work and vary with power settings and workload.
+The rejected upload-reuse experiment is not included. App-specific overlay
+changes are maintained in the demo application, not in this renderer.

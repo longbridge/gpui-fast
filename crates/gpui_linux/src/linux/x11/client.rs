@@ -80,7 +80,7 @@ pub(crate) const XINPUT_ALL_DEVICE_GROUPS: xinput::DeviceId = 1;
 const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 
 pub(crate) struct WindowRef {
-    window: X11WindowStatePtr,
+    pub(crate) window: X11WindowStatePtr,
     refresh_state: Option<RefreshState>,
     last_visibility: Visibility,
     is_mapped: bool,
