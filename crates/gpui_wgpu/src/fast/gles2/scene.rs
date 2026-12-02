@@ -423,6 +423,7 @@ impl Planner<'_> {
                 PrimitiveBatch::Underlines(_) => self.warn("underlines"),
                 PrimitiveBatch::SubpixelSprites { .. } => self.warn("subpixel sprites"),
                 PrimitiveBatch::Surfaces(_) => self.warn("native surfaces"),
+                PrimitiveBatch::NativeViews(_) => {}
             }
         }
         draws

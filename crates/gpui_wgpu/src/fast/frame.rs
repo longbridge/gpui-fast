@@ -234,8 +234,8 @@ pub(crate) fn record_frame(
     frame_view: &wgpu::TextureView,
     size: gpui::Size<gpui::DevicePixels>,
     clear_color: wgpu::Color,
-) -> Result<Option<wgpu::SubmissionIndex>> {
-    record_into(renderer, scene, frame_view, size, clear_color).map(Some)
+) -> Result<wgpu::SubmissionIndex> {
+    record_into(renderer, scene, frame_view, size, clear_color)
 }
 
 /// Records `scene` into `frame_view`, of `size`, cleared to `clear` first, and
