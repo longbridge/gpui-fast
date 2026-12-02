@@ -193,70 +193,88 @@ pub(crate) fn settle_measured_leaves(
 ) {
     let mut leaves = mem::take(&mut engine.retention.measured_leaves);
     let scale_factor = window.scale_factor();
-    let mut carried = mem::take(&mut engine.retention.carried_leaves);
     let mut settled_carried = Vec::new();
-    carried.retain(|node| {
-        // Measured in this computation: the loop below settles it already.
-        if leaves.0.contains_key(node) {
-            return false;
-        }
-        // Under another root: left for the computation that lays it out.
-        if !is_under(&engine.taffy, *node, root) {
-            return true;
-        }
-        settled_carried.push(*node);
-        false
-    });
-    engine.retention.carried_leaves = carried;
-    let carried_widths = settled_carried
-        .into_iter()
-        .map(|node| (node, Some(Pixels(-1.))));
-    let measured: Vec<_> = leaves.0.drain().chain(carried_widths).collect();
-    for (node, width) in measured {
-        let Ok(layout) = engine.taffy.layout(node) else {
-            continue;
-        };
-        let content = Size {
-            width: Pixels(
-                (layout.size.width
-                    - layout.padding.left
-                    - layout.padding.right
-                    - layout.border.left
-                    - layout.border.right)
-                    .max(0.)
-                    / scale_factor,
-            ),
-            height: Pixels(
-                (layout.size.height
-                    - layout.padding.top
-                    - layout.padding.bottom
-                    - layout.border.top
-                    - layout.border.bottom)
-                    .max(0.)
-                    / scale_factor,
-            ),
-        };
-        if width == Some(content.width) {
-            continue;
-        }
-        let Some(context) = engine.taffy.get_node_context_mut(node) else {
-            continue;
-        };
-        engine.retention.stats.measure_calls += 1;
-        (context.measure)(
-            Size {
-                width: Some(content.width),
-                height: Some(content.height),
-            },
-            Size {
-                width: AvailableSpace::Definite(content.width),
-                height: AvailableSpace::Definite(content.height),
-            },
-            window,
-            cx,
-        );
+    if !engine.retention.carried_leaves.is_empty() {
+        let mut carried = mem::take(&mut engine.retention.carried_leaves);
+        carried.retain(|node| {
+            // Measured in this computation: the loop below settles it already.
+            if leaves.0.contains_key(node) {
+                return false;
+            }
+            // Under another root: left for the computation that lays it out.
+            if !is_under(&engine.taffy, *node, root) {
+                return true;
+            }
+            settled_carried.push(*node);
+            false
+        });
+        engine.retention.carried_leaves = carried;
+    }
+    for (node, width) in leaves.0.drain() {
+        settle_measured_leaf(engine, node, width, scale_factor, window, cx);
+    }
+    for node in settled_carried {
+        settle_measured_leaf(engine, node, None, scale_factor, window, cx);
     }
     engine.retention.measured_leaves = leaves;
+}
+
+/// Measures `node` again at the size it was laid out at, unless `last_width`
+/// says it was last measured at that width already.
+///
+/// `last_width` is `None` when that width is not known, as for a leaf last
+/// asked for its content size (see [`MeasuredLeaves`]): it is then always
+/// measured.
+fn settle_measured_leaf(
+    engine: &mut TaffyLayoutEngine,
+    node: taffy::NodeId,
+    last_width: Option<Pixels>,
+    scale_factor: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Ok(layout) = engine.taffy.layout(node) else {
+        return;
+    };
+    let content = Size {
+        width: Pixels(
+            (layout.size.width
+                - layout.padding.left
+                - layout.padding.right
+                - layout.border.left
+                - layout.border.right)
+                .max(0.)
+                / scale_factor,
+        ),
+        height: Pixels(
+            (layout.size.height
+                - layout.padding.top
+                - layout.padding.bottom
+                - layout.border.top
+                - layout.border.bottom)
+                .max(0.)
+                / scale_factor,
+        ),
+    };
+    if last_width == Some(content.width) {
+        return;
+    }
+    let Some(context) = engine.taffy.get_node_context_mut(node) else {
+        return;
+    };
+    engine.retention.stats.measure_calls += 1;
+    (context.measure)(
+        Size {
+            width: Some(content.width),
+            height: Some(content.height),
+        },
+        Size {
+            width: AvailableSpace::Definite(content.width),
+            height: AvailableSpace::Definite(content.height),
+        },
+        window,
+        cx,
+    );
 }
 
 /// Whether `node` is `root` or lies under it.
