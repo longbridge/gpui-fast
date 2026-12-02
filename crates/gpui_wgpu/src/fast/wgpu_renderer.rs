@@ -885,7 +885,7 @@ impl WgpuRendererCore {
 
             Some(create_pipeline(
                 "subpixel_sprites",
-                "vs_subpixel_sprite",
+                "vs_mono_sprite",
                 "fs_subpixel_sprite",
                 &layouts.globals,
                 &layouts.instances,
