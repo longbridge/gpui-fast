@@ -553,3 +553,256 @@ fn a11y_dump_counts_the_tab_stops_of_its_frame(cx: &mut TestAppContext) {
         "the captured tree is older than the frame on screen"
     );
 }
+
+/// The dump's `rendered_at` is RFC 3339 in local time with milliseconds and a
+/// `+hh:mm` offset, as it was when it was formatted with chrono's
+/// `to_rfc3339_opts(SecondsFormat::Millis, false)`.
+#[crate::test]
+fn a11y_dump_rendered_at_is_rfc3339_local_time_with_milliseconds(cx: &mut TestAppContext) {
+    let window = cx.add_window(|_, cx| TabStops {
+        handles: vec![cx.focus_handle().tab_stop(true)],
+        shown: 1,
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        crate::fast::a11y::set_active_flag(&window.a11y, true);
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    let json = cx
+        .update_window(window.into(), |_, window, _| {
+            window.debug_a11y_tree_json().expect("a tree was captured")
+        })
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let rendered_at = json["frame"]["rendered_at"]
+        .as_str()
+        .expect("the frame has a rendered_at string");
+
+    // `YYYY-MM-DDTHH:MM:SS.mmm+HH:MM`
+    assert_eq!(rendered_at.len(), 29, "{rendered_at}");
+    assert_eq!(&rendered_at[19..20], ".", "{rendered_at}");
+    assert!(matches!(&rendered_at[23..24], "+" | "-"), "{rendered_at}");
+
+    let rendered_at: jiff::Timestamp = rendered_at.parse().expect("rendered_at is RFC 3339");
+    let age = jiff::Timestamp::now().duration_since(rendered_at);
+    assert!(
+        age >= jiff::SignedDuration::ZERO && age < jiff::SignedDuration::from_secs(60),
+        "{age:?}"
+    );
+}
+
+/// The capture time prints the offset of the time zone it is formatted in,
+/// and keeps milliseconds even when they are zero.
+#[test]
+fn a11y_captured_at_formats_in_its_time_zone() {
+    let captured_at = |millis| {
+        crate::fast::a11y::CapturedAt::from_timestamp(
+            jiff::Timestamp::from_millisecond(millis).unwrap(),
+        )
+    };
+    let utc = jiff::tz::TimeZone::UTC;
+    let india =
+        jiff::tz::TimeZone::fixed(jiff::tz::Offset::from_seconds(5 * 3600 + 30 * 60).unwrap());
+    let newfoundland =
+        jiff::tz::TimeZone::fixed(jiff::tz::Offset::from_seconds(-(3 * 3600 + 30 * 60)).unwrap());
+    // 2025-07-01T23:59:58.123Z
+    assert_eq!(
+        captured_at(1_751_414_398_123).to_rfc3339_in(utc),
+        "2025-07-01T23:59:58.123+00:00"
+    );
+    assert_eq!(
+        captured_at(1_751_414_398_123).to_rfc3339_in(india),
+        "2025-07-02T05:29:58.123+05:30"
+    );
+    assert_eq!(
+        captured_at(1_751_414_398_000).to_rfc3339_in(newfoundland),
+        "2025-07-01T20:29:58.000-03:30"
+    );
+}
+
+struct TallRow {
+    state: crate::ListState,
+}
+
+impl Render for TallRow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        crate::list(self.state.clone(), |_, _, _| {
+            div()
+                .id("row")
+                .role(Role::ListItem)
+                .flex()
+                .flex_col()
+                .child(div().id("button").role(Role::Button).h(px(20.)))
+                .child(
+                    // Asks the list to show the row's bottom, below the
+                    // viewport, as `reveal_range` on a text deep in the row
+                    // does: the list scrolls and prepaints the row again.
+                    crate::canvas(
+                        |bounds, window, _| {
+                            window.request_autoscroll(crate::Bounds::from_corners(
+                                crate::point(bounds.left(), bounds.bottom() - px(10.)),
+                                bounds.bottom_right(),
+                            ));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .h(px(480.))
+                    .w_full(),
+                )
+                .into_any()
+        })
+        .w_full()
+        .h(px(100.))
+    }
+}
+
+/// A list prepainting a row again to honor its autoscroll request rolls
+/// back the accessibility nodes of the attempt it discards, as it rolls
+/// back its hitboxes, so the row's nodes are not pushed twice.
+#[crate::test]
+fn an_autoscroll_retry_does_not_push_a_row_s_nodes_twice(cx: &mut TestAppContext) {
+    let state = crate::ListState::new(1, crate::ListAlignment::Top, px(0.));
+    let window = cx.add_window({
+        let state = state.clone();
+        move |_, _| TallRow { state }
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.set_a11y_active_for_tests(true);
+        // The window's first frame scrolled before accessibility was on.
+        state.scroll_to(crate::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+        window.refresh();
+        window.draw(cx).clear(cx);
+        let (_, entries) = a11y_snapshot(window);
+        // The window, the list's row and its button, each once.
+        let buttons = entries
+            .iter()
+            .filter(|entry| entry.node.contains("Button"))
+            .count();
+        assert_eq!(buttons, 1, "{entries:#?}");
+    })
+    .unwrap();
+    assert!(state.logical_scroll_top().offset_in_item > px(0.));
+}
+
+/// A header above a scrolled list of buttons, recording which one a click
+/// reached.
+struct ScrolledUnderHeader {
+    handle: crate::ScrollHandle,
+    clicked: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+}
+
+impl Render for ScrolledUnderHeader {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let button = |name: &'static str| {
+            let clicked = self.clicked.clone();
+            div()
+                .id(name)
+                .role(Role::Button)
+                .aria_label(name)
+                .h(px(20.))
+                .on_click(move |_, _, _| clicked.borrow_mut().push(name))
+        };
+        div().size_full().child(button("header")).child(
+            div()
+                .id("list")
+                .h(px(40.))
+                .overflow_y_scroll()
+                .track_scroll(&self.handle)
+                .children(["row-0", "row-1", "row-2", "row-3", "row-4"].map(button)),
+        )
+    }
+}
+
+/// A synthesized accessibility click goes to the part of the node its scroll
+/// container shows, and to nothing when no part is shown, instead of to
+/// whatever is drawn at the centre of its unclipped bounds (gpui-kit#3658).
+#[crate::test]
+fn a11y_click_reaches_only_the_visible_part_of_a_scrolled_node(cx: &mut TestAppContext) {
+    let clicked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let handle = crate::ScrollHandle::new();
+    let window = cx.add_window({
+        let clicked = clicked.clone();
+        let handle = handle.clone();
+        move |_, _| ScrolledUnderHeader { handle, clicked }
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.set_a11y_active_for_tests(true);
+        window.draw(cx).clear(cx);
+        // The list starts at y = 20. Scrolled by 30, row 0 lies at -10..10, all
+        // of it under the header, and row 1 at 10..30, half of it shown.
+        handle.set_offset(crate::point(px(0.), px(-30.)));
+        window.refresh();
+        window.draw(cx).clear(cx);
+
+        let node = |window: &Window, name: &str| {
+            crate::fast::a11y::last_tree(window)
+                .expect("accessibility is active")
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name))
+                .map(|(id, _)| *id)
+                .expect("a node with this label")
+        };
+        let click = |window: &mut Window, cx: &mut crate::App, name: &str| {
+            let target_node = node(window, name);
+            window.handle_a11y_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node,
+                    data: None,
+                },
+                cx,
+            );
+        };
+
+        click(window, cx, "row-0");
+        assert!(
+            clicked.borrow().is_empty(),
+            "clicked {:?}",
+            clicked.borrow()
+        );
+        click(window, cx, "row-1");
+        assert_eq!(*clicked.borrow(), ["row-1"]);
+        click(window, cx, "header");
+        assert_eq!(*clicked.borrow(), ["row-1", "header"]);
+    })
+    .unwrap();
+}
+
+/// A frame drawn after accessibility turns off without `Window::refresh` (as
+/// happens when an assistive-technology adapter clears its active flag from a
+/// background thread before the deactivation callback runs) must not reuse
+/// records from the active frame whose accessibility ranges cannot be copied.
+#[crate::test]
+fn turning_accessibility_off_builds_every_view(cx: &mut TestAppContext) {
+    let window = cx.add_window(|_, cx| ListView {
+        items: (0..3)
+            .map(|label| {
+                cx.new(|_| Item {
+                    label,
+                    placed: true,
+                })
+            })
+            .collect(),
+        focus: cx.focus_handle(),
+        title: 0,
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.set_a11y_active_for_tests(true);
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        assert!(window.rendered_frame.retained.reused_any());
+
+        crate::fast::a11y::set_active_flag(&window.a11y, false);
+        window.draw(cx).clear(cx);
+        assert!(!window.rendered_frame.retained.reused_any());
+
+        window.draw(cx).clear(cx);
+        assert!(window.rendered_frame.retained.reused_any());
+    })
+    .unwrap();
+}

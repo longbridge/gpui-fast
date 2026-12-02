@@ -398,7 +398,7 @@ fn request(
     key: u64,
     children: &[crate::LayoutId],
 ) -> crate::LayoutId {
-    engine.request_layout(Some(key), crate::Style::default(), px(14.), 1., children)
+    engine.request_layout(Some(key), &crate::Style::default(), px(14.), 1., children)
 }
 
 /// A parent requested again with the child another parent took from it

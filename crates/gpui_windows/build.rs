@@ -2,30 +2,30 @@
 
 #[path = "src/fast/rounded_clip_shader_build.rs"]
 mod fast_rounded_clip_shader;
+#[path = "src/fast/shader_build.rs"]
+mod fast_shader_build;
 
 fn main() {
     crate::fast_rounded_clip_shader::stage();
     #[cfg(not(all(target_os = "windows", not(debug_assertions))))]
     println!("cargo:rerun-if-changed=build.rs");
-    #[cfg(target_os = "windows")]
-    {
+    if crate::fast_shader_build::compiles_release_shaders() {
         // Compile HLSL shaders
-        #[cfg(not(debug_assertions))]
         compile_shaders();
     }
 }
 
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
 mod shader_compilation {
     use std::{
         fs,
         io::Write,
-        path::{Path, PathBuf},
+        path::Path,
         process::{self, Command},
     };
 
     pub fn compile_shaders() {
-        let shader_path = crate::fast_rounded_clip_shader::generated_path(std::env::var("OUT_DIR").unwrap());
+        let shader_path =
+            crate::fast_rounded_clip_shader::generated_path(std::env::var("OUT_DIR").unwrap());
         let out_dir = std::env::var("OUT_DIR").unwrap();
 
         println!("cargo:rerun-if-changed={}", shader_path.display());
@@ -36,9 +36,9 @@ mod shader_compilation {
         // Define all modules
         let modules = [
             "quad",
+            "opaque_quad",
             "shadow",
-            "path_rasterization",
-            "path_sprite",
+            "path_tile",
             "underline",
             "monochrome_sprite",
             "subpixel_sprite",
@@ -62,9 +62,10 @@ mod shader_compilation {
     }
 
     /// Locate `binary` in the newest installed Windows SDK.
+    #[cfg(windows)]
     pub fn find_latest_windows_sdk_binary(
         binary: &str,
-    ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    ) -> Result<Option<std::path::PathBuf>, Box<dyn std::error::Error>> {
         let key = windows_registry::LOCAL_MACHINE
             .open("SOFTWARE\\WOW6432Node\\Microsoft\\Microsoft SDKs\\Windows\\v10.0")?;
 
@@ -124,6 +125,7 @@ mod shader_compilation {
             return path.trim().to_string();
         }
 
+        #[cfg(windows)]
         if let Ok(Some(path)) = find_latest_windows_sdk_binary("fxc.exe") {
             return path.to_string_lossy().into_owned();
         }
@@ -231,5 +233,4 @@ mod shader_compilation {
     }
 }
 
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
 use shader_compilation::compile_shaders;

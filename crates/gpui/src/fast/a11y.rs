@@ -33,7 +33,7 @@
 //! hitboxes are.
 
 use crate::{
-    Bounds, FocusId, PaintIndex, Pixels, Point, PrepaintStateIndex, Window,
+    Bounds, FocusId, PaintIndex, Pixels, Point, PrepaintStateIndex, Window, point,
     window::a11y::{A11y, A11yActionListener, A11yNodeBuilder, A11ySubtreeBuilder},
 };
 use accesskit::{Action, NodeId};
@@ -111,6 +111,9 @@ pub(crate) struct A11yLog {
     /// Whether the frame being drawn logs: accessibility was active as it
     /// began.
     recording: bool,
+    /// Whether the last frame built an accessibility tree (even if replay
+    /// diverged), so its prepaint and paint ranges hold accessibility entries.
+    previous_active: bool,
     /// Whether the last frame was logged, so it can be drawn again from.
     previous_recorded: bool,
     /// Whether a stretch drawn again this frame logged other ops than it
@@ -190,6 +193,7 @@ impl A11yLog {
 
     /// Starts a frame, whether accessibility is active or not.
     pub(crate) fn new_frame(log: &mut Self) {
+        log.previous_active = log.recording;
         log.previous_recorded = log.recording && !mem::take(&mut log.diverged);
         log.recording = false;
     }
@@ -222,6 +226,62 @@ pub(crate) fn begin_frame(a11y: &mut A11y) {
     }
 }
 
+/// Where the accessibility tree being built stands, so that [`rollback`] can
+/// undo the nodes pushed after it.
+pub(crate) struct A11yCheckpoint {
+    all_nodes: usize,
+    depth: usize,
+    children: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+}
+
+/// Takes a checkpoint of the tree being built, before [`crate::Window::transact`]
+/// runs a prepaint that may fail.
+pub(crate) fn checkpoint(window: &Window) -> A11yCheckpoint {
+    let nodes = &window.a11y.nodes;
+    A11yCheckpoint {
+        all_nodes: nodes.all_nodes.len(),
+        depth: nodes.ids_stack.len(),
+        children: nodes
+            .nodes_stack
+            .last()
+            .map_or(0, |node| node.children().len()),
+        focus: nodes.focus,
+        active_descendant: nodes.active_descendant,
+    }
+}
+
+/// Undoes every node pushed since `checkpoint` and forgets the ops logged
+/// after `ops_index`, as [`crate::Window::transact`] undoes the hitboxes of a
+/// prepaint that failed. Without it, the nodes of an element prepainted again
+/// (a list honoring an autoscroll request) would be pushed twice.
+pub(crate) fn rollback(window: &mut Window, checkpoint: A11yCheckpoint, ops_index: usize) {
+    let nodes = &mut window.a11y.nodes;
+    let depth = checkpoint.depth.min(nodes.ids_stack.len());
+    for id in nodes.ids_stack.drain(depth..) {
+        nodes.seen_ids.remove(&id);
+        #[cfg(debug_assertions)]
+        nodes.node_info.remove(&id);
+    }
+    nodes.nodes_stack.truncate(depth);
+    let all_nodes = checkpoint.all_nodes.min(nodes.all_nodes.len());
+    for (id, _) in nodes.all_nodes.drain(all_nodes..) {
+        nodes.seen_ids.remove(&id);
+        #[cfg(debug_assertions)]
+        nodes.node_info.remove(&id);
+    }
+    if let Some(parent) = nodes.nodes_stack.last_mut()
+        && parent.children().len() > checkpoint.children
+    {
+        let children = parent.children()[..checkpoint.children].to_vec();
+        parent.set_children(children);
+    }
+    nodes.focus = checkpoint.focus;
+    nodes.active_descendant = checkpoint.active_descendant;
+    nodes.fast.ops.truncate(ops_index);
+}
+
 /// Where the frame being drawn stands in its log, for a stretch of its
 /// prepaint to know where its part of the log lies.
 #[inline]
@@ -235,11 +295,17 @@ pub(crate) fn actions_index(window: &Window) -> usize {
     window.a11y.nodes.fast.actions.len()
 }
 
-/// Whether accessibility is active but the last frame was drawn without
-/// it, so it logged nothing to draw anything again from.
+/// Whether this frame's accessibility state disagrees with what the last frame
+/// logged: either accessibility is active and the last frame did not leave a
+/// reusable log, or accessibility turned off after a frame that logged nodes
+/// and action listeners whose ranges cannot be copied into an inactive frame.
 #[inline]
 pub(crate) fn stale(a11y: &A11y) -> bool {
-    a11y.is_active() && !a11y.nodes.fast.previous_recorded
+    if a11y.is_active() {
+        !a11y.nodes.fast.previous_recorded
+    } else {
+        a11y.nodes.fast.previous_active
+    }
 }
 
 /// What drawing a stretch again draws from: a log, the finished nodes its
@@ -588,15 +654,77 @@ pub(crate) fn debug_tree_json(window: &Window) -> Option<String> {
 /// When a frame's tree was captured for the debug dump. A frame is captured on
 /// every draw while accessibility is active, so the time is formatted only
 /// when dumped.
-pub(crate) struct CapturedAt(std::time::SystemTime);
+pub(crate) struct CapturedAt(jiff::Timestamp);
 
 impl CapturedAt {
     pub(crate) fn now() -> Self {
-        Self(std::time::SystemTime::now())
+        Self(jiff::Timestamp::now())
     }
 
-    pub(crate) fn to_rfc3339(&self) -> String {
-        chrono::DateTime::<chrono::Local>::from(self.0)
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
+    #[cfg(test)]
+    pub(crate) fn from_timestamp(timestamp: jiff::Timestamp) -> Self {
+        Self(timestamp)
     }
+
+    /// RFC 3339 in local time with milliseconds and a `+hh:mm` offset:
+    /// `2025-07-01T23:59:58.123+05:30`.
+    pub(crate) fn to_rfc3339(&self) -> String {
+        self.to_rfc3339_in(jiff::tz::TimeZone::system())
+    }
+
+    pub(crate) fn to_rfc3339_in(&self, time_zone: jiff::tz::TimeZone) -> String {
+        self.0
+            .to_zoned_datetime(time_zone)
+            .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
+            .to_string()
+    }
+}
+
+/// Where a synthesized click on an accessibility node lands, if it can
+/// reach the node at all.
+///
+/// A node's bounds include its scroll offset but not the clipping of the
+/// scroll containers around it, so its centre can lie outside the window
+/// or under another element (a header above the scrolled list). When the
+/// node's element has its own hitbox, the click goes to the first point of
+/// its visible part (centre first, then a 3x3 grid) where hit testing
+/// reaches that hitbox; if there is none, nothing is clicked
+/// (gpui-kit#3658).
+pub(crate) fn click_position(window: &Window, node: accesskit::NodeId) -> Option<Point<Pixels>> {
+    let bounds = window.a11y.node_bounds.get(&node).copied()?;
+    let frame = &window.rendered_frame;
+    let Some(hitbox) = frame
+        .hitboxes
+        .iter()
+        .rev()
+        .find(|hitbox| hitbox.bounds == bounds)
+    else {
+        // Without a hitbox of its own the node has no target to check
+        // against: keep clicking its centre, but only inside the window.
+        let center = bounds.center();
+        let window = Bounds::new(Point::default(), window.viewport_size());
+        return window.contains(&center).then_some(center);
+    };
+    let visible = bounds.intersect(&hitbox.content_mask.bounds);
+    if visible.size.width <= Pixels::ZERO || visible.size.height <= Pixels::ZERO {
+        return None;
+    }
+    let fractions: [f32; 3] = [0.5, 1. / 6., 5. / 6.];
+    let candidates = std::iter::once((0.5_f32, 0.5_f32)).chain(
+        fractions
+            .iter()
+            .flat_map(|y| fractions.iter().map(move |x| (*x, *y)))
+            .skip(1),
+    );
+    candidates
+        .map(|(x, y)| {
+            point(
+                visible.origin.x + visible.size.width * x,
+                visible.origin.y + visible.size.height * y,
+            )
+        })
+        .find(|position| {
+            let hit_test = frame.hit_test(*position);
+            hit_test.ids[..hit_test.hover_hitbox_count].contains(&hitbox.id)
+        })
 }

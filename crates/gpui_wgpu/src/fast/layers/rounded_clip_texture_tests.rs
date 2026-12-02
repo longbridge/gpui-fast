@@ -17,7 +17,6 @@ fn texture_renderer() -> crate::wgpu_renderer::WgpuHeadlessRenderer {
         &layouts,
         core.target_format,
         wgpu::CompositeAlphaMode::Opaque,
-        core.rendering_params.path_sample_count,
         false,
         true,
     );
@@ -31,7 +30,7 @@ fn texture_renderer() -> crate::wgpu_renderer::WgpuHeadlessRenderer {
     core.resources.instance_data = instances;
     core.instance_data_capacity = capacity;
     core.instance_data_alignment = 16;
-    core.uses_webgl_instance_data = true;
+    core.uses_texture_instance_data = true;
     core.fast_frame = Default::default();
     renderer
 }
