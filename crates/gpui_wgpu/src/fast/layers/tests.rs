@@ -173,6 +173,111 @@ fn a_rasterized_tile_equals_the_same_content_drawn_directly() {
     assert_same_pixels(&assembled, &direct, 1024);
 }
 
+/// A strip, the tile of a list's layer (as wide as the list, a few rows of
+/// pixels tall), is rasterized as the same content drawn directly is.
+#[test]
+fn a_rasterized_strip_equals_the_same_content_drawn_directly() {
+    const STRIP: (u32, u32) = (512, 128);
+    let Some(mut harness) = Harness::new() else {
+        eprintln!("skipped: no wgpu adapter");
+        return;
+    };
+    let direct = harness.render(
+        &content(&harness, (0., 0.), no_mask().bounds, Paths::With),
+        device_size(1024, 1024),
+        background(),
+    );
+    let key = LayerKey(1);
+    let strips: Vec<TileCoord> = (0..8)
+        .flat_map(|y| (0..2).map(move |x| coord(x, y)))
+        .collect();
+    let layer = LayerFrame {
+        tile_size: STRIP.0,
+        tile_height: STRIP.1,
+        ..layer_frame(
+            key,
+            1,
+            content(&harness, (0., 0.), no_mask().bounds, Paths::With),
+            &strips,
+        )
+    };
+    harness.render(
+        &frame_showing(layer, &strips),
+        device_size(16, 16),
+        background(),
+    );
+    let (width, height) = (STRIP.0 as usize, STRIP.1 as usize);
+    let mut assembled = vec![0; 1024 * 1024 * 4];
+    for strip in strips {
+        let texture = harness
+            .state()
+            .layers
+            .tile_texture(key, strip)
+            .expect("strip rasterized")
+            .clone();
+        assert_eq!(
+            (texture.width() as usize, texture.height() as usize),
+            (width, height)
+        );
+        let pixels = read_back(
+            harness.device(),
+            harness.queue(),
+            &texture,
+            harness.format(),
+        );
+        let (x0, y0) = (strip.x as usize * width, strip.y as usize * height);
+        for y in 0..height {
+            let from = y * width * 4;
+            let to = ((y0 + y) * 1024 + x0) * 4;
+            assembled[to..to + width * 4].copy_from_slice(&pixels[from..from + width * 4]);
+        }
+    }
+    assert_same_pixels(&assembled, &direct, 1024);
+}
+
+/// A strip rasterized again is drawn into another texture than the one it
+/// held, which is not drawn into for the frames after: a frame in flight may
+/// still sample it.
+#[test]
+fn a_strip_rasterized_again_leaves_its_old_texture_alone_for_a_few_frames() {
+    let Some(mut harness) = Harness::new() else {
+        eprintln!("skipped: no wgpu adapter");
+        return;
+    };
+    let key = LayerKey(1);
+    let strip = coord(0, 0);
+    let mut textures = Vec::new();
+    for generation in 1..=12 {
+        let layer = LayerFrame {
+            tile_size: 64,
+            tile_height: 16,
+            ..layer_frame(key, generation, Scene::default(), &[strip])
+        };
+        harness.render(
+            &frame_showing(layer, &[strip]),
+            device_size(16, 16),
+            background(),
+        );
+        textures.push(
+            harness
+                .state()
+                .layers
+                .tile_texture(key, strip)
+                .expect("strip rasterized")
+                .clone(),
+        );
+    }
+    for (generation, texture) in textures.iter().enumerate() {
+        for later in textures.iter().skip(generation + 1).take(3) {
+            assert!(
+                later != texture,
+                "the texture of generation {} was drawn into again within 3 frames",
+                generation + 1
+            );
+        }
+    }
+}
+
 #[test]
 fn tiles_of_negative_coordinates_rasterize_like_positive_ones() {
     let Some(mut harness) = Harness::new() else {
@@ -427,6 +532,7 @@ fn layer_frame(key: LayerKey, generation: u64, content: Scene, dirty: &[TileCoor
         generation,
         background: background(),
         tile_size: TILE,
+        tile_height: 0,
         content: content.into(),
         dirty_tiles: dirty.to_vec(),
     }
@@ -438,16 +544,11 @@ fn scene_layers(key: LayerKey, generation: u64, dirty: &[TileCoord]) -> SceneLay
     }
 }
 
-/// Draws a frame that rasterizes `tiles` of `content` and puts the tiles
-/// together into one image, `tiles[0]` at its top left.
-fn rasterize_and_assemble(harness: &mut Harness, content: Scene, tiles: &[(i32, i32)]) -> Vec<u8> {
-    let key = LayerKey(1);
-    let coords: Vec<TileCoord> = tiles.iter().map(|&(x, y)| coord(x, y)).collect();
-    // The frame composites the tiles, where they were painted: tiles are
-    // rasterized once a frame shows them.
-    let layer = layer_frame(key, 1, content, &coords);
+/// A frame that composites `tiles` of `layer` where they were painted: the
+/// renderer rasterizes the tiles a frame shows.
+fn frame_showing(layer: LayerFrame, tiles: &[TileCoord]) -> Scene {
     let mut frame = Scene::default();
-    for &tile in &coords {
+    for &tile in tiles {
         let bounds = layer.tile_bounds(tile);
         frame.insert_primitive(PolychromeSprite {
             order: 0,
@@ -458,18 +559,30 @@ fn rasterize_and_assemble(harness: &mut Harness, content: Scene, tiles: &[(i32, 
             content_mask: ContentMask { bounds },
             corner_radii: Corners::default(),
             tile: AtlasTile {
-                texture_id: layer_tile_texture_id(key),
+                texture_id: layer_tile_texture_id(layer.key),
                 tile_id: layer_tile_id(tile),
                 padding: 0,
                 bounds: Bounds {
                     origin: point(DevicePixels(0), DevicePixels(0)),
-                    size: device_size(TILE as i32, TILE as i32),
+                    size: device_size(layer.tile_width() as i32, layer.tile_height() as i32),
                 },
             },
         });
     }
     frame.layers.frames.push(layer);
     frame.finish();
+    frame
+}
+
+/// Draws a frame that rasterizes `tiles` of `content` and puts the tiles
+/// together into one image, `tiles[0]` at its top left.
+fn rasterize_and_assemble(harness: &mut Harness, content: Scene, tiles: &[(i32, i32)]) -> Vec<u8> {
+    let key = LayerKey(1);
+    let coords: Vec<TileCoord> = tiles.iter().map(|&(x, y)| coord(x, y)).collect();
+    // The frame composites the tiles, where they were painted: tiles are
+    // rasterized once a frame shows them.
+    let layer = layer_frame(key, 1, content, &coords);
+    let frame = frame_showing(layer, &coords);
     harness.render(&frame, device_size(16, 16), background());
 
     let (min_x, min_y) = (tiles[0].0, tiles[0].1);

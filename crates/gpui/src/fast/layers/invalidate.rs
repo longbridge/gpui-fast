@@ -726,6 +726,12 @@ fn owner_notified_otherwise(window: &Window, id: &GlobalElementId) -> bool {
     }
 }
 
+/// How many of a list's rows may animate in one frame without the list being
+/// given up: each is rendered again, alone, on every frame its animation runs
+/// (see [`animation_frame_requested`]); with more than this the list is drawn
+/// without its layer while they do.
+const MAX_ANIMATING_ROWS: usize = 2;
+
 /// Whether the content of the scroll container `id` asked for an animation
 /// frame while this frame or the last was drawn: an element in it, or a view
 /// drawn inside the container last frame, did. What it animates changes
@@ -739,6 +745,16 @@ fn owner_notified_otherwise(window: &Window, id: &GlobalElementId) -> bool {
 /// container is drawn inside, around the one holding it, leaves the layer
 /// composited; one asked for by the view holding it is seen by
 /// [`owner_animating`].
+///
+/// A list's row that animates through a view of its own — an auto-advancing
+/// view, a ticking timer — is not the whole list's content: the request
+/// notifies that view on the next frame, and the row it is drawn in, a row
+/// the layer holds, is rendered again, alone, as for any change of what it
+/// reads (see `lists::changed_rows`), while the rest of the list stays
+/// composited. That holds while no more than [`MAX_ANIMATING_ROWS`] rows
+/// animate in the same frame; past that, and for what the view holding the
+/// list asks for from inside its rows (its own elements, which no row owns),
+/// the list is on today's path while the animation runs.
 pub(crate) fn animation_frame_requested(window: &Window, id: &GlobalElementId) -> bool {
     let scrolls = &window.fast_layers.scrolls;
     let requested = scrolls.animation_frames.borrow();
@@ -746,14 +762,57 @@ pub(crate) fn animation_frame_requested(window: &Window, id: &GlobalElementId) -
         return false;
     }
     let mut requests = requested.iter().chain(&scrolls.animation_frames_before);
-    if requests.any(|request| request.inside(id)) {
+    let list = window
+        .fast_layers
+        .layers
+        .get(id)
+        .is_some_and(|layer| layer.rows.list);
+    // The views of rows the layer holds, whose requests are the rows'.
+    let mut row_views: Vec<EntityId> = Vec::new();
+    if list {
+        let owner = owner_view(window);
+        let mut rows: Vec<usize> = Vec::new();
+        for request in requests.by_ref() {
+            if Some(request.view) == owner {
+                if request.inside(id) {
+                    return true;
+                }
+                continue;
+            }
+            let held = crate::fast::layers::lists::rows_of_view(window, id, request.view);
+            if !held.is_empty() {
+                for row in held {
+                    if !rows.contains(&row) {
+                        rows.push(row);
+                    }
+                }
+                if !row_views.contains(&request.view) {
+                    row_views.push(request.view);
+                }
+                continue;
+            }
+            // A view drawn in the list's content that no row holds: the
+            // layer's content, whatever it is, that nothing re-renders alone.
+            if request.inside(id)
+                && crate::fast::layers::lists::any_held_view(window, id, |view| {
+                    view == request.view
+                })
+            {
+                return true;
+            }
+        }
+        if rows.len() > MAX_ANIMATING_ROWS {
+            return true;
+        }
+    } else if requests.any(|request| request.inside(id)) {
         return true;
     }
     let animating = |view: EntityId| {
-        requested
-            .iter()
-            .chain(&scrolls.animation_frames_before)
-            .any(|request| request.view == view)
+        !row_views.contains(&view)
+            && requested
+                .iter()
+                .chain(&scrolls.animation_frames_before)
+                .any(|request| request.view == view)
     };
     any_content_view(window, id, animating)
         || crate::fast::layers::lists::any_held_view(window, id, animating)

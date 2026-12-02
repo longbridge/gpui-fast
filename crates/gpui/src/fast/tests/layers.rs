@@ -73,6 +73,7 @@ fn layer(content: Scene) -> LayerFrame {
         generation: 1,
         background: crate::rgba(0xffffffff),
         tile_size: 512,
+        tile_height: 0,
         content: content.into(),
         dirty_tiles: Vec::new(),
     }
@@ -702,6 +703,83 @@ mod paint {
             dirty(&scene(&before), &scene(&after)),
             tiles(&[(0, 0), (0, 1)])
         );
+    }
+
+    #[test]
+    fn a_row_part_dirties_only_the_strips_it_changes() {
+        use crate::fast::layers::{
+            scene::TileSize,
+            tiles::{combine_tile_hashes, part_tile_hashes, row_tile_hashes},
+        };
+        use crate::scene::PaintOperation;
+        let strips = TileSize {
+            width: 512,
+            height: 128,
+        };
+        let region = sp(0., 0., 512., 512.);
+        // A row 300 px tall at y 20: a background across three strips, a
+        // quad in the first and a quad in the last.
+        let row = |last: Hsla| -> Vec<PaintOperation> {
+            [
+                quad(sp(0., 20., 512., 300.), Hsla::white()),
+                quad(sp(10., 30., 20., 20.), Hsla::red()),
+                quad(sp(10., 290., 20., 20.), last),
+            ]
+            .into_iter()
+            .map(|quad| PaintOperation::Primitive(quad.into()))
+            .collect()
+        };
+        let hashes = |operations: &[PaintOperation], per_strip: bool| {
+            let (parts, _) = if per_strip {
+                row_tile_hashes(operations, strips)
+            } else {
+                part_tile_hashes(operations, strips)
+            };
+            combine_tile_hashes([parts.as_slice()], strips, region)
+        };
+        let (before, after) = (row(Hsla::blue()), row(Hsla::green()));
+        // The row reaches strips 0, 1 and 2; its last quad lies in strip 2.
+        let whole = dirty_tiles(&hashes(&before, false), &hashes(&after, false));
+        assert_eq!(
+            whole,
+            tiles(&[(0, 0), (0, 1), (0, 2)]),
+            "a row hashed whole"
+        );
+        let by_strip = dirty_tiles(&hashes(&before, true), &hashes(&after, true));
+        assert_eq!(by_strip, tiles(&[(0, 2)]), "a row hashed a strip at a time");
+        // The same row painted again hashes alike, strip by strip.
+        assert_eq!(hashes(&before, true), hashes(&row(Hsla::blue()), true));
+    }
+
+    #[test]
+    fn strips_are_as_wide_as_the_list_and_tile_scenes_are_cut_to_them() {
+        use crate::fast::layers::scene::{LayerFrame, LayerKey};
+        let mut content = Scene::default();
+        content.insert_primitive(quad(sp(10., 130., 20., 20.), Hsla::red()));
+        content.insert_primitive(quad(sp(10., 10., 20., 20.), Hsla::blue()));
+        content.finish();
+        let frame = LayerFrame {
+            key: LayerKey(1),
+            generation: 1,
+            background: crate::rgba(0xffffffff),
+            tile_size: 400,
+            tile_height: 128,
+            content: content.into(),
+            dirty_tiles: Vec::new(),
+        };
+        assert_eq!((frame.tile_width(), frame.tile_height()), (400, 128));
+        assert_eq!(
+            frame.tile_bounds(TileCoord { x: 1, y: 2 }),
+            sp(400., 256., 400., 128.)
+        );
+        let scene = frame.tile_scene(TileCoord { x: 0, y: 1 });
+        assert_eq!(
+            scene.quads.len(),
+            1,
+            "the quad at y 130 lies in strip 1 alone"
+        );
+        assert_eq!(scene.quads[0].bounds, sp(10., 2., 20., 20.));
+        assert_eq!(frame.tile_scene(TileCoord { x: 1, y: 1 }).quads.len(), 0);
     }
 
     #[test]
@@ -3873,6 +3951,87 @@ mod input {
             assert_eq!(scroll(cx, window, 5.), Some(Decision::Composite));
         }
         assert_eq!(rebuilds(cx, window), 0);
+    }
+
+    /// A raw touch contact, as a touch screen's platform sends it: GPUI
+    /// recognizes the gestures.
+    fn touch(phase: TouchPhase, x: f32, y: f32) -> crate::PlatformInput {
+        crate::PlatformInput::Touch(crate::TouchEvent {
+            id: crate::TouchId(1),
+            phase,
+            position: point(px(x), px(y)),
+            predicted_position: None,
+            force: None,
+        })
+    }
+
+    /// A page whose first touch has been dispatched (it changes the input
+    /// modality, which draws the window from scratch), with its container
+    /// composited twice.
+    fn composited_page_after_a_touch(cx: &mut TestAppContext) -> WindowHandle<InputPage> {
+        let handle = input_page(cx);
+        let window = handle.into();
+        dispatch(
+            cx,
+            window,
+            [
+                touch(TouchPhase::Started, 150., 80.),
+                touch(TouchPhase::Cancelled, 150., 80.),
+            ],
+        );
+        draw(cx, window);
+        composite_twice(cx, window);
+        assert_eq!(rebuilds(cx, window), 0);
+        handle
+    }
+
+    #[crate::test]
+    fn the_moves_of_a_touch_pan_do_not_rebuild(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = composited_page_after_a_touch(cx);
+        let window = handle.into();
+        // The press sees the content as it was painted, like any press.
+        frame_after(cx, window, |cx| {
+            dispatch(cx, window, [touch(TouchPhase::Started, 150., 80.)])
+        });
+        assert_eq!(rebuilds(cx, window), 1);
+        // The pan, one contact a frame, is a wheel for the layer: composited
+        // frame after frame, no rebuild before any of its events, nor before
+        // its end.
+        let mut y = 80.;
+        for step in 0..8 {
+            y -= if step == 0 { 30. } else { 4. };
+            frame_after(cx, window, |cx| {
+                dispatch(cx, window, [touch(TouchPhase::Moved, 150., y)])
+            });
+            if step > 0 {
+                assert_eq!(
+                    decision(cx, window),
+                    Some(Decision::Composite),
+                    "move {step}"
+                );
+            }
+        }
+        assert_eq!(rebuilds(cx, window), 1, "no rebuild for a move of the pan");
+        frame_after(cx, window, |cx| {
+            dispatch(cx, window, [touch(TouchPhase::Ended, 150., y)])
+        });
+        assert_eq!(rebuilds(cx, window), 1, "nor for its end");
+    }
+
+    #[crate::test]
+    fn a_touch_tap_rebuilds_a_scrolled_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = composited_page_after_a_touch(cx);
+        let window = handle.into();
+        // A press that stays where it is can be a tap: the row it lands on
+        // must see the positions it was painted at, as for a click.
+        dispatch(cx, window, [touch(TouchPhase::Started, 20., 50.)]);
+        assert_eq!(rebuilds(cx, window), 1);
     }
 
     #[crate::test]

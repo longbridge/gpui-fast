@@ -96,10 +96,10 @@ fn expand_layer(
     }
     scratch.finish();
     let sequence = drawing_sequence(&scratch);
-    let side = layer.tile_size as f32;
-    let first = |at: ScaledPixels| (at.0 / side).floor() as i32;
-    let last = |start: ScaledPixels, end: ScaledPixels| {
-        ((end.0 / side).ceil() as i32 - 1).max(first(start))
+    let (width, height) = (layer.tile_width() as f32, layer.tile_height() as f32);
+    let first = |at: ScaledPixels, side: f32| (at.0 / side).floor() as i32;
+    let last = |start: ScaledPixels, end: ScaledPixels, side: f32| {
+        ((end.0 / side).ceil() as i32 - 1).max(first(start, side))
     };
     for primitive in &sequence {
         let window = clipped(primitive);
@@ -108,8 +108,8 @@ fn expand_layer(
             window.origin.y - translation.y,
         );
         let end = point(start.x + window.size.width, start.y + window.size.height);
-        for y in first(start.y)..=last(start.y, end.y) {
-            for x in first(start.x)..=last(start.x, end.x) {
+        for y in first(start.y, height)..=last(start.y, end.y, height) {
+            for x in first(start.x, width)..=last(start.x, end.x, width) {
                 assert!(
                     composited.contains(&TileCoord { x, y }),
                     "no tile composited at ({x}, {y}) of layer {:?}, under {}",

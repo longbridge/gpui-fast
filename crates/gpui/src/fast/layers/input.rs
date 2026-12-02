@@ -182,6 +182,15 @@ pub(crate) fn before_dispatch(window: &mut Window, cx: &mut App, event: &Platfor
     };
     let reaches: &dyn Fn(&Window, &Layer) -> bool = match event {
         PlatformInput::Scroll(_) => return,
+        // On a touch screen the platform sends raw contacts, and GPUI turns a
+        // pan into the same scroll events a wheel sends, so a contact that
+        // only continues one (a move of a pan, its end, the touch that catches
+        // a fling) is a wheel for this purpose: rebuilding the layer before
+        // each of them would paint it again on every move of a drag, as a
+        // wheel event never does. A press, a release that is a tap, a drag a
+        // control claimed and a long press still rebuild: they reach the
+        // content with the positions it holds.
+        PlatformInput::Touch(touch) if window.touch_only_scrolls(touch) => return,
         PlatformInput::KeyDown(_)
         | PlatformInput::KeyUp(_)
         | PlatformInput::ModifiersChanged(_) => &focus_inside,

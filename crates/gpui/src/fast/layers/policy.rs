@@ -51,6 +51,29 @@ const DEMOTE_AFTER_CHANGED_FRAMES: u32 = 8;
 /// costs more than drawing them without the layer (see
 /// [`crate::fast::layers::work::REPAINT_COST`]).
 const LIST_DEMOTE_AFTER_CHANGED_FRAMES: u32 = 14;
+/// A list's layer painted afresh for a change of its content on this many
+/// scrolled frames in a row is demoted, whatever the changes came out as. A
+/// reason that lasts (the view holding the list reads its offset as it
+/// renders, rows that change on every frame) makes every scrolled frame a
+/// repaint, which with the layer is more work than the list drawn without it:
+/// the rows are recorded and hashed on top of being painted, and in tile mode
+/// the strips are rasterized again. The count of
+/// [`LIST_DEMOTE_AFTER_CHANGED_FRAMES`] does not see it: it leaves out a
+/// repaint that came out as the layer held its rows
+/// ([`note_unchanged_repaint`]), which is what this one is. A frame that
+/// composites ends the run, a change now and then (a page of items arriving)
+/// does not reach it. The demotion is the ordinary one: the container stays
+/// off its layer for [`REPROMOTE_AFTER_STABLE_FRAMES`] frames, doubling each
+/// time up to [`MAX_COOLDOWN_DOUBLINGS`], and the wait starts again by the
+/// frame whenever the content still changes as it is scrolled without the
+/// layer (`invalidate::changed_without_layer`), so a layer is tried again only
+/// once the reason has been gone for a while.
+const LIST_DEMOTE_AFTER_REPAINT_STREAK: u8 = 3;
+/// From this many frames in a row of such repaints a list's rows are replayed
+/// into the frame instead of composited from tile strips: the strips of a
+/// layer repainted every frame are rasterized again every frame (see
+/// `LayerPolicy::tiles_held_back`).
+const LIST_NO_TILES_AFTER_REPAINT_STREAK: u8 = 2;
 /// How many frames a demoted container's content must be stable for before
 /// it may get a layer again.
 const REPROMOTE_AFTER_STABLE_FRAMES: u64 = 60;
@@ -77,6 +100,10 @@ pub(crate) struct LayerPolicy {
     /// How many frames in a row, up to the last one looked at, the container
     /// scrolled on.
     pub(crate) scrolled_streak: u8,
+    /// How many scrolled frames in a row, up to the last one looked at, a
+    /// list's layer was painted afresh for a change of its content (see
+    /// [`LIST_DEMOTE_AFTER_REPAINT_STREAK`]).
+    repaint_streak: u8,
     /// Whether the content changed, one bit per frame, the last frame looked
     /// at in the lowest bit.
     pub(crate) change_history: u16,
@@ -130,6 +157,13 @@ pub(crate) struct LayerPolicy {
 }
 
 impl LayerPolicy {
+    /// Whether the list's layer, painted afresh for a change of its content
+    /// on frame after frame, is to be replayed into the frame instead of
+    /// composited from strips (see [`LIST_NO_TILES_AFTER_REPAINT_STREAK`]).
+    pub(crate) fn tiles_held_back(&self) -> bool {
+        self.repaint_streak >= LIST_NO_TILES_AFTER_REPAINT_STREAK
+    }
+
     /// How often `owner` was notified since the container was last looked
     /// at, if it held the container then.
     pub(crate) fn owner_notifies_since(&self, owner: EntityId) -> Option<u64> {
@@ -153,7 +187,65 @@ struct LayerContext {
     scale_factor: f32,
 }
 
+/// How the context a list's rows are composited in differs from the one they
+/// were painted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextChange {
+    /// It does not.
+    Same,
+    /// Only where the list is clipped and placed differs: the content mask
+    /// and, for a `list`, the origin and height of its bounds. The rows the
+    /// layer holds are painted in their own space and kept with the masks
+    /// they were painted with, apart from the viewport's (see
+    /// [`crate::fast::layers::lists`]), so they are still good: the frame
+    /// composites them at the new place and clip, rendering only the rows
+    /// that come to show.
+    Moved,
+    /// Anything else: the rows are painted afresh.
+    Other,
+}
+
 impl LayerContext {
+    /// How this context, the one the layer's rows were painted in, differs
+    /// from `new`, the one they are about to be composited in.
+    ///
+    /// Only a virtual list's layer can take [`ContextChange::Moved`]: it
+    /// replays its rows' operations moved and clipped to the viewport as the
+    /// frame has it, and carries their hitboxes the same way, where a `div`'s
+    /// tiles are painted for the viewport and its covered region. A
+    /// `uniform_list` places the rows it renders by its bounds without
+    /// recording where they lie relative to them, so only its clip may move;
+    /// a `list` records each row's slot, and finds where the rows it holds lie
+    /// now from where it places its first row shown, which a move of its
+    /// bounds changes by whole device pixels or else repaints the rows shown
+    /// (`lists::end_list`). The width, the text style, opacity, rem size and
+    /// scale are what the rows were laid out and painted with, and may not
+    /// differ.
+    fn compare(&self, new: &LayerContext, layer: &Layer) -> ContextChange {
+        if self == new {
+            return ContextChange::Same;
+        }
+        if !layer.rows.list {
+            return ContextChange::Other;
+        }
+        let fixed = self.composition_surface == new.composition_surface
+            && self.bounds.size.width == new.bounds.size.width
+            && self.content_size.width == new.content_size.width
+            && self.text_style == new.text_style
+            && self.opacity == new.opacity
+            && self.rem_size == new.rem_size
+            && self.scale_factor == new.scale_factor;
+        if !fixed {
+            return ContextChange::Other;
+        }
+        let placed_alike = self.bounds == new.bounds && self.content_size == new.content_size;
+        if layer.rows.repaints_shown_rows || placed_alike {
+            ContextChange::Moved
+        } else {
+            ContextChange::Other
+        }
+    }
+
     fn current(window: &Window, bounds: Bounds<Pixels>, content_size: Size<Pixels>) -> Self {
         LayerContext {
             composition_surface: crate::fast::composition::input_surface(window),
@@ -211,6 +303,15 @@ pub(crate) fn decide(
     let context = LayerContext::current(window, bounds, content_size);
     let layer = &window.fast_layers.layers[id];
     let policy = &layer.policy;
+    // How the context the rows were painted in differs from this frame's. A
+    // list whose clip or place only moved composites its rows at the new
+    // clip and place instead of painting them afresh (see
+    // [`ContextChange::Moved`]).
+    let context_change = match policy.painted_in.as_ref() {
+        Some(painted) => painted.compare(&context, layer),
+        None => ContextChange::Other,
+    };
+    let context_kept = context_change != ContextChange::Other;
     // A wheel moves the offset of every `div` under the pointer, and one that
     // cannot scroll that far puts it back when it is prepainted: it only
     // scrolled if its offset moved. A list clamps a wheel's scroll itself.
@@ -292,10 +393,7 @@ pub(crate) fn decide(
             handles_input = paint.start.input_handlers_index != paint.end.input_handlers_index;
             Decision::Bypass
         }
-        Some(record)
-            if policy.painted_in.as_ref() == Some(&context)
-                && invalidate::scroll_only(window, cx, id, record) =>
-        {
+        Some(record) if context_kept && invalidate::scroll_only(window, cx, id, record) => {
             // Only scrolled; painted again if the scroll exposes what was
             // not painted, which is not a change of the content. A list's
             // layer is extended by the rows it exposes instead.
@@ -306,7 +404,7 @@ pub(crate) fn decide(
             }
         }
         Some(record)
-            if policy.painted_in.as_ref() == Some(&context)
+            if context_kept
                 && layer.rows.repaints_shown_rows
                 && !layer.rows.items_changed
                 && invalidate::owner_rerendered_only(window, cx, id, record) =>
@@ -329,6 +427,16 @@ pub(crate) fn decide(
         }
         None => Decision::Bypass,
     };
+    // The run of scrolled frames a list's layer was painted afresh for a
+    // change of its content, which ends with a composite.
+    let repaint_streak = if layer.rows.list && changed && scrolled {
+        policy.repaint_streak.saturating_add(1)
+    } else if decision == Decision::Composite {
+        0
+    } else {
+        policy.repaint_streak
+    };
+    demote |= repaint_streak >= LIST_DEMOTE_AFTER_REPAINT_STREAK;
     let elapsed = frame.saturating_sub(policy.last_seen_frame).min(16) as u32;
     let mut history = policy
         .change_history
@@ -345,6 +453,9 @@ pub(crate) fn decide(
     }
     let decision = if demote { Decision::Bypass } else { decision };
 
+    // A list composited at another clip or place: the rows are as painted,
+    // and what the next frame is compared with is where they show now.
+    let moved = context_change == ContextChange::Moved && decision == Decision::Composite;
     let starting_cache = decision == Decision::Repaint && layer.record.is_none();
     let owner = invalidate::owner_view(window);
     let surfaces_placed = crate::fast::composition::surfaces_placed(window);
@@ -356,6 +467,7 @@ pub(crate) fn decide(
     }
     policy.owner_notifies_at = policy.owner.as_ref().map_or(0, OwnerWatch::notifies);
     policy.scrolled_streak = streak;
+    policy.repaint_streak = repaint_streak;
     if scrolled {
         policy.last_scrolled_frame = Some(frame);
     }
@@ -388,6 +500,7 @@ pub(crate) fn decide(
         policy.painted_in = None;
         policy.change_history = 0;
         policy.scrolled_streak = 0;
+        policy.repaint_streak = 0;
         policy.stable_since = frame;
         policy.cooldown_frames = REPROMOTE_AFTER_STABLE_FRAMES << policy.cooldown_doublings;
         policy.cooldown_doublings = (policy.cooldown_doublings + 1).min(MAX_COOLDOWN_DOUBLINGS);
@@ -420,6 +533,9 @@ pub(crate) fn decide(
             layer.last_composited_frame = frame;
             policy.retry_doublings = 0;
             policy.retry_focus = None;
+            if moved {
+                policy.painted_in = Some(context);
+            }
         }
         Decision::Bypass => {}
     }
@@ -689,4 +805,118 @@ pub(crate) fn last_decision(window: &Window, id: &GlobalElementId) -> Option<Dec
     (policy.last_seen_frame + 1 == window.fast_layers.frame)
         .then_some(policy.last_decision)
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{point, px, size};
+
+    /// A context of a list `height` tall whose top lies at `top`, `width`
+    /// wide, clipped from `clip_top` down, at scale 2.
+    fn context(clip_top: f32, top: f32, height: f32, width: f32) -> LayerContext {
+        let bounds = Bounds {
+            origin: point(px(0.), px(top)),
+            size: size(px(width), px(height)),
+        };
+        LayerContext {
+            composition_surface: None,
+            bounds,
+            content_size: bounds.size,
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: point(px(0.), px(clip_top)),
+                    size: size(px(width), px(760. - clip_top)),
+                },
+            },
+            text_style: TextStyle::default(),
+            opacity: 1.,
+            rem_size: px(16.),
+            scale_factor: 2.,
+        }
+    }
+
+    /// The layer of a `list` (`lists::LayerRows::repaints_shown_rows`) or of a
+    /// `uniform_list`.
+    fn list_layer(uniform: bool) -> Layer {
+        let mut layer = new_layer(LayerKey(0), 0);
+        layer.rows.list = true;
+        layer.rows.repaints_shown_rows = !uniform;
+        layer
+    }
+
+    #[test]
+    fn the_same_context_is_the_same() {
+        let layer = list_layer(false);
+        let painted = context(201.5, 0., 720., 360.);
+        assert_eq!(
+            painted.compare(&context(201.5, 0., 720., 360.), &layer),
+            ContextChange::Same
+        );
+    }
+
+    #[test]
+    fn a_clip_that_moves_a_pixel_a_frame_is_moved_for_a_list() {
+        // A tween of the clip moves its top (to a half dp too) while the list
+        // stays where it is.
+        for uniform in [false, true] {
+            let layer = list_layer(uniform);
+            let mut top = 201.5;
+            for _ in 0..10 {
+                let painted = context(top, 0., 720., 360.);
+                top -= 1.;
+                assert_eq!(
+                    painted.compare(&context(top, 0., 720., 360.), &layer),
+                    ContextChange::Moved,
+                    "uniform: {uniform}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_that_moves_or_resizes_is_moved_and_a_uniform_list_is_not() {
+        let painted = context(0., 0., 720., 360.);
+        let moved = context(0., 12., 700., 360.);
+        assert_eq!(
+            painted.compare(&moved, &list_layer(false)),
+            ContextChange::Moved
+        );
+        // A uniform list places its rows by its bounds without recording
+        // where they lie.
+        assert_eq!(
+            painted.compare(&moved, &list_layer(true)),
+            ContextChange::Other
+        );
+    }
+
+    #[test]
+    fn what_the_rows_were_laid_out_and_painted_with_is_not_moved() {
+        let layer = list_layer(false);
+        let painted = context(0., 0., 720., 360.);
+        // Another width lays the rows out again.
+        assert_eq!(
+            painted.compare(&context(0., 0., 720., 340.), &layer),
+            ContextChange::Other
+        );
+        let mut scaled = context(0., 0., 720., 360.);
+        scaled.scale_factor = 3.;
+        assert_eq!(painted.compare(&scaled, &layer), ContextChange::Other);
+        let mut faded = context(0., 0., 720., 360.);
+        faded.opacity = 0.5;
+        assert_eq!(painted.compare(&faded, &layer), ContextChange::Other);
+        let mut rem = context(0., 0., 720., 360.);
+        rem.rem_size = px(18.);
+        assert_eq!(painted.compare(&rem, &layer), ContextChange::Other);
+    }
+
+    #[test]
+    fn a_div_layer_is_painted_again_for_any_change_of_context() {
+        let layer = new_layer(LayerKey(0), 0);
+        let painted = context(0., 0., 720., 360.);
+        assert_eq!(
+            painted.compare(&context(1., 0., 720., 360.), &layer),
+            ContextChange::Other
+        );
+    }
 }

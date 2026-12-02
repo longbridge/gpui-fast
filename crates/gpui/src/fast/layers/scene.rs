@@ -13,12 +13,38 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LayerKey(pub u32);
 
+/// The size of a layer's tiles, in device pixels: square for a scrolling
+/// `div`'s, a strip as wide as the layer's viewport for a list's in tile
+/// mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TileSize {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// A bare side is a square tile: what the tile hashing functions took before
+/// tiles could be strips, so that callers with a square tile pass the side.
+impl From<u32> for TileSize {
+    fn from(side: u32) -> Self {
+        Self::square(side)
+    }
+}
+
+impl TileSize {
+    pub(crate) const fn square(side: u32) -> Self {
+        Self {
+            width: side,
+            height: side,
+        }
+    }
+}
+
 /// A tile of a layer's content space, in units of the tile size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TileCoord {
-    /// The tile's column; tile `x` starts at `x * tile_size` device pixels.
+    /// The tile's column; tile `x` starts at `x` tile widths in device pixels.
     pub x: i32,
-    /// The tile's row; tile `y` starts at `y * tile_size` device pixels.
+    /// The tile's row; tile `y` starts at `y` tile heights in device pixels.
     pub y: i32,
 }
 
@@ -83,8 +109,13 @@ pub struct LayerFrame {
     pub generation: u64,
     /// The opaque colour every tile is cleared with before its content is drawn.
     pub background: Rgba,
-    /// The side of a tile, in device pixels.
+    /// The side of a tile, in device pixels; its width when `tile_height`
+    /// is not 0.
     pub tile_size: u32,
+    /// The height of a tile, in device pixels, when tiles are not square
+    /// (a list's strips: `tile_size` wide, as wide as the list); 0 for
+    /// square tiles of `tile_size`.
+    pub tile_height: u32,
     /// The painted content in content space.
     pub content: LayerContent,
     /// The tiles whose content changed in this generation.
@@ -92,15 +123,29 @@ pub struct LayerFrame {
 }
 
 impl LayerFrame {
+    /// The width of a tile, in device pixels.
+    pub fn tile_width(&self) -> u32 {
+        self.tile_size
+    }
+
+    /// The height of a tile, in device pixels.
+    pub fn tile_height(&self) -> u32 {
+        if self.tile_height == 0 {
+            self.tile_size
+        } else {
+            self.tile_height
+        }
+    }
+
     /// The rectangle `tile` covers in content space.
     pub fn tile_bounds(&self, tile: TileCoord) -> Bounds<ScaledPixels> {
-        let side = self.tile_size as f32;
+        let (width, height) = (self.tile_width() as f32, self.tile_height() as f32);
         Bounds {
             origin: point(
-                ScaledPixels(tile.x as f32 * side),
-                ScaledPixels(tile.y as f32 * side),
+                ScaledPixels(tile.x as f32 * width),
+                ScaledPixels(tile.y as f32 * height),
             ),
-            size: size(ScaledPixels(side), ScaledPixels(side)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
         }
     }
 

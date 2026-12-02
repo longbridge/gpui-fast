@@ -14,7 +14,7 @@
 use crate::{
     AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Point, ScaledPixels, Scene,
     TileCoord, TransformationMatrix,
-    fast::layers::scene::{drawn_bounds, translate_primitive, visible_bounds},
+    fast::layers::scene::{TileSize, drawn_bounds, translate_primitive, visible_bounds},
     point,
     scene::{PaintOperation, Primitive},
     size,
@@ -27,9 +27,10 @@ use std::hash::Hasher;
 /// order, moved into the tile's space.
 pub(crate) fn tile_hashes(
     content: &Scene,
-    tile_size: u32,
+    tile_size: impl Into<TileSize>,
     region: Bounds<ScaledPixels>,
 ) -> FxHashMap<TileCoord, u64> {
+    let tile_size = tile_size.into();
     let tile = tile_rect(tile_size);
     let mut hashers: FxHashMap<TileCoord, FxHasher> = FxHashMap::default();
     for coord in tiles_over(region, tile_size) {
@@ -69,8 +70,8 @@ pub(crate) fn tile_hashes(
             PaintOperation::FastRoundedClip(clip) => {
                 for (coord, hasher) in &mut hashers {
                     let delta = point(
-                        ScaledPixels(-(coord.x as f32) * tile_size as f32),
-                        ScaledPixels(-(coord.y as f32) * tile_size as f32),
+                        ScaledPixels(-(coord.x as f32) * tile_size.width as f32),
+                        ScaledPixels(-(coord.y as f32) * tile_size.height as f32),
                     );
                     clip.translated(delta).hash(hasher);
                 }
@@ -96,8 +97,9 @@ pub(crate) fn tile_hashes(
 /// follows, which keeps every overlapping pair in order.
 pub(crate) fn part_tile_hashes(
     operations: &[PaintOperation],
-    tile_size: u32,
+    tile_size: impl Into<TileSize>,
 ) -> (Vec<(TileCoord, u64)>, Option<Bounds<ScaledPixels>>) {
+    let tile_size = tile_size.into();
     let mut hasher = FxHasher::default();
     let mut reach: Option<Bounds<ScaledPixels>> = None;
     for operation in operations {
@@ -128,6 +130,83 @@ pub(crate) fn part_tile_hashes(
     (tiles, reach)
 }
 
+/// Like [`part_tile_hashes`], but each tile's hash covers only the
+/// primitives of the part that draw over that tile (a row of a list in tile
+/// mode: a change in the part of a row that lies in one strip dirties that
+/// strip, not the others the row reaches). The part's layer scopes and rounded
+/// clips go into every tile it reaches, as they can change what any of them
+/// draws. Returns what [`part_tile_hashes`] does, one hash per tile.
+pub(crate) fn row_tile_hashes(
+    operations: &[PaintOperation],
+    tile_size: TileSize,
+) -> (Vec<(TileCoord, u64)>, Option<Bounds<ScaledPixels>>) {
+    enum Item {
+        Primitive(u64, Bounds<ScaledPixels>),
+        Marker(u8),
+        Clip(u64),
+    }
+    let mut items = Vec::with_capacity(operations.len());
+    let mut reach: Option<Bounds<ScaledPixels>> = None;
+    for operation in operations {
+        match operation {
+            PaintOperation::Primitive(primitive) => {
+                let drawn = drawn_bounds(primitive);
+                let visible = drawn.intersect(&primitive.content_mask().bounds);
+                if visible.size.width.0 <= 0. || visible.size.height.0 <= 0. {
+                    continue;
+                }
+                reach = Some(reach.map_or(visible, |reach| reach.union(&visible)));
+                let mut hasher = FxHasher::default();
+                hash_primitive(primitive, &drawn, &mut hasher);
+                items.push(Item::Primitive(hasher.finish(), visible));
+            }
+            PaintOperation::StartLayer(_) => items.push(Item::Marker(1)),
+            PaintOperation::EndLayer => items.push(Item::Marker(2)),
+            PaintOperation::FastRoundedClip(clip) => {
+                let mut hasher = FxHasher::default();
+                clip.hash(&mut hasher);
+                items.push(Item::Clip(hasher.finish()));
+            }
+        }
+    }
+    let Some(reach) = reach else {
+        return (Vec::new(), None);
+    };
+    let tiles: Vec<TileCoord> = tiles_over(reach, tile_size).collect();
+    let mut hashers: FxHashMap<TileCoord, FxHasher> = tiles
+        .iter()
+        .map(|tile| (*tile, FxHasher::default()))
+        .collect();
+    for item in &items {
+        match item {
+            Item::Primitive(hash, visible) => {
+                for tile in tiles_over(*visible, tile_size) {
+                    if let Some(hasher) = hashers.get_mut(&tile) {
+                        hasher.write_u8(0);
+                        hasher.write_u64(*hash);
+                    }
+                }
+            }
+            Item::Marker(marker) => {
+                for hasher in hashers.values_mut() {
+                    hasher.write_u8(*marker);
+                }
+            }
+            Item::Clip(hash) => {
+                for hasher in hashers.values_mut() {
+                    hasher.write_u8(3);
+                    hasher.write_u64(*hash);
+                }
+            }
+        }
+    }
+    let hashes = tiles
+        .into_iter()
+        .map(|tile| (tile, hashers[&tile].finish()))
+        .collect();
+    (hashes, Some(reach))
+}
+
 /// The hash of every tile of content made of parts drawn in order, each
 /// with the hash of what it draws over each tile it reaches (see
 /// [`part_tile_hashes`]), and of every tile of `region`, empty or not. Two
@@ -135,9 +214,10 @@ pub(crate) fn part_tile_hashes(
 /// tile's pixels are what the parts reaching it draw, in order.
 pub(crate) fn combine_tile_hashes<'a>(
     parts: impl IntoIterator<Item = &'a [(TileCoord, u64)]>,
-    tile_size: u32,
+    tile_size: impl Into<TileSize>,
     region: Bounds<ScaledPixels>,
 ) -> FxHashMap<TileCoord, u64> {
+    let tile_size = tile_size.into();
     let mut hashers: FxHashMap<TileCoord, FxHasher> = FxHashMap::default();
     for coord in tiles_over(region, tile_size) {
         hashers.insert(coord, FxHasher::default());
@@ -171,18 +251,19 @@ pub(crate) fn dirty_tiles(
 /// The tiles `bounds` overlaps, in rows.
 pub(crate) fn tiles_over(
     bounds: Bounds<ScaledPixels>,
-    tile_size: u32,
+    tile_size: impl Into<TileSize>,
 ) -> impl Iterator<Item = TileCoord> {
-    let side = tile_size as f32;
+    let tile_size = tile_size.into();
+    let (width, height) = (tile_size.width as f32, tile_size.height as f32);
     let (x0, x1, y0, y1) = if bounds.size.width.0 <= 0. || bounds.size.height.0 <= 0. {
         (0, -1, 0, -1)
     } else {
         let max = bounds.bottom_right();
         (
-            (bounds.origin.x.0 / side).floor() as i32,
-            (max.x.0 / side).ceil() as i32 - 1,
-            (bounds.origin.y.0 / side).floor() as i32,
-            (max.y.0 / side).ceil() as i32 - 1,
+            (bounds.origin.x.0 / width).floor() as i32,
+            (max.x.0 / width).ceil() as i32 - 1,
+            (bounds.origin.y.0 / height).floor() as i32,
+            (max.y.0 / height).ceil() as i32 - 1,
         )
     };
     (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| TileCoord { x, y }))
@@ -193,15 +274,14 @@ pub(crate) fn tiles_over(
 fn for_tiles(
     hashers: &mut FxHashMap<TileCoord, FxHasher>,
     bounds: Bounds<ScaledPixels>,
-    tile_size: u32,
+    tile_size: TileSize,
     mut f: impl FnMut(&mut FxHasher, Point<ScaledPixels>),
 ) {
-    let side = tile_size as f32;
     for tile in tiles_over(bounds, tile_size) {
         if let Some(hasher) = hashers.get_mut(&tile) {
             let origin = point(
-                ScaledPixels(-(tile.x as f32) * side),
-                ScaledPixels(-(tile.y as f32) * side),
+                ScaledPixels(-(tile.x as f32) * tile_size.width as f32),
+                ScaledPixels(-(tile.y as f32) * tile_size.height as f32),
             );
             f(hasher, origin);
         }
@@ -209,11 +289,13 @@ fn for_tiles(
 }
 
 /// A tile's rect in its own space.
-fn tile_rect(tile_size: u32) -> Bounds<ScaledPixels> {
-    let side = ScaledPixels(tile_size as f32);
+fn tile_rect(tile_size: TileSize) -> Bounds<ScaledPixels> {
     Bounds {
         origin: Point::default(),
-        size: size(side, side),
+        size: size(
+            ScaledPixels(tile_size.width as f32),
+            ScaledPixels(tile_size.height as f32),
+        ),
     }
 }
 

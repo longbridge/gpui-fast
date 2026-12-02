@@ -112,6 +112,7 @@ fn scenes(tiles: &[TileCoord], nudge: f32) -> (Scene, Scene) {
         generation: 1,
         background: rgba(0xffffffff),
         tile_size: 512,
+        tile_height: 0,
         content: content.into(),
         dirty_tiles: Vec::new(),
     };

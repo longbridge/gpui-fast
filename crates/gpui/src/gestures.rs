@@ -1027,6 +1027,16 @@ impl TouchGestureRecognizer {
         self.momentum.is_some()
     }
 
+    /// Whether the touch in progress is a pan (it left its slop, or it caught a
+    /// fling): its movement, and its end, reach listeners as scroll events
+    /// only, never as a tap, a drag or a long press.
+    pub(crate) fn is_panning(&self) -> bool {
+        matches!(
+            self.state,
+            TouchGestureState::Panning { .. } | TouchGestureState::Caught(_)
+        )
+    }
+
     /// Advances post-fling momentum by one frame, returning the scroll step
     /// to dispatch, or `None` when no momentum is in progress. The final step
     /// carries [`TouchPhase::Ended`] to close the synthetic scroll stream.

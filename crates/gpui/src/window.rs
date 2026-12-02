@@ -3873,6 +3873,20 @@ impl Window {
         self.last_input_modality == InputModality::Touch
     }
 
+    /// Whether the raw touch event `event`, about to be dispatched, only
+    /// continues a scroll: the next step of a pan (or its end), or the touch
+    /// that catches a fling. Such an event reaches the content as scroll
+    /// events only, as a wheel does, never as a tap, a drag or a long press
+    /// (see `fast::layers::input::before_dispatch`).
+    pub(crate) fn touch_only_scrolls(&self, event: &TouchEvent) -> bool {
+        match event.phase {
+            crate::TouchPhase::Started => self.touch_gestures.has_momentum(),
+            crate::TouchPhase::Moved | crate::TouchPhase::Ended | crate::TouchPhase::Cancelled => {
+                self.touch_gestures.is_panning()
+            }
+        }
+    }
+
     /// The current state of the keyboard's capslock
     pub fn capslock(&self) -> Capslock {
         crate::fast::dependencies::read_keys(self);

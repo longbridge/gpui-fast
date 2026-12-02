@@ -84,6 +84,7 @@ pub(crate) fn compile(scene: &mut Scene) {
                     generation: 0,
                     background: Rgba::default(),
                     tile_size: 0,
+                    tile_height: 0,
                     content: LayerContent::from(child),
                     dirty_tiles: Vec::new(),
                 });
@@ -229,6 +230,7 @@ fn geometry(shape: Shape) -> LayerFrame {
             a: r.bottom_left.height.0,
         },
         tile_size: 0,
+        tile_height: 0,
         content: Scene::default().into(),
         dirty_tiles: Vec::new(),
     }

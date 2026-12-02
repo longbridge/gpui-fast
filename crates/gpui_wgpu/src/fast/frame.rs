@@ -283,10 +283,10 @@ fn record_with(
     let mut scenes = Vec::with_capacity(rasters.len() + 1);
     let mut raster_indices = Vec::with_capacity(rasters.len());
     for raster in &rasters {
-        let tile_size = scene.layers.frames[raster.layer].tile_size;
+        let layer = &scene.layers.frames[raster.layer];
         raster_indices.push(plan_scene(
             &raster.scene,
-            (tile_size, tile_size),
+            (layer.tile_width(), layer.tile_height()),
             false,
             &mut scenes,
             &mut path_data,
@@ -330,8 +330,10 @@ fn record_with(
             state.globals.write(&target, &globals);
             state.depth.ensure(target.device, viewport.0, viewport.1);
             for raster in &rasters {
-                let tile_size = scene.layers.frames[raster.layer].tile_size;
-                state.depth.ensure(target.device, tile_size, tile_size);
+                let layer = &scene.layers.frames[raster.layer];
+                state
+                    .depth
+                    .ensure(target.device, layer.tile_width(), layer.tile_height());
             }
             let graph = DrawGraph {
                 scenes: &scenes,

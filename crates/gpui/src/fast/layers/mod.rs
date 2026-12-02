@@ -26,14 +26,34 @@ pub(crate) mod work;
 use crate::{App, GlobalElementId, Window};
 use collections::FxHashMap;
 
-/// Whether scroll layers are compiled in: Linux (wgpu), macOS (Metal) and
-/// Windows (Direct3D 11).
+/// Whether scroll layers are compiled in: Linux (wgpu), macOS (Metal),
+/// Windows (Direct3D 11) and Android (wgpu).
 /// Elsewhere every layer entry point is a no-op and today's path runs.
 pub(crate) const COMPILED: bool = cfg!(any(
     target_os = "linux",
     target_os = "macos",
-    target_os = "windows"
+    target_os = "windows",
+    target_os = "android"
 ));
+
+/// Whether a list's layer is composited from strips of its rows (texture
+/// tiles as wide as the list) instead of replaying the rows' operations.
+/// Android only: elsewhere a list's layer replays its rows, as before. See
+/// [`paint::insert_layer`].
+#[inline]
+pub(crate) fn tiles_on() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(forced) = TILES_FORCED.with(std::cell::Cell::get) {
+        return forced;
+    }
+    cfg!(target_os = "android")
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Tests: tile mode forced on or off on this thread.
+    pub(crate) static TILES_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// A window's scroll layers, by the scroll container's global id.
 #[allow(

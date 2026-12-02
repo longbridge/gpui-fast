@@ -421,6 +421,7 @@ fn layer_frame(key: LayerKey, generation: u64, content: Scene, dirty: &[TileCoor
         generation,
         background: background(),
         tile_size: TILE,
+        tile_height: 0,
         content: Rc::new(content).into(),
         dirty_tiles: dirty.to_vec(),
     }
