@@ -311,7 +311,7 @@ impl TaffyLayoutEngine {
             )
             .expect(EXPECT_MESSAGE);
         crate::fast::stats::finish_measure_tally(self, measures);
-        crate::fast::layout::settle_measured_leaves(self, window, cx);
+        crate::fast::layout::settle_measured_leaves(self, id.into(), window, cx);
     }
 
     // Pixel snapping

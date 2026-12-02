@@ -73,6 +73,12 @@ pub(crate) struct LayoutRetention {
     /// computations so that its table is not allocated for each one. See
     /// [`settle_measured_leaves`].
     pub(crate) measured_leaves: MeasuredLeaves,
+    /// Measured nodes claimed again this frame after going unclaimed, that
+    /// took over an earlier element's measurement instead of being measured.
+    /// Taffy can answer for them from its cache, so nothing records them in
+    /// `measured_leaves`, and what they carried may have been measured at
+    /// another width elsewhere in the meantime. See [`settle_measured_leaves`].
+    carried_leaves: Vec<taffy::NodeId>,
     /// Measured nodes given a new closure this frame and left clean for what
     /// their [`MeasureLog`] vouches for, to be measured with it before they
     /// are laid out. See [`replay_pending_measures`].
@@ -169,14 +175,44 @@ impl MeasuredLeaves {
 /// measured again each time it is asked. Its last measurement is then a probe:
 /// a `flex_1` text whose row is sized to its content is measured at width zero,
 /// and painted one glyph to a line in the box it was laid out in.
+///
+/// Leaves claimed again after going unclaimed that carried an earlier
+/// element's measurement over (see
+/// [`TaffyLayoutEngine::request_carried_measured_layout`]) are settled too
+/// once a computation under them runs. A lingering list row's node keeps
+/// Taffy's cache from its last place, so Taffy lays it out at that width
+/// without measuring it, while text kept across frames may have been measured
+/// at another width elsewhere in between (moved to another row, then back).
+/// What they were last measured at is not known to this function, so they are
+/// measured at their final size, which costs a comparison when it stands.
 pub(crate) fn settle_measured_leaves(
     engine: &mut TaffyLayoutEngine,
+    root: taffy::NodeId,
     window: &mut Window,
     cx: &mut App,
 ) {
     let mut leaves = mem::take(&mut engine.retention.measured_leaves);
     let scale_factor = window.scale_factor();
-    for (node, width) in leaves.0.drain() {
+    let mut carried = mem::take(&mut engine.retention.carried_leaves);
+    let mut settled_carried = Vec::new();
+    carried.retain(|node| {
+        // Measured in this computation: the loop below settles it already.
+        if leaves.0.contains_key(node) {
+            return false;
+        }
+        // Under another root: left for the computation that lays it out.
+        if !is_under(&engine.taffy, *node, root) {
+            return true;
+        }
+        settled_carried.push(*node);
+        false
+    });
+    engine.retention.carried_leaves = carried;
+    let carried_widths = settled_carried
+        .into_iter()
+        .map(|node| (node, Some(Pixels(-1.))));
+    let measured: Vec<_> = leaves.0.drain().chain(carried_widths).collect();
+    for (node, width) in measured {
         let Ok(layout) = engine.taffy.layout(node) else {
             continue;
         };
@@ -221,6 +257,19 @@ pub(crate) fn settle_measured_leaves(
         );
     }
     engine.retention.measured_leaves = leaves;
+}
+
+/// Whether `node` is `root` or lies under it.
+fn is_under(taffy: &TaffyTree<NodeContext>, mut node: taffy::NodeId, root: taffy::NodeId) -> bool {
+    loop {
+        if node == root {
+            return true;
+        }
+        match taffy.parent(node) {
+            Some(parent) => node = parent,
+            None => return false,
+        }
+    }
 }
 
 /// Removes a node from the tree, and with it what its measurement captured.
@@ -810,8 +859,14 @@ impl TaffyLayoutEngine {
                     && node.measured
                     && node.style_fingerprint == style_fingerprint
             })
-            .map(|node| (node.measurement.clone(), node.measure_log.clone()));
-        if let Some((previous, log)) = reusable {
+            .map(|node| {
+                (
+                    node.measurement.clone(),
+                    node.measure_log.clone(),
+                    node.claimed_in_frame,
+                )
+            });
+        if let Some((previous, log, last_claimed)) = reusable {
             let adopted = previous.map_or(Adopted::No, |previous| adopt(&state, &*previous));
             let kept = if adopted != Adopted::No {
                 self.retention.stats.measurements_kept += 1;
@@ -835,6 +890,11 @@ impl TaffyLayoutEngine {
                 && let Claim::Reused(key, id) = self.claim(key)
                 && let Some(context) = self.taffy.get_node_context_mut(id.into())
             {
+                // A node left unclaimed for a frame (a lingering list row's)
+                // may carry lines another node measured in the meantime.
+                if last_claimed.saturating_add(1) < frame {
+                    self.retention.carried_leaves.push(id.into());
+                }
                 if adopted == Adopted::Node {
                     return id;
                 }
@@ -996,6 +1056,7 @@ pub(crate) fn release_unclaimed_nodes(engine: &mut TaffyLayoutEngine) {
     }
 
     retention.claimed_this_frame = 0;
+    retention.carried_leaves.clear();
     retention.frame += 1;
 }
 
