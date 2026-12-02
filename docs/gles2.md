@@ -50,3 +50,31 @@ and forwards frame-batched contacts to GPUI's existing raw-touch API. Protocol
 contact IDs may be reused, so this bridge allocates fresh `TouchId` values and
 keeps their target window fixed for each contact. Cancellation, seat replacement,
 and window closure clean up active contacts.
+
+## Opt-in frame timing
+
+Build both local forks into the application, then run:
+
+```sh
+GPUI_FRAME_TIMING=1 WGPU_FRAME_TIMING=1 \
+RUST_LOG=info ./gpui-test
+```
+
+`gpui_frame_timing` reports `ui_draw` (total CPU scene construction, layout, and paint),
+`window_present`, and `gles2_render` (surface acquisition, scene planning,
+bindings/shapes, vertex upload, encoding, submission, presentation).
+`wgpu_frame_timing` reports `gl_submit` (context lock, command replay,
+existing GLES 2 `glFinish` wait, fence/flush) and `egl_present` (context setup,
+resolve/blit, swap, context release in tail).
+
+Each line includes a scope-local sample ID, a Unix start timestamp in microseconds,
+total elapsed milliseconds, and successive non-overlapping stage durations.
+Nested scopes overlap: do not add renderer submit time to HAL submit time.
+These are CPU wall-clock measurements, not GPU timestamp queries. In particular,
+`finish_wait` includes waiting for previously queued GPU work, and EGL swap may
+include compositor/vsync backpressure. No extra GPU synchronization is inserted.
+Timers and allocations stay disabled unless their environment flag is `1` or `true`.
+Logging itself can affect frame pacing; capture short runs and compare with logging off.
+
+This app pins Git revisions. Local fork edits require Cargo path patches (including
+wgpu) or newly published revisions before they appear in a tablet build.

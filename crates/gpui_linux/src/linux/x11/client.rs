@@ -1974,7 +1974,12 @@ impl X11Client {
             .keyboard_focused_window
             .and_then(|focused_window| state.windows.get(&focused_window))
             .map(|window| window.window.x_window as u64)
-            .map(|x_window| std::future::ready(Some(WindowIdentifier::from_xid(x_window))))
+            .map(|x_window| {
+                #[cfg(target_pointer_width = "32")]
+                let x_window = x_window as u32;
+                
+                std::future::ready(Some(WindowIdentifier::from_xid(x_window)))
+            })
             .unwrap_or(std::future::ready(None))
     }
 }
