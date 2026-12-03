@@ -117,6 +117,16 @@ impl Window {
             None => mask,
         }
     }
+
+    /// Notes that the element being prepainted placed a native view it
+    /// manages itself, such as a child window, at its bounds. A frame that
+    /// composites a scroll layer does not prepaint the layer's content, so a
+    /// view placed from it would stay where it was; content that notes a
+    /// placement is kept off its layer and prepainted on every scroll.
+    /// Composition surfaces and [`crate::NativeView`] note theirs already.
+    pub fn note_native_view_placement(&self) {
+        crate::fast::composition::note_native_view_placement(self);
+    }
 }
 
 /// Decides what the container `id`, prepainting its children at
