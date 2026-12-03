@@ -98,6 +98,15 @@ only hold the hooks that call into it.
    content mask within the viewport of the layer being painted, as hitboxes
    are clipped (`fast::layers::input::hitbox_mask`), and the content mask
    outside one. Only elements that call it are clipped.
+   A fifth exception is `Window::with_glyph_transformation` (in
+   `fast::glyph_transform`): text set on a line and turned, such as a chart's
+   date labels standing on end under its axis. Upstream paints every glyph
+   untransformed, and an element cannot reach the sprites it paints, so
+   turned text cannot be drawn at all; the renderers already apply a sprite's
+   transformation, clipping included, as they do for an SVG's. The addition is
+   one method that sets the transformation of the glyphs painted inside it;
+   those glyphs are rendered without subpixel antialiasing and are not culled
+   by their place on the line. Glyphs painted outside it are upstream's.
 6. **New files only inside `fast/`, or in our own crates** such as
    `crates/gpui_perf` (benchmarks, examples and the frame-measuring app) and
    `compat/` (the `gpui-pre-*` stand-ins GPUI Kit applications patch in).
