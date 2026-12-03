@@ -152,6 +152,9 @@ fn a_line_off_its_mask_that_the_transformation_brings_in_is_drawn() {
     // Untransformed, the line is right of the mask and none of it is drawn.
     let (untransformed, _) = drawn(point(px(150.), px(20.)), vec![]);
     assert!(untransformed.is_empty());
-    let (moved_in, _) = drawn(point(px(150.), px(20.)), vec![translation(-120. * SCALE, 0.)]);
+    let (moved_in, _) = drawn(
+        point(px(150.), px(20.)),
+        vec![translation(-120. * SCALE, 0.)],
+    );
     assert_eq!(moved_in.len(), 2);
 }
