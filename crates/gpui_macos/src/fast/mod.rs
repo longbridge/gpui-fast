@@ -10,3 +10,4 @@
 pub(crate) mod composition;
 pub(crate) mod marked_text;
 pub(crate) mod menu;
+pub(crate) mod restart;
