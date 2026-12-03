@@ -3,8 +3,7 @@
 use crate::{
     App, AtlasTile, Bounds, ContentMask, DecorationRun, DevicePixels, FontId, GlyphId, Hsla,
     IsZero, MonochromeSprite, Pixels, Point, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Size, SubpixelSprite, TransformationMatrix, Window,
-    util::round_half_toward_zero,
+    SUBPIXEL_VARIANTS_Y, ScaledPixels, Size, SubpixelSprite, Window, util::round_half_toward_zero,
 };
 use anyhow::Result;
 use std::borrow::Cow;
@@ -143,7 +142,7 @@ impl Window {
         color: Hsla,
     ) -> GlyphRunRendering {
         GlyphRunRendering {
-            subpixel_rendering: self.should_use_subpixel_rendering(font_id, font_size),
+            subpixel_rendering: crate::fast::glyph_transform::subpixel(self, font_id, font_size),
             dilation: self.text_system().glyph_dilation_for_color(color),
         }
     }
@@ -198,11 +197,12 @@ impl Window {
                 // The scene drops a sprite that misses its content mask;
                 // where the sprite's size is known, drop it before looking up
                 // its tile.
-                None if sprite_size.is_some_and(|size| {
-                    Bounds::new(sprite_origin, size.map(Into::into))
-                        .intersect(&content_mask.bounds)
-                        .is_empty()
-                }) =>
+                None if !crate::fast::glyph_transform::is_transformed(self)
+                    && sprite_size.is_some_and(|size| {
+                        Bounds::new(sprite_origin, size.map(Into::into))
+                            .intersect(&content_mask.bounds)
+                            .is_empty()
+                    }) =>
                 {
                     return Ok(());
                 }
@@ -218,6 +218,7 @@ impl Window {
                     tile
                 }
             };
+            let transformation = crate::fast::glyph_transform::current(self);
             let bounds = Bounds {
                 origin: sprite_origin,
                 size: tile.bounds.size.map(Into::into),
@@ -231,7 +232,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation,
                 });
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
@@ -241,7 +242,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation,
                 });
             }
         }
@@ -259,6 +260,10 @@ pub(crate) struct LineGlyphPainter {
     content_mask: Bounds<Pixels>,
     reach: GlyphReach,
     run_rendering: Option<(FontId, Hsla, GlyphRunRendering)>,
+    /// Whether the line is painted transformed
+    /// (`fast::glyph_transform`), where a glyph's place on screen is not
+    /// its place on the line, and no glyph is skipped.
+    transformed: bool,
 }
 
 impl LineGlyphPainter {
@@ -268,6 +273,7 @@ impl LineGlyphPainter {
             content_mask: window.content_mask().bounds,
             reach: GlyphReach::UNSET,
             run_rendering: None,
+            transformed: crate::fast::glyph_transform::is_transformed(window),
         }
     }
 
@@ -298,6 +304,9 @@ impl LineGlyphPainter {
         mask: &Bounds<Pixels>,
     ) -> bool {
         debug_assert_eq!(*mask, self.content_mask);
+        if self.transformed {
+            return true;
+        }
         if !self.reach.is_for(line_glyph.size) {
             self.reach = GlyphReach::new(line_glyph.size, &self.content_mask);
         }
