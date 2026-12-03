@@ -583,6 +583,7 @@ impl ThreadTimings {
         location: &'static std::panic::Location<'_>,
     ) {
         let start = Instant::now();
+        crate::fast::misc::nested_task_timing::interrupt(self.running);
         self.running = Some(ActiveTiming {
             spawned,
             location,
@@ -602,6 +603,7 @@ impl ThreadTimings {
             .running
             .take()
             .expect("this function is only ever called after register_task_start");
+        self.running = crate::fast::misc::nested_task_timing::resume();
 
         let timing = TaskTiming {
             location,
