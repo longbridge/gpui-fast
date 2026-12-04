@@ -14,7 +14,10 @@ use crate::{
     IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels,
     PlatformInput, Render, StatefulInteractiveElement, Styled, TestAppContext, Window, anchored,
     canvas, deferred, div,
-    fast::beyond_window::{bands::BAND_SHIFT, test_host::with_host},
+    fast::beyond_window::{
+        bands::BAND_SHIFT,
+        test_host::{place_popups, simulate_placement, with_host},
+    },
     point, px, rgb, size,
 };
 
@@ -1082,4 +1085,178 @@ fn a_full_window_layer_not_opted_in_is_left_as_it_was(cx: &mut TestAppContext) {
         assert_eq!(with_host(window, |host| host.shown.len()), 1);
     })
     .unwrap();
+}
+
+/// A window whose host places popups itself (Wayland), with the menu of
+/// [`Menus`] opened by `anchored` and a layer placed by [`BelowWindow`].
+#[crate::test]
+fn where_the_platform_places_popups_anchored_ones_are_described_to_it(cx: &mut TestAppContext) {
+    let fixture = fixture(cx, false, Placement::Beyond, Nested::No);
+    fixture.read(cx, place_popups);
+    fixture.set_open(cx, true);
+    let shown = fixture.shown(cx);
+    assert_eq!(shown.len(), 1, "the menu is shown on a popup");
+    let (id, _, bounds, _) = shown[0];
+    let viewport = fixture.read(cx, |window| window.viewport_size());
+    // Laid out as if nothing constrained it: not snapped back into the
+    // window, the platform moves it into view.
+    assert!(bounds.bottom() > viewport.height + px(100.));
+    let anchored = fixture.read(cx, |window| {
+        with_host(window, |host| host.shown[&id].0.anchored().copied())
+    });
+    let anchored = anchored.expect("described to the platform");
+    assert_eq!(anchored.anchor, crate::Anchor::TopLeft);
+    assert_eq!(
+        anchored.target.origin,
+        point(px(20.), viewport.height - px(60.))
+    );
+    // The box the platform places: where the menu laid itself out.
+    assert_eq!(
+        anchored.bounds,
+        Bounds::new(
+            point(px(20.), viewport.height - px(60.)),
+            size(px(100.), px(200.))
+        )
+    );
+
+    // The platform put it 300px higher: the menu moves there next frame.
+    let before = fixture.quad_orders(cx, MENU);
+    assert_eq!(before.len(), 1);
+    let top = |cx: &mut TestAppContext| {
+        let color: Hsla = rgb(MENU).into();
+        fixture.read(cx, |window| {
+            let scale = window.scale_factor();
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .find(|quad| quad.background.solid == color)
+                .map(|quad| quad.bounds.origin.y.0 / scale)
+                .unwrap()
+        })
+    };
+    let top_before = top(cx);
+    fixture.read(cx, |window| {
+        simulate_placement(
+            window,
+            id,
+            Bounds::new(bounds.origin - point(px(0.), px(300.)), bounds.size),
+        )
+    });
+    cx.update_window(fixture.window, |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+    })
+    .unwrap();
+    assert_eq!(top(cx), top_before - 300.);
+}
+
+#[crate::test]
+fn where_the_platform_places_popups_the_area_is_unknown(cx: &mut TestAppContext) {
+    let inside = Seen::default();
+    let window = cx.add_window({
+        let inside = inside.clone();
+        move |window, _| {
+            place_popups(window);
+            Custom {
+                beyond: true,
+                inside,
+                outside: Seen::default(),
+            }
+        }
+    });
+    let any: AnyWindowHandle = window.into();
+    cx.update_window(any, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+        let viewport = window.viewport_size();
+        with_host(window, |host| {
+            assert_eq!(host.shown.len(), 1, "still shown on a popup");
+            let frame = &host.shown.values().next().unwrap().0;
+            assert!(frame.anchored().is_none(), "shown exactly where it is");
+            assert!(frame.bounds().bottom() <= viewport.height + px(16.));
+        });
+    })
+    .unwrap();
+    // It fitted itself to the window, not knowing the screen.
+    assert!(!inside.borrow().is_empty());
+    assert!(inside.borrow().iter().all(Option::is_none));
+}
+
+/// The platform flips a menu above where it was laid out; the menu then
+/// grows. Each placement is asked from the layout, and the content follows
+/// the latest one: it does not drift by the ones before.
+#[crate::test]
+fn where_the_platform_places_popups_each_placement_starts_from_the_layout(cx: &mut TestAppContext) {
+    let fixture = fixture(cx, false, Placement::Beyond, Nested::No);
+    fixture.read(cx, place_popups);
+    fixture.set_open(cx, true);
+    let viewport = fixture.read(cx, |window| window.viewport_size());
+    let laid_out_top = viewport.height.as_f32() - 60.;
+    let menu_top = |cx: &mut TestAppContext| {
+        let color: Hsla = rgb(MENU).into();
+        fixture.read(cx, |window| {
+            let scale = window.scale_factor();
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .find(|quad| quad.background.solid == color)
+                .map(|quad| quad.bounds.origin.y.0 / scale)
+                .unwrap()
+        })
+    };
+    // What the host was last handed: the frame, and where GPUI laid it out.
+    let presented = |cx: &mut TestAppContext| {
+        fixture.read(cx, |window| {
+            with_host(window, |host| {
+                let frame = &host.shown.values().next().unwrap().0;
+                let shift = frame.anchored().unwrap().shift;
+                (frame.id(), frame.bounds(), shift)
+            })
+        })
+    };
+    let place = |cx: &mut TestAppContext, up: f32| {
+        let (id, bounds, shift) = presented(cx);
+        let laid_out = Bounds::new(bounds.origin - shift, bounds.size);
+        cx.update_window(fixture.window, |_, window, cx| {
+            simulate_placement(
+                window,
+                id,
+                Bounds::new(laid_out.origin - point(px(0.), px(up)), bounds.size),
+            );
+            window.refresh();
+            window.draw(cx).clear(cx);
+            crate::fast::composition::present(window);
+        })
+        .unwrap();
+    };
+    let grow = |cx: &mut TestAppContext, height: f32| {
+        let menu = fixture.menus.read_with(cx, |menus, _| menus.menu.clone());
+        menu.update(cx, |menu, cx| {
+            menu.height = height;
+            cx.notify();
+        });
+        fixture.frame(cx);
+    };
+
+    place(cx, 300.);
+    assert_eq!(menu_top(cx), laid_out_top - 300.);
+    for (height, up) in [(240., 340.), (280., 380.), (320., 420.)] {
+        grow(cx, height);
+        // Asked from where it is laid out, below the button, not from the
+        // flipped spot.
+        let (_, bounds, shift) = presented(cx);
+        assert!((bounds.origin.y - shift.y).as_f32() <= laid_out_top);
+        assert!((bounds.origin.y - shift.y).as_f32() > laid_out_top - 20.);
+        place(cx, up);
+        assert_eq!(menu_top(cx), laid_out_top - up);
+        let (_, bounds, shift) = presented(cx);
+        assert_eq!(shift, point(px(0.), px(-up)));
+        // Its frame moved with it rather than growing over both places.
+        assert!(bounds.size.height.as_f32() < height + 100.);
+    }
 }

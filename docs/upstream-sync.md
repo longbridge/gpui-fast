@@ -311,7 +311,18 @@ No application-specific timeline policy belongs here.
   `PopupFrame::outside_press` is the input a platform hands the window for
   a press it cannot see, which only the popups' listeners receive), and
   `PlatformWindow` gains `popup_host`, which returns `None` by default. On
-  a platform without a host, `beyond_window` changes nothing.
+  a platform without a host, `beyond_window` changes nothing. Where the
+  platform places popups itself and the application knows nothing of the
+  screen (Wayland; `PlatformPopupHost::places_popups` and
+  `take_popup_placement`, both `#[doc(hidden)]` with defaults),
+  `beyond_window_area` is `None`, so a positioning element of the
+  application's own fits to the window and its popup is shown exactly where
+  it is; `anchored` alone lays out as if unconstrained and describes how it
+  is attached (`PopupFrame::anchored`, a `#[doc(hidden)]`
+  `AnchoredPlacement`, exported next to `PopupFrame`), and moves to where
+  the platform put it. For that, `Anchored`'s placement fields and its
+  `Placement` enum are `pub(crate)`, and `Anchored::prepaint` calls
+  `fast::beyond_window::fit_anchored` and `placed` (one line each).
   `Window::simulate_popup_room` (test-support only) gives the test
   platform's window a host. It all lives in `fast::beyond_window`;
   `gpui_macos`'s host, in `fast::popup_host`, shows each popup on a child

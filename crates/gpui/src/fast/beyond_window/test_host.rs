@@ -17,6 +17,10 @@ pub(crate) struct TestPopupHost {
     /// How many times a popup was presented, and hidden.
     pub(crate) presents: usize,
     pub(crate) hides: usize,
+    /// The host places popups itself, as Wayland's does.
+    pub(crate) places: bool,
+    /// Where the host placed popups, by id, until GPUI asks.
+    pub(crate) placements: FxHashMap<u64, (Bounds<Pixels>, Bounds<Pixels>)>,
 }
 
 /// `PlatformWindow::popup_host` of a [`TestWindow`].
@@ -28,6 +32,34 @@ pub(crate) fn host(window: &TestWindow) -> Option<&dyn PlatformPopupHost> {
 pub(crate) fn set_room(window: &mut Window, room: Option<Bounds<Pixels>>) {
     if let Some(test_window) = window.platform_window.as_test() {
         test_window.0.lock().fast_popup_host.room = room;
+    }
+}
+
+/// Has the test platform's host of `window` place popups itself, as a
+/// Wayland compositor does.
+#[cfg(test)]
+pub(crate) fn place_popups(window: &mut Window) {
+    if let Some(test_window) = window.platform_window.as_test() {
+        let mut state = test_window.0.lock();
+        let host = &mut state.fast_popup_host;
+        host.places = true;
+        host.room.get_or_insert_with(Bounds::default);
+    }
+}
+
+/// The test platform's host of `window` placed popup `popup` at `placed`,
+/// from where it was last laid out.
+#[cfg(test)]
+pub(crate) fn simulate_placement(window: &mut Window, popup: u64, placed: Bounds<Pixels>) {
+    if let Some(test_window) = window.platform_window.as_test() {
+        let mut state = test_window.0.lock();
+        let host = &mut state.fast_popup_host;
+        let frame = &host.shown[&popup].0;
+        let shift = frame
+            .anchored()
+            .map_or_else(Default::default, |anchored| anchored.shift);
+        let laid_out = Bounds::new(frame.bounds().origin - shift, frame.bounds().size);
+        host.placements.insert(popup, (laid_out, placed));
     }
 }
 
@@ -52,6 +84,14 @@ impl PlatformPopupHost for TestWindow {
         host.presents += 1;
         host.shown
             .insert(popup.id(), (popup.clone(), scene.paint_operations.len()));
+    }
+
+    fn places_popups(&self) -> bool {
+        self.0.lock().fast_popup_host.places
+    }
+
+    fn take_popup_placement(&self, popup: u64) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        self.0.lock().fast_popup_host.placements.remove(&popup)
     }
 
     fn hide_popup(&self, popup: u64) {

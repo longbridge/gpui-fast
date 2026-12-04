@@ -40,6 +40,9 @@ struct ShownPopup {
     scale: f32,
     /// The frame it shows what was drawn in.
     drawn_in: u64,
+    /// How far its content was drawn from its layout, following where the
+    /// platform placed it ([`super::Popup::shift`]).
+    shift: Point<Pixels>,
 }
 
 /// Presents the rendered frame's popups and hides those it no longer draws.
@@ -78,13 +81,19 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
         keep
     });
 
-    let room = host.popup_room();
+    let room = if host.places_popups() {
+        Some(super::UNCONSTRAINED)
+    } else {
+        host.popup_room()
+    };
     let mut stale_room = false;
     for (&band, ranges) in &drawn {
         let Some(&super::Popup {
             id,
             parent,
             room: popup_room,
+            anchored,
+            shift,
             ..
         }) = popups.popup(band)
         else {
@@ -110,12 +119,17 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
             }
             continue;
         };
+        // The frame it had, moved along with its content when the platform
+        // placed it elsewhere since: it grows from there, not over both.
         let previous = popups
             .shown
             .0
             .get(&band)
             .filter(|shown| shown.scale == scale)
-            .map(|shown| shown.frame);
+            .map(|shown| {
+                let moved = (shift - shown.shift).scale(scale);
+                Bounds::new(shown.frame.origin + moved, shown.frame.size)
+            });
         let frame = frame(
             previous,
             painted,
@@ -147,6 +161,7 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
                 parent,
                 bounds,
                 input_regions: input_regions(&window.rendered_frame, band, bounds),
+                anchored: anchored.map(|anchored| super::AnchoredPlacement { shift, ..anchored }),
             },
             &moved,
         );
@@ -159,6 +174,7 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
                 operations,
                 scale,
                 drawn_in: popups.frames,
+                shift,
             },
         );
     }

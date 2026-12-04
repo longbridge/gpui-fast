@@ -27,7 +27,8 @@ use std::ops::Range;
 use collections::{FxHashMap, FxHashSet};
 
 use crate::{
-    Bounds, ContentMask, Deferred, GlobalElementId, Pixels, PlatformInput, Scene, Window,
+    Anchor, Anchored, AnchoredFitMode, AnchoredPositionMode, Bounds, ContentMask, Deferred,
+    GlobalElementId, Pixels, PlatformInput, Point, Scene, Window, elements::Placement, px, size,
     window::DrawPhase,
 };
 
@@ -46,6 +47,52 @@ pub trait PlatformPopupHost {
 
     /// Hides popup `popup`, given by [`PopupFrame::id`].
     fn hide_popup(&self, popup: u64);
+
+    /// Whether the platform places popups itself, the application knowing
+    /// nothing of the screen (Wayland). [`Self::popup_room`] is then not
+    /// asked: a popup placed by `anchored` is laid out as if nothing
+    /// constrained it and described to the platform
+    /// ([`PopupFrame::anchored`]), which may move it into view; any other
+    /// popup is shown exactly where it is.
+    fn places_popups(&self) -> bool {
+        false
+    }
+
+    /// Where the platform placed popup `popup` since last asked: the frame
+    /// GPUI laid it out at (the frame presented, less
+    /// [`AnchoredPlacement::shift`]) and the one it got, in window
+    /// coordinates. In the next frame, the popup's content is drawn that far
+    /// from where it is laid out.
+    fn take_popup_placement(&self, popup: u64) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        let _ = popup;
+        None
+    }
+}
+
+/// How `anchored` placed a popup, for a platform that places popups itself
+/// ([`PlatformPopupHost::places_popups`]): in window coordinates.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnchoredPlacement {
+    /// What it is attached to: a point, for an element placed at one.
+    pub target: Bounds<Pixels>,
+    /// The point of `target` it is attached at.
+    pub target_anchor: Anchor,
+    /// Its own point attached there.
+    pub anchor: Anchor,
+    /// How far it is moved from there.
+    pub offset: Point<Pixels>,
+    /// Whether it slides along an edge it would cross (`snap_to_window*`)
+    /// rather than switching to the other side.
+    pub slide: bool,
+    /// How far its content is drawn from where it is laid out, following
+    /// the platform's last placement: the frame presented, less this, is
+    /// where GPUI laid it out, which the platform places it from.
+    pub shift: Point<Pixels>,
+    /// Where it laid itself out (before [`Self::shift`]): the box the
+    /// platform places, the rest of the frame (shadows, room for motion)
+    /// going along around it.
+    pub bounds: Bounds<Pixels>,
 }
 
 /// A popup as presented: where it is and what takes input on it.
@@ -56,6 +103,7 @@ pub struct PopupFrame {
     parent: Option<u64>,
     bounds: Bounds<Pixels>,
     input_regions: Vec<Bounds<Pixels>>,
+    anchored: Option<AnchoredPlacement>,
 }
 
 impl PopupFrame {
@@ -88,6 +136,12 @@ impl PopupFrame {
     /// draws — a press belongs to what is below.
     pub fn input_regions(&self) -> &[Bounds<Pixels>] {
         &self.input_regions
+    }
+
+    /// How `anchored` placed the popup, where the platform places popups
+    /// itself; `None` for a popup to show exactly at [`Self::bounds`].
+    pub fn anchored(&self) -> Option<&AnchoredPlacement> {
+        self.anchored.as_ref()
     }
 }
 
@@ -134,25 +188,107 @@ impl Window {
     /// While prepainting or painting a layer shown beyond the window (see
     /// [`Deferred::beyond_window`]): the area it may be placed in, the visible part of the
     /// screen the window is on, in window coordinates, which may start at negative
-    /// coordinates. `None` anywhere else, and on platforms that cannot show content outside a
-    /// window.
+    /// coordinates. `None` anywhere else, on platforms that cannot show content outside a
+    /// window, and where the platform does not tell the application the screen's geometry
+    /// (Wayland): a layer placed there by its own positioning element is shown exactly where
+    /// it is.
     pub fn beyond_window_area(&self) -> Option<Bounds<Pixels>> {
-        let band = match self.invalidator.inner.borrow().draw_phase {
-            DrawPhase::Prepaint => bands::prepaint_band(self),
-            DrawPhase::Paint => bands::current(self),
-            _ => 0,
-        };
-        if band == 0 {
-            return None;
-        }
-        Some(self.fast_popups.popup(band)?.room)
+        let popup = self.fast_popups.popup(current_band(self))?;
+        (!popup.placed_by_platform).then_some(popup.room)
     }
 }
 
-/// The area `anchored` is fitted in: the layer's area inside a layer shown
-/// beyond the window, otherwise `limits`, the window.
-pub(crate) fn area_or(window: &Window, limits: Bounds<Pixels>) -> Bounds<Pixels> {
-    window.beyond_window_area().unwrap_or(limits)
+/// The popup band what is drawn now goes in.
+fn current_band(window: &Window) -> u32 {
+    match window.invalidator.inner.borrow().draw_phase {
+        DrawPhase::Prepaint => bands::prepaint_band(window),
+        DrawPhase::Paint => bands::current(window),
+        _ => 0,
+    }
+}
+
+/// The room popups get where the platform places them: none is known, so
+/// `anchored` lays out as if nothing constrained it.
+const UNCONSTRAINED: Bounds<Pixels> = Bounds {
+    origin: Point {
+        x: Pixels(-1_000_000.),
+        y: Pixels(-1_000_000.),
+    },
+    size: crate::Size {
+        width: Pixels(2_000_000.),
+        height: Pixels(2_000_000.),
+    },
+};
+
+/// Forwarded to by `Anchored::prepaint`: the area it is fitted in, `limits`
+/// (the window) unless it is in a layer shown beyond the window. Where the
+/// platform places popups, it lays out unconstrained, and its placement is
+/// noted for the platform.
+pub(crate) fn fit_anchored(
+    anchored: &Anchored,
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    limits: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let band = bands::prepaint_band(window);
+    let Some(popup) = window.fast_popups.popup_mut(band) else {
+        return limits;
+    };
+    if popup.placed_by_platform && popup.anchored.is_none() {
+        popup.anchored = Some(placement(anchored, bounds));
+    }
+    popup.room
+}
+
+fn placement(anchored: &Anchored, bounds: Bounds<Pixels>) -> AnchoredPlacement {
+    let local = matches!(anchored.position_mode, AnchoredPositionMode::Local);
+    let origin = if local {
+        bounds.origin
+    } else {
+        Point::default()
+    };
+    let (target, target_anchor) = match anchored.placement {
+        Placement::Attached { target, corner } => {
+            (Bounds::new(target.origin + origin, target.size), corner)
+        }
+        Placement::At(position) => (
+            Bounds::new(position + origin, size(px(0.), px(0.))),
+            Anchor::TopLeft,
+        ),
+        Placement::InPlace => (
+            Bounds::new(bounds.origin, size(px(0.), px(0.))),
+            Anchor::TopLeft,
+        ),
+    };
+    AnchoredPlacement {
+        target,
+        target_anchor,
+        anchor: anchored.anchor,
+        offset: anchored.offset.unwrap_or_default(),
+        shift: Point::default(),
+        bounds: Bounds::default(),
+        slide: matches!(
+            anchored.fit_mode,
+            AnchoredFitMode::SnapToWindow | AnchoredFitMode::SnapToWindowWithMargin(_)
+        ),
+    }
+}
+
+/// Forwarded to by `Anchored::prepaint` once it placed itself: where the
+/// platform places popups, where it laid itself out is noted for the
+/// platform, and if the platform put it elsewhere, it moves there.
+pub(crate) fn placed(window: &mut Window, desired: &mut Bounds<Pixels>) {
+    let band = bands::prepaint_band(window);
+    if let Some(popup) = window.fast_popups.popup_mut(band)
+        && popup.placed_by_platform
+    {
+        if let Some(anchored) = &mut popup.anchored
+            && anchored.bounds == Bounds::default()
+        {
+            anchored.bounds = *desired;
+        }
+        desired.origin += popup.shift;
+    }
 }
 
 /// Forwarded to by [`Deferred`]'s prepaint once it deferred its child: the
@@ -177,6 +313,12 @@ struct Popup {
     parent: Option<u32>,
     /// The room it was fitted in.
     room: Bounds<Pixels>,
+    /// The platform places it ([`PlatformPopupHost::places_popups`]).
+    placed_by_platform: bool,
+    /// How `anchored` placed it this frame, for such a platform.
+    anchored: Option<AnchoredPlacement>,
+    /// How far such a platform placed it from where it was laid out.
+    shift: Point<Pixels>,
 }
 
 /// The [`Window`] field: the popups the window draws and the platform shows.
@@ -188,8 +330,9 @@ pub(crate) struct WindowPopups {
     next_id: u64,
     /// This frame: how many popups were prepainted under each id path.
     ordinals: FxHashMap<GlobalElementId, u32>,
-    /// This frame: the room the platform gives, once asked.
-    room: Option<Option<Bounds<Pixels>>>,
+    /// This frame: the room the platform gives, once asked, and whether it
+    /// places popups itself.
+    room: Option<(Option<Bounds<Pixels>>, bool)>,
     /// This frame: the deferred draws each popup's content deferred, by
     /// their index.
     deferred_in: Vec<(Range<usize>, u32)>,
@@ -207,15 +350,29 @@ pub(crate) struct WindowPopups {
 
 impl WindowPopups {
     fn popup(&self, band: u32) -> Option<&Popup> {
-        self.popups.get(band as usize - 1)?.as_ref()
+        self.popups.get((band as usize).checked_sub(1)?)?.as_ref()
+    }
+
+    fn popup_mut(&mut self, band: u32) -> Option<&mut Popup> {
+        self.popups
+            .get_mut((band as usize).checked_sub(1)?)?
+            .as_mut()
     }
 
     /// The band of the popup `key`, taking a free one for a new popup.
-    fn band(&mut self, key: PopupKey, parent: Option<u32>, room: Bounds<Pixels>) -> Option<u32> {
+    fn band(
+        &mut self,
+        key: PopupKey,
+        parent: Option<u32>,
+        room: Bounds<Pixels>,
+        placed_by_platform: bool,
+    ) -> Option<u32> {
         if let Some(&band) = self.by_key.get(&key) {
             let popup = self.popups[band as usize - 1].as_mut()?;
             popup.room = room;
             popup.parent = parent.or(popup.parent);
+            popup.placed_by_platform = placed_by_platform;
+            popup.anchored = None;
             return Some(band);
         }
         let index = match self.popups.iter().position(Option::is_none) {
@@ -233,6 +390,9 @@ impl WindowPopups {
             id: self.next_id,
             parent,
             room,
+            placed_by_platform,
+            anchored: None,
+            shift: Point::default(),
         });
         self.by_key.insert(key, band);
         Some(band)
@@ -251,6 +411,17 @@ pub(crate) fn begin_frame(window: &mut Window) {
     if popups.by_key.is_empty() {
         return;
     }
+    // Where the platform placed the popups it places since last frame.
+    if let Some(host) = window.platform_window.popup_host()
+        && host.places_popups()
+    {
+        for popup in window.fast_popups.popups.iter_mut().flatten() {
+            if let Some((laid_out, placed)) = host.take_popup_placement(popup.id) {
+                popup.shift = placed.origin - laid_out.origin;
+            }
+        }
+    }
+    let popups = &mut window.fast_popups;
     let scene = &window.rendered_frame.scene;
     let drawn: FxHashSet<u32> = scene
         .fast_popups
@@ -279,15 +450,17 @@ enum Entered {
     },
 }
 
-/// The room the platform gives popups this frame, asked once a frame.
-fn room(window: &mut Window) -> Option<Bounds<Pixels>> {
+/// The room the platform gives popups this frame, asked once a frame, and
+/// whether it places them itself.
+fn room(window: &mut Window) -> (Option<Bounds<Pixels>>, bool) {
     if let Some(room) = window.fast_popups.room {
         return room;
     }
-    let room = window
-        .platform_window
-        .popup_host()
-        .and_then(|host| host.popup_room());
+    let room = match window.platform_window.popup_host() {
+        Some(host) if host.places_popups() => (Some(UNCONSTRAINED), true),
+        Some(host) => (host.popup_room(), false),
+        None => (None, false),
+    };
     window.fast_popups.room = Some(room);
     room
 }
@@ -309,13 +482,15 @@ pub(crate) fn begin_prepaint(window: &mut Window, deferred_draw_ix: usize) {
     let enabled = window.next_frame.deferred_draws[deferred_draw_ix]
         .fast_beyond_window
         .enabled;
-    let own = match enabled.then(|| room(window)).flatten() {
-        Some(room) => {
+    let own = match enabled.then(|| room(window)) {
+        Some((Some(room), placed_by_platform)) => {
             let key = key(window);
-            let band = window.fast_popups.band(key, parent, room);
+            let band = window
+                .fast_popups
+                .band(key, parent, room, placed_by_platform);
             band.map(|band| Scope { band, room })
         }
-        None => None,
+        _ => None,
     };
     let scope = own.or_else(|| {
         let band = parent?;
