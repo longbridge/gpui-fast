@@ -3080,6 +3080,70 @@ fn adding_fonts_mid_frame_does_not_panic_and_refreshes_next_frame(cx: &mut TestA
     .unwrap();
 }
 
+/// A parent that draws the child as a child of its own node, so the child's
+/// root is handed to `set_children`.
+struct NoKeysParent {
+    child: crate::AnyView,
+    builds: Rc<Cell<usize>>,
+}
+
+impl Render for NoKeysParent {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.builds.set(self.builds.get() + 1);
+        div().size_full().child(self.child.clone())
+    }
+}
+
+/// A record that keeps no keys cannot keep its root. Reusing it hands the
+/// root to `set_children` after the sweep has released it, and Taffy panics.
+/// The guard builds the child again instead, so the third frame is safe.
+#[test]
+fn a_reused_record_with_no_keys_is_built_again() {
+    let mut cx = TestAppContext::single();
+    let child_builds = Rc::new(Cell::new(0));
+    let parent_builds = Rc::new(Cell::new(0));
+    let child = cx.new(|_| Row {
+        label: 0,
+        builds: child_builds.clone(),
+    });
+    let window = cx.add_window({
+        let parent_builds = parent_builds.clone();
+        move |_, _| NoKeysParent {
+            child: child.into(),
+            builds: parent_builds,
+        }
+    });
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap()
+    };
+    draw(&mut cx);
+    // Force the record this fault writes: a live root with no keys holding it.
+    cx.update_window(window.into(), |_, window, _| {
+        for record in &mut window.rendered_frame.retained.records {
+            if let Some(layout) = record.layout.take() {
+                record.layout = Some(Rc::new(crate::fast::retained::RetainedLayout {
+                    root: layout.root,
+                    keys: Vec::new(),
+                    element_states: layout.element_states.clone(),
+                    text_style: layout.text_style.clone(),
+                    rem_size: layout.rem_size,
+                    parent_layout_key: layout.parent_layout_key,
+                }));
+            }
+        }
+    })
+    .unwrap();
+    for _ in 0..3 {
+        window.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
+        draw(&mut cx);
+    }
+    assert_eq!(child_builds.get(), 2, "the empty record was rebuilt once");
+    assert_eq!(parent_builds.get(), 4, "the parent is built once per frame");
+}
+
 /// A cached view drawn inside a deferred element of another cached view
 /// (kit#4350).
 struct DeferredChild {
