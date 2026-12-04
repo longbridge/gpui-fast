@@ -80,7 +80,7 @@ pub(crate) const WINDOW_STATE_IVAR: &CStr = c"windowState";
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 
 static mut WINDOW_CLASS: *const AnyClass = ptr::null();
-static mut PANEL_CLASS: *const AnyClass = ptr::null();
+pub(crate) static mut PANEL_CLASS: *const AnyClass = ptr::null();
 static mut VIEW_CLASS: *const AnyClass = ptr::null();
 static mut BLURRED_VIEW_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_ARCHIVER_DELEGATE_CLASS: *const AnyClass = ptr::null();
@@ -658,7 +658,7 @@ pub(crate) enum FrameSource {
 }
 
 pub(crate) struct MacWindowState {
-    handle: AnyWindowHandle,
+    pub(crate) handle: AnyWindowHandle,
     pub(crate) foreground_executor: ForegroundExecutor,
     background_executor: BackgroundExecutor,
     pub(crate) native_window: *mut AnyObject,
@@ -1009,7 +1009,7 @@ impl MacWindowState {
 }
 
 pub(crate) struct MacWindow(
-    Rc<Mutex<MacWindowState>>,
+    pub(crate) Rc<Mutex<MacWindowState>>,
     MainThreadMarker,
     /// The view link's frame waker, kept outside the lock so waking never
     /// waits on it. `None` when a `CVDisplayLink` paces frames.
@@ -1041,6 +1041,7 @@ impl MacWindow {
         renderer_context: renderer::Context,
         marker: MainThreadMarker,
     ) -> Result<Self> {
+        let (focus, show, fast_popup) = crate::fast::anchored_popup::prepare(&kind, focus, show);
         let fast_renderer_context = renderer_context.clone();
         autoreleasepool(|_| unsafe {
             let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
@@ -1074,9 +1075,10 @@ impl MacWindow {
                 WindowKind::Normal => {
                     msg_send![WINDOW_CLASS, alloc]
                 }
-                // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
-                // for exhaustiveness.
-                WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
+                WindowKind::AnchoredPopup(ref fast_options) => {
+                    crate::fast::anchored_popup::alloc_panel(fast_options, &mut style_mask)
+                }
+                WindowKind::PopUp => {
                     style_mask |= NSWindowStyleMask::NonactivatingPanel;
                     msg_send![PANEL_CLASS, alloc]
                 }
@@ -1320,8 +1322,6 @@ impl MacWindow {
                         let _: () = msg_send![native_window, setTabbingIdentifier:ptr::null_mut::<AnyObject>()];
                     }
                 }
-                // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
-                // for exhaustiveness.
                 WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
                     add_mouse_tracking_area(tracking_view);
 
@@ -1399,7 +1399,7 @@ impl MacWindow {
                 window_state.sheet_parent = sheet_parent;
             }
 
-            Ok(window)
+            crate::fast::anchored_popup::attach(window, fast_popup)
         })
     }
 
@@ -2206,6 +2206,7 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
+        crate::fast::anchored_popup::drawn(&this);
         this.renderer.draw(scene);
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
@@ -2223,6 +2224,10 @@ impl PlatformWindow for MacWindow {
 
     fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
         native_views::set_focused(&self.0, id);
+    }
+
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        crate::fast::anchored_popup::set_input_region(self, region)
     }
 
     fn on_hit_test_native_view(
@@ -2683,7 +2688,7 @@ fn current_capslock() -> Capslock {
     }
 }
 
-unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
+pub(crate) unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
     unsafe {
         msg_send![window, isKindOfClass: WINDOW_CLASS]
             || msg_send![window, isKindOfClass: PANEL_CLASS]
