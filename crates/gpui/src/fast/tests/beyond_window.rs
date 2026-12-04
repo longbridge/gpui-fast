@@ -544,7 +544,7 @@ fn a_press_the_window_cannot_see_reaches_only_the_popups(cx: &mut TestAppContext
     assert!(before.2 > 0, "the pointer is over the field");
 
     cx.update_window(fixture.window, |_, window, cx| {
-        let press = crate::fast::beyond_window::outside_press::input();
+        let press = crate::PopupFrame::outside_press();
         window.dispatch_event(press, cx);
     })
     .unwrap();
@@ -575,7 +575,7 @@ fn a_press_the_window_cannot_see_reaches_only_the_popups(cx: &mut TestAppContext
     // With no popup shown, the press reaches no one.
     fixture.set_open(cx, false);
     cx.update_window(fixture.window, |_, window, cx| {
-        window.dispatch_event(crate::fast::beyond_window::outside_press::input(), cx);
+        window.dispatch_event(crate::PopupFrame::outside_press(), cx);
     })
     .unwrap();
     assert_eq!(fixture.menu_downs_out.get(), 2);

@@ -42,14 +42,6 @@ pub trait PlatformPopupHost {
 
     /// Hides popup `popup`, given by [`PopupFrame::id`].
     fn hide_popup(&self, popup: u64);
-
-    /// The input a platform hands the window for a press the window cannot
-    /// see while it shows a popup (on its title bar, on another window or
-    /// application), so that the popups' `on_mouse_down_out` listeners run.
-    /// Only the popups' mouse listeners receive it.
-    fn outside_press(&self) -> PlatformInput {
-        outside_press::input()
-    }
 }
 
 /// A popup as presented: where it is and what takes input on it.
@@ -63,6 +55,15 @@ pub struct PopupFrame {
 }
 
 impl PopupFrame {
+    /// The input a platform hands a window showing popups for a press the
+    /// window cannot see (on its title bar, on another window or
+    /// application, or the application losing focus), so that the popups'
+    /// `on_mouse_down_out` listeners run. Only the popups' mouse listeners
+    /// receive it.
+    pub fn outside_press() -> PlatformInput {
+        outside_press::input()
+    }
+
     /// The popup's identity, the same while it stays shown.
     pub fn id(&self) -> u64 {
         self.id
