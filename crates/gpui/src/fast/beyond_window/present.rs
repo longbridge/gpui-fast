@@ -146,7 +146,7 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
                 id,
                 parent,
                 bounds,
-                input_regions: input_regions(&window.rendered_frame, bounds),
+                input_regions: input_regions(&window.rendered_frame, band, bounds),
             },
             &moved,
         );
@@ -340,12 +340,16 @@ fn contains(outer: &Bounds<ScaledPixels>, inner: &Bounds<ScaledPixels>) -> bool 
         && outer.origin.y + outer.size.height >= inner.origin.y + inner.size.height
 }
 
-/// What can be hit in `bounds`, window coordinates: the frame's hitboxes,
-/// each clipped to its content mask.
-fn input_regions(frame: &Frame, bounds: Bounds<Pixels>) -> Vec<Bounds<Pixels>> {
+/// What can be hit of popup `band` in `bounds`, window coordinates: the
+/// hitboxes it inserted, each clipped to its content mask.
+fn input_regions(frame: &Frame, band: u32, bounds: Bounds<Pixels>) -> Vec<Bounds<Pixels>> {
     frame
+        .scene
+        .fast_popups
         .hitboxes
-        .iter()
+        .popup_ranges(frame.hitboxes.len())
+        .filter(|(hitboxes_band, _)| *hitboxes_band == band)
+        .flat_map(|(_, range)| &frame.hitboxes[range])
         .map(|hitbox| hitbox.bounds.intersect(&hitbox.content_mask.bounds))
         .filter(|hitbox| !hitbox.is_empty() && hitbox.intersects(&bounds))
         .collect()

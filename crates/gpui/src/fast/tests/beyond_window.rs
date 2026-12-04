@@ -15,6 +15,8 @@ use crate::{
 
 const MENU: u32 = 0x00ff00;
 const SUBMENU: u32 = 0x0000ff;
+/// The menu's colour once it changes.
+const MENU_AGAIN: u32 = 0x00fe00;
 
 /// Where the menu's anchored element is in the window's tree.
 #[derive(Clone, Copy, PartialEq)]
@@ -57,6 +59,7 @@ impl Render for Clock {
 /// The menu, a view of its own.
 struct Menu {
     height: f32,
+    color: u32,
     nested: Nested,
     downs_out: Rc<Cell<usize>>,
 }
@@ -76,7 +79,7 @@ impl Render for Menu {
             .id("menu")
             .w(px(100.))
             .h(px(self.height))
-            .bg(rgb(MENU))
+            .bg(rgb(self.color))
             .on_mouse_down_out(move |_, _, _| downs_out.set(downs_out.get() + 1))
             .when(nested == Nested::Inline, |menu| menu.child(submenu()))
             .when(nested == Nested::Deferred, |menu| {
@@ -133,6 +136,16 @@ impl Render for Menus {
     }
 }
 
+/// The window's root view, around the view the test changes, so that
+/// drawing it again copies from last frame around the views that changed.
+struct Shell(Entity<Menus>);
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.0.clone())
+    }
+}
+
 struct Fixture {
     window: AnyWindowHandle,
     menus: Entity<Menus>,
@@ -164,22 +177,22 @@ fn fixture(cx: &mut TestAppContext, room: bool, placement: Placement, nested: Ne
             let clock = cx.new(|_| Clock(0));
             let menu = cx.new(|_| Menu {
                 height: 200.,
+                color: MENU,
                 nested,
                 downs_out: menu_downs_out,
             });
-            let field = cx.focus_handle();
-            let view = Menus {
+            let view = cx.new(|cx| Menus {
                 open: false,
                 placement,
                 menu,
                 field_downs_out,
                 field_clicks,
                 window_downs,
-                field,
+                field: cx.focus_handle(),
                 clock,
-            };
-            *menus = Some(cx.entity());
-            view
+            });
+            *menus = Some(view.clone());
+            Shell(view)
         }
     });
     Fixture {
@@ -286,6 +299,20 @@ fn a_popup_draws_in_its_band_and_is_shown_beyond_the_window(cx: &mut TestAppCont
     // for motion around it.
     assert!(bounds.bottom() > viewport.height + px(100.));
     assert!(bounds.top() < viewport.height - px(60.));
+    // It takes input where the menu is, not where the window's own field is.
+    let regions = fixture.read(cx, |window| {
+        with_host(window, |host| {
+            host.shown
+                .values()
+                .next()
+                .unwrap()
+                .0
+                .input_regions()
+                .to_vec()
+        })
+    });
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].size, size(px(100.), px(200.)));
     // The window's part of the scene, as presented, holds none of it.
     let base = fixture.read(cx, |window| {
         let scene = &mut window.rendered_frame.scene;
@@ -332,21 +359,43 @@ fn an_element_an_ancestor_clips_stays_in_the_window(cx: &mut TestAppContext) {
 
 #[crate::test]
 fn a_popup_opened_inside_a_popup_is_shown_above_it(cx: &mut TestAppContext) {
-    for nested in [Nested::Inline, Nested::Deferred] {
-        let fixture = fixture(cx, true, Placement::Deferred, nested);
-        fixture.set_open(cx, true);
-        let menu = fixture.quad_orders(cx, MENU);
-        let submenu = fixture.quad_orders(cx, SUBMENU);
-        assert_eq!((menu.len(), submenu.len()), (1, 1));
-        assert!(submenu[0] >> BAND_SHIFT != menu[0] >> BAND_SHIFT);
-        assert!(submenu[0] >> BAND_SHIFT != 0);
-        let shown = fixture.shown(cx);
-        assert_eq!(shown.len(), 2);
-        let (menu_id, menu_parent, ..) = shown[0];
-        let (_, submenu_parent, ..) = shown[1];
-        assert_eq!(menu_parent, None);
-        assert_eq!(submenu_parent, Some(menu_id));
+    for placement in [Placement::Deferred, Placement::Inline] {
+        for nested in [Nested::Inline, Nested::Deferred] {
+            let fixture = fixture(cx, true, placement, nested);
+            fixture.set_open(cx, true);
+            let (menu_id, submenu_id) = assert_nested(cx, &fixture, MENU);
+            // The menu built again on its own, where it was: the submenu in
+            // it is still opened from it.
+            let menu = fixture.menus.read_with(cx, |menus, _| menus.menu.clone());
+            menu.update(cx, |menu, cx| {
+                menu.color = MENU_AGAIN;
+                cx.notify();
+            });
+            fixture.frame(cx);
+            assert_eq!(
+                assert_nested(cx, &fixture, MENU_AGAIN),
+                (menu_id, submenu_id)
+            );
+        }
     }
+}
+
+/// Checks that the submenu is shown above the menu, of colour `menu_color`,
+/// and returns their ids.
+fn assert_nested(cx: &mut TestAppContext, fixture: &Fixture, menu_color: u32) -> (u64, u64) {
+    let menu = fixture.quad_orders(cx, menu_color);
+    let submenu = fixture.quad_orders(cx, SUBMENU);
+    assert_eq!((menu.len(), submenu.len()), (1, 1));
+    assert!(menu[0] >> BAND_SHIFT != 0);
+    assert!(submenu[0] >> BAND_SHIFT != 0);
+    assert!(submenu[0] >> BAND_SHIFT != menu[0] >> BAND_SHIFT);
+    let shown = fixture.shown(cx);
+    assert_eq!(shown.len(), 2);
+    let (menu_id, menu_parent, ..) = shown[0];
+    let (submenu_id, submenu_parent, ..) = shown[1];
+    assert_eq!(menu_parent, None);
+    assert_eq!(submenu_parent, Some(menu_id));
+    (menu_id, submenu_id)
 }
 
 #[crate::test]
@@ -369,6 +418,15 @@ fn a_popup_keeps_its_identity(cx: &mut TestAppContext, placement: Placement) {
     }
     assert_eq!(fixture.shown(cx), first);
     assert_eq!(fixture.presents_and_hides(cx), (1, 0));
+    // Drawn again from last frame, its hitboxes are still its own.
+    fixture.menus.update(cx, |_, cx| cx.notify());
+    fixture.frame(cx);
+    let regions = fixture.read(cx, |window| {
+        with_host(window, |host| {
+            host.shown.values().next().unwrap().0.input_regions().len()
+        })
+    });
+    assert_eq!(regions, 1);
 
     // The menu changes: the same popup is presented again.
     let menu = fixture.menus.read_with(cx, |menus, _| menus.menu.clone());
@@ -396,6 +454,34 @@ fn a_popup_keeps_its_identity(cx: &mut TestAppContext, placement: Placement) {
     assert_eq!(fixture.presents_and_hides(cx), (3, 0));
     let (_, _, bounds, _) = fixture.shown(cx)[0];
     assert!(bounds.size.height >= px(240.));
+    let orders = fixture.quad_orders(cx, MENU);
+    assert_eq!(orders.len(), 1);
+    assert!(
+        orders[0] >= 1 << BAND_SHIFT,
+        "the menu drawn again is in its band"
+    );
+
+    // Changed in a way that keeps its layout, the menu is built again on
+    // its own, in the gap the views around it are copied around: it is
+    // still drawn in its band and takes input there.
+    menu.update(cx, |menu, cx| {
+        menu.color = MENU_AGAIN;
+        cx.notify();
+    });
+    fixture.frame(cx);
+    let orders = fixture.quad_orders(cx, MENU_AGAIN);
+    assert_eq!(orders.len(), 1);
+    assert!(
+        orders[0] >= 1 << BAND_SHIFT,
+        "the menu built again is in its band"
+    );
+    assert_eq!(fixture.presents_and_hides(cx), (4, 0));
+    let regions = fixture.read(cx, |window| {
+        with_host(window, |host| {
+            host.shown.values().next().unwrap().0.input_regions().len()
+        })
+    });
+    assert_eq!(regions, 1);
 }
 
 #[crate::test]

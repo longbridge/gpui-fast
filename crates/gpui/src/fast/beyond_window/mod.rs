@@ -106,6 +106,11 @@ impl Anchored {
     /// instead of the window, and drawn above the window on a surface of its own; its input,
     /// focus, actions and accessibility stay the window's. Elsewhere, or when an ancestor
     /// clips it (it is not inside `deferred`), it stays in the window, fitted as before.
+    ///
+    /// A press the window cannot see while the element is shown beyond it — on the window's
+    /// title bar, on another window or application — reaches only the mouse listeners
+    /// registered inside this element. An element that closes with `on_mouse_down_out` must
+    /// register that listener inside this anchored element, or such a press will not close it.
     pub fn beyond_window(mut self) -> Self {
         self.fast_beyond_window.enabled = true;
         self
@@ -299,18 +304,25 @@ pub(crate) fn prepaint_scope<R>(
     };
     let deferred = window.next_frame.deferred_draws.len();
     window.fast_popups.active.push(scope.band);
+    let previous = bands::switch_prepaint_to(window, scope.band);
     // Replaced, not intersected: the window's own mask would clip it.
     window
         .content_mask_stack
         .push(ContentMask { bounds: scope.room });
     let result = f(window);
     window.content_mask_stack.pop();
+    bands::switch_prepaint_to(window, previous);
     window.fast_popups.active.pop();
-    let deferred = deferred..window.next_frame.deferred_draws.len();
-    if !deferred.is_empty() {
-        window.fast_popups.deferred_in.push((deferred, scope.band));
-    }
+    note_deferred(window, deferred, scope.band);
     result
+}
+
+/// The deferred draws from `start` on were deferred inside popup `band`.
+fn note_deferred(window: &mut Window, start: usize, band: u32) {
+    let deferred = start..window.next_frame.deferred_draws.len();
+    if !deferred.is_empty() {
+        window.fast_popups.deferred_in.push((deferred, band));
+    }
 }
 
 /// Runs `f`, the paint of `anchored`'s children, into its popup's band, with

@@ -18,7 +18,8 @@ use std::ops::Range;
 
 use crate::{
     Bounds, DrawOrder, MonochromeSprite, PaintSurface, PaintedPath, PolychromeSprite, Quad,
-    ScaledPixels, Scene, Shadow, SubpixelSprite, Underline, Window, window::PaintIndex,
+    ScaledPixels, Scene, Shadow, SubpixelSprite, Underline, Window,
+    window::{DrawPhase, PaintIndex, PrepaintStateIndex},
 };
 
 /// How far a band's draw orders are shifted: the window's own orders stay
@@ -127,6 +128,8 @@ pub(crate) struct ScenePopups {
     pub(crate) operations: Starts,
     /// The band of each mouse listener of the frame.
     pub(crate) listeners: Starts,
+    /// The band of each hitbox of the frame.
+    pub(crate) hitboxes: Starts,
     /// The operations drawn again from last frame, while any popup is drawn.
     pub(crate) reused: Vec<Range<usize>>,
     /// The band every operation goes in, whatever `operations` says, while
@@ -139,6 +142,7 @@ impl ScenePopups {
     pub(crate) fn clear(&mut self) {
         self.operations.clear();
         self.listeners.clear();
+        self.hitboxes.clear();
         self.reused.clear();
         self.forced = None;
     }
@@ -158,6 +162,10 @@ impl ScenePopups {
 #[inline]
 pub(crate) fn order(scene: &mut Scene, bounds: Bounds<ScaledPixels>, index: usize) -> DrawOrder {
     let order = scene.primitive_bounds.insert(bounds);
+    debug_assert!(
+        order < 1 << BAND_SHIFT,
+        "a draw order reaches the popup bands"
+    );
     let popups = &scene.fast_popups;
     let band = match popups.forced {
         Some(band) => band,
@@ -201,6 +209,91 @@ pub(crate) fn reuse_paint(window: &mut Window, range: &Range<PaintIndex>) {
     popups
         .reused
         .push(operations_offset..operations_offset + operations.len());
+}
+
+/// Forwarded to as the frame prepaints `range` of last frame again: the
+/// band switches of its hitboxes come along.
+pub(crate) fn reuse_prepaint(window: &mut Window, range: &Range<PrepaintStateIndex>) {
+    let previous = &window.rendered_frame.scene.fast_popups.hitboxes;
+    if previous.is_empty() && window.next_frame.scene.fast_popups.hitboxes.is_empty() {
+        return;
+    }
+    let offset = window.next_frame.hitboxes.len();
+    window.next_frame.scene.fast_popups.hitboxes.reuse(
+        previous,
+        range.start.hitboxes_index..range.end.hitboxes_index,
+        offset,
+    );
+}
+
+/// Prepaints what follows into `band`, returning the band it was in.
+pub(crate) fn switch_prepaint_to(window: &mut Window, band: u32) -> u32 {
+    let hitboxes = window.next_frame.hitboxes.len();
+    let starts = &mut window.next_frame.scene.fast_popups.hitboxes;
+    let previous = starts.current();
+    starts.switch_to(hitboxes, band);
+    previous
+}
+
+/// The band what is prepainted now goes in.
+pub(crate) fn prepaint_band(window: &Window) -> u32 {
+    window.next_frame.scene.fast_popups.hitboxes.current()
+}
+
+/// What [`enter_gap`] puts back.
+pub(crate) enum GapBand {
+    Kept,
+    Paint(u32),
+    Prepaint {
+        band: u32,
+        previous: u32,
+        deferred: usize,
+    },
+}
+
+/// A view nested in one drawn again from last frame is built again where it
+/// was, which was in popup `band`: what it draws goes there, and while it
+/// prepaints, it is inside that popup.
+pub(crate) fn enter_gap(window: &mut Window, band: u32) -> GapBand {
+    let phase = window.invalidator.inner.borrow().draw_phase;
+    match phase {
+        DrawPhase::Paint if current(window) != band => {
+            let previous = current(window);
+            switch_to(window, band);
+            GapBand::Paint(previous)
+        }
+        DrawPhase::Prepaint if band != 0 || prepaint_band(window) != 0 => {
+            let previous = switch_prepaint_to(window, band);
+            if band != 0 {
+                window.fast_popups.active.push(band);
+            }
+            GapBand::Prepaint {
+                band,
+                previous,
+                deferred: window.next_frame.deferred_draws.len(),
+            }
+        }
+        _ => GapBand::Kept,
+    }
+}
+
+/// Puts back what [`enter_gap`] changed.
+pub(crate) fn leave_gap(window: &mut Window, gap: GapBand) {
+    match gap {
+        GapBand::Kept => {}
+        GapBand::Paint(previous) => switch_to(window, previous),
+        GapBand::Prepaint {
+            band,
+            previous,
+            deferred,
+        } => {
+            switch_prepaint_to(window, previous);
+            if band != 0 {
+                window.fast_popups.active.pop();
+                super::note_deferred(window, deferred, band);
+            }
+        }
+    }
 }
 
 /// The primitives of every popup band, cut off a finished scene's arrays.

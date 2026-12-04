@@ -258,6 +258,7 @@ struct Inherited {
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     element_opacity: f32,
     composition_surface: crate::fast::composition::GapSurface,
+    popup_band: crate::fast::beyond_window::bands::GapBand,
 }
 
 impl Window {
@@ -270,10 +271,12 @@ impl Window {
         content_mask: ContentMask<Pixels>,
         opacity: f32,
         composition_surface: Option<crate::fast::composition::CompositionSurfaceId>,
+        popup_band: u32,
     ) -> Inherited {
         let parent_ids = &id.ids[..id.ids.len() - 1];
         Inherited {
             composition_surface: crate::fast::composition::enter_gap(self, composition_surface),
+            popup_band: crate::fast::beyond_window::bands::enter_gap(self, popup_band),
             element_id_stack: mem::replace(&mut self.element_id_stack, {
                 let mut stack = crate::window::ElementIdStack::default();
                 for id in parent_ids {
@@ -306,6 +309,7 @@ impl Window {
         self.rem_size_override_stack = inherited.rem_size_override_stack;
         self.element_opacity = inherited.element_opacity;
         crate::fast::composition::leave_gap(self, inherited.composition_surface);
+        crate::fast::beyond_window::bands::leave_gap(self, inherited.popup_band);
     }
 
     /// Lays out the view `id`, dirty only because views nested in it are, as
@@ -657,6 +661,7 @@ impl Window {
             context.content_mask,
             context.opacity,
             context.composition_surface,
+            context.popup_band,
         );
         // Named for the view's type, as where it was first drawn (see [`rebuildable`]),
         // so the profiler's view timings do not call every view built again on its own
@@ -852,6 +857,7 @@ impl Window {
                 context.content_mask,
                 context.opacity,
                 context.composition_surface,
+                context.popup_band,
             );
             // What its element's prepaint does, inside the view around it.
             let bounds = gap
@@ -952,6 +958,7 @@ impl Window {
         dispatch: &mut OpenDispatchCopy,
     ) -> Vec<usize> {
         crate::fast::a11y::reuse_prepaint(self, &range);
+        crate::fast::beyond_window::bands::reuse_prepaint(self, &range);
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -1086,6 +1093,7 @@ impl Window {
                 context.content_mask,
                 context.opacity,
                 context.composition_surface,
+                context.popup_band,
             );
             // What its element's paint does, inside the view around it.
             let element_id = gap.element_id();
