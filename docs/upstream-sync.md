@@ -323,6 +323,12 @@ No application-specific timeline policy belongs here.
   hitboxes; `PlatformWindow::popup_host`,
   three one-line calls in `events.rs` (the window's move, activation and
   pointer leaving) and one in `fast::teardown` connect it.
+  `gpui_linux`'s X11 host, in `fast::popup_host::x11`, shows it on an
+  override-redirect window with the window's ARGB visual, made like window
+  composition's overlay window, whose input shape is the popup's hitboxes;
+  without a compositing manager there is no room and popups stay in the
+  window. `X11Window::popup_host` and two one-line calls in
+  `X11WindowStatePtr` (`set_bounds`, `set_active`) connect it.
 
 - `scheduler`'s `Clock::utc_now` and `TestClock::set_utc_now` use
   `SystemTime` (exported next to `Instant`, both from `web_time`) instead of
