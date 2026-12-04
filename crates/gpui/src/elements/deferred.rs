@@ -8,6 +8,7 @@ pub fn deferred(child: impl IntoElement) -> Deferred {
     Deferred {
         child: Some(child.into_any_element()),
         priority: 0,
+        fast_beyond_window: false,
     }
 }
 
@@ -16,6 +17,7 @@ pub fn deferred(child: impl IntoElement) -> Deferred {
 pub struct Deferred {
     child: Option<AnyElement>,
     priority: usize,
+    pub(crate) fast_beyond_window: bool,
 }
 
 impl Deferred {
@@ -62,7 +64,8 @@ impl Element for Deferred {
     ) {
         let child = self.child.take().unwrap();
         let element_offset = window.element_offset();
-        window.defer_draw(child, element_offset, self.priority, None)
+        window.defer_draw(child, element_offset, self.priority, None);
+        crate::fast::beyond_window::opt_in(window, self.fast_beyond_window);
     }
 
     fn paint(

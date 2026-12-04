@@ -1352,7 +1352,7 @@ pub(crate) fn begin_deferred_prepaint(
     deferred_draw_ix: usize,
     cx: &mut App,
 ) -> Option<DeferredRetainedRecording> {
-    crate::fast::beyond_window::begin_deferred_prepaint(window, deferred_draw_ix);
+    crate::fast::beyond_window::begin_prepaint(window, deferred_draw_ix);
     let enclosing = &window.next_frame.deferred_draws[deferred_draw_ix].enclosing_retained;
     if enclosing.0.is_empty() {
         return None;
@@ -1550,6 +1550,7 @@ pub(crate) fn finish_deferred(
     recording: Option<DeferredRetainedRecording>,
     cx: &mut App,
 ) {
+    crate::fast::beyond_window::finish_deferred(window);
     let Some(recording) = recording else {
         return;
     };

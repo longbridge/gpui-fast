@@ -1,5 +1,5 @@
-//! `Anchored::beyond_window`: a menu, a submenu and a hint in the window's
-//! own element tree, shown past the window's edges.
+//! `Deferred::beyond_window`: a menu, a submenu, a hint and a card in the
+//! window's own element tree, shown past the window's edges.
 //!
 //! - "Menu" opens a 30-row list below the button, past the window's bottom
 //!   edge. Rows highlight on hover, the list scrolls with the wheel, a click
@@ -9,6 +9,9 @@
 //!   click on the title bar, the desktop or another application. A click on
 //!   the menu's shadow goes through to whatever is below it.
 //! - Hovering "Hint" shows a hint below the window, which takes no input.
+//! - "Card" opens a card beside the window's right edge, placed by a small
+//!   positioning element of the example's own (not `anchored`), which reads
+//!   `Window::beyond_window_area`. A click outside it closes it.
 //! - A clock next to the menu ticks, so the menu is drawn from last frame
 //!   while the clock draws.
 //! - Below them, a text field (focused at start) and a key box, both
@@ -53,9 +56,10 @@ extern crate gpui_fast as gpui;
 extern crate gpui_platform_fast as gpui_platform;
 
 use gpui::{
-    Anchor, App, Bounds, Context, Entity, Hsla, MouseButton, MouseDownEvent, Pixels, Render, Role,
-    ScrollHandle, SharedString, Window, WindowAppearance, WindowBounds, WindowOptions, anchored,
-    canvas, deferred, div, point, prelude::*, px, rgb, size,
+    Anchor, AnyElement, App, Bounds, Context, Element, ElementId, Entity, GlobalElementId, Hsla,
+    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, Pixels, Render, Role, ScrollHandle,
+    SharedString, Window, WindowAppearance, WindowBounds, WindowOptions, anchored, canvas,
+    deferred, div, point, prelude::*, px, rgb, size,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -188,6 +192,7 @@ impl Theme {
 struct Root {
     menu: Entity<MenuButton>,
     hint: Entity<Hint>,
+    card: Entity<Card>,
     clock: Entity<Clock>,
     /// The focus row, `None` under `--perf`.
     keyboard: Option<Entity<keyboard::Keyboard>>,
@@ -239,6 +244,7 @@ impl Render for Root {
                     .items_center()
                     .child(self.menu.clone())
                     .child(self.hint.clone())
+                    .child(self.card.clone())
                     .child(self.clock.clone()),
             )
             .child(
@@ -299,23 +305,25 @@ impl Render for Hint {
                     })),
             )
             .when(self.shown || self.pinned, |this| {
-                this.child(deferred(
-                    anchored()
-                        .attach(self.bounds.get(), Anchor::BottomLeft)
-                        .anchor(Anchor::TopLeft)
-                        .offset(point(px(0.), px(120.)))
-                        .when(beyond(), |this| this.beyond_window())
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(theme.hint)
-                                .text_color(theme.hint_text)
-                                .shadow_md()
-                                .child("A hint below the window; it takes no input"),
-                        ),
-                ))
+                this.child(
+                    deferred(
+                        anchored()
+                            .attach(self.bounds.get(), Anchor::BottomLeft)
+                            .anchor(Anchor::TopLeft)
+                            .offset(point(px(0.), px(120.)))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(theme.hint)
+                                    .text_color(theme.hint_text)
+                                    .shadow_md()
+                                    .child("A hint below the window; it takes no input"),
+                            ),
+                    )
+                    .when(beyond(), |this| this.beyond_window()),
+                )
             })
     }
 }
@@ -418,7 +426,6 @@ impl MenuButton {
             .attach(self.more_bounds.get(), Anchor::TopRight)
             .anchor(Anchor::TopLeft)
             .offset(point(px(4.), px(-6.)))
-            .when(beyond(), |this| this.beyond_window())
             .child(
                 div()
                     .id("submenu")
@@ -468,7 +475,6 @@ impl MenuButton {
             .anchor(Anchor::TopLeft)
             .offset(point(px(0.), px(4.)))
             .snap_to_window_with_margin(px(8.))
-            .when(beyond(), |this| this.beyond_window())
             .child(
                 div()
                     .id("menu")
@@ -480,8 +486,8 @@ impl MenuButton {
                     .bg(theme.surface)
                     .shadow_lg()
                     .overflow_hidden()
-                    // Inside the anchored element, so that a press the
-                    // window cannot see reaches it.
+                    // Inside the deferred layer, so that a press the window
+                    // cannot see reaches it.
                     .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         if this.submenu_open && submenu_bounds.get().contains(&event.position) {
                             return;
@@ -554,7 +560,11 @@ impl MenuButton {
                     // Deferred, out of the menu's clipping, and shown above
                     // the menu it was opened from.
                     .when(self.submenu_open, |this| {
-                        this.child(deferred(self.submenu(theme, cx)).with_priority(2))
+                        this.child(
+                            deferred(self.submenu(theme, cx))
+                                .with_priority(2)
+                                .when(beyond(), |this| this.beyond_window()),
+                        )
                     }),
             )
     }
@@ -600,8 +610,152 @@ impl Render for MenuButton {
                     ),
             )
             .when(self.open, |this| {
-                this.child(deferred(self.menu(theme, cx)).with_priority(1))
+                this.child(
+                    deferred(self.menu(theme, cx))
+                        .with_priority(1)
+                        .when(beyond(), |this| this.beyond_window()),
+                )
             })
+    }
+}
+
+/// A badge that opens a card beside the window's right edge, placed by
+/// [`BesideWindow`].
+struct Card {
+    open: bool,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl Render for Card {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(window);
+        let bounds = self.bounds.clone();
+        div()
+            .child(
+                div()
+                    .id("card-badge")
+                    .role(Role::Button)
+                    .aria_label("Card")
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.surface)
+                    .child("Card")
+                    .child(
+                        canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open = !this.open;
+                            log(if this.open {
+                                "card opened"
+                            } else {
+                                "card closed"
+                            });
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .when(self.open, |this| {
+                // Out of the row's flow, as `anchored` is: it is placed on
+                // its own.
+                let card = div()
+                    .id("card")
+                    .absolute()
+                    .w(px(200.))
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.surface)
+                    .shadow_lg()
+                    .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        log(format!("pressed outside the card at {:?}", event.position));
+                        this.open = false;
+                        cx.notify();
+                    }))
+                    .child("Placed by the example's own element, beside the window's right edge.");
+                this.child(
+                    deferred(BesideWindow {
+                        top: self.bounds.get().top(),
+                        child: card.into_any_element(),
+                    })
+                    .with_priority(1)
+                    .when(beyond(), |this| this.beyond_window()),
+                )
+            })
+    }
+}
+
+/// A positioning element of the example's own, not `anchored`: it puts its
+/// child 8px past the window's right edge at `top`, kept inside the area the
+/// layer may be placed in, which is the window when it is not shown beyond
+/// it.
+struct BesideWindow {
+    top: Pixels,
+    child: AnyElement,
+}
+
+impl Element for BesideWindow {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+        let area = window.beyond_window_area().unwrap_or(viewport);
+        let size = bounds.size;
+        let x = (viewport.right() + px(8.)).min(area.right() - size.width);
+        let y = self.top.clamp(area.top(), area.bottom() - size.height);
+        let offset = point(x, y) - bounds.origin;
+        window.with_element_offset(offset, |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
     }
 }
 
@@ -843,10 +997,15 @@ fn main() {
                         }
                         Clock { ticks: 0 }
                     });
+                    let card = cx.new(|_| Card {
+                        open: false,
+                        bounds: Rc::default(),
+                    });
                     views = Some((menu.clone(), clock.clone()));
                     cx.new(|_| Root {
                         menu,
                         hint,
+                        card,
                         clock,
                         keyboard,
                     })

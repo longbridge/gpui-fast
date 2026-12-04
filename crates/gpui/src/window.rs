@@ -1049,6 +1049,7 @@ pub(crate) struct DeferredDraw {
     pub(crate) accessed_entities: FxHashSet<EntityId>,
     pub(crate) enclosing_retained: crate::fast::retained::EnclosingRetained,
     pub(crate) retained_records: crate::fast::retained::DeferredRecords,
+    pub(crate) fast_beyond_window: crate::fast::beyond_window::DeferredBeyond,
 }
 
 pub(crate) struct Frame {
@@ -4466,6 +4467,7 @@ impl Window {
             let content_mask = deferred_draw.content_mask;
             if let Some(element) = deferred_draw.element.as_mut() {
                 let enclosing = &deferred_draw.enclosing_retained;
+                crate::fast::beyond_window::begin_paint(self, deferred_draw.fast_beyond_window);
                 let recording = crate::fast::retained::begin_deferred_paint(self, enclosing, cx);
                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                     self.with_rendered_view(deferred_draw.current_view, |window| {
@@ -4560,6 +4562,7 @@ impl Window {
                     accessed_entities: deferred_draw.accessed_entities.clone(),
                     enclosing_retained: crate::fast::retained::EnclosingRetained::default(),
                     retained_records: deferred_draw.retained_records.clone(),
+                    fast_beyond_window: deferred_draw.fast_beyond_window,
                 }),
         );
     }
@@ -5050,6 +5053,7 @@ impl Window {
             accessed_entities: FxHashSet::default(),
             enclosing_retained: crate::fast::retained::enclosing_retained(self),
             retained_records: crate::fast::retained::DeferredRecords::default(),
+            fast_beyond_window: Default::default(),
         });
     }
 

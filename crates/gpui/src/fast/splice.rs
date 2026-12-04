@@ -1006,6 +1006,7 @@ impl Window {
                 accessed_entities: deferred_draw.accessed_entities.clone(),
                 enclosing_retained: EnclosingRetained::default(),
                 retained_records: deferred_draw.retained_records.clone(),
+                fast_beyond_window: deferred_draw.fast_beyond_window,
             });
         }
         removed_states

@@ -1,14 +1,19 @@
-//! Anchored elements shown beyond their window
-//! ([`crate::Anchored::beyond_window`]) on the test platform's popup host.
+//! Deferred layers shown beyond their window
+//! ([`crate::Deferred::beyond_window`]) on the test platform's popup host.
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    panic::Location,
+    rc::Rc,
+};
 
 use crate::prelude::FluentBuilder as _;
 use crate::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, DispatchPhase, Entity, FocusHandle, Hsla,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-    Pixels, PlatformInput, Render, StatefulInteractiveElement, Styled, TestAppContext, Window,
-    anchored, canvas, deferred, div,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, DispatchPhase, Element,
+    ElementId, Entity, FocusHandle, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels,
+    PlatformInput, Render, StatefulInteractiveElement, Styled, TestAppContext, Window, anchored,
+    canvas, deferred, div,
     fast::beyond_window::{bands::BAND_SHIFT, test_host::with_host},
     point, px, rgb, size,
 };
@@ -18,21 +23,25 @@ const SUBMENU: u32 = 0x0000ff;
 /// The menu's colour once it changes.
 const MENU_AGAIN: u32 = 0x00fe00;
 
-/// Where the menu's anchored element is in the window's tree.
+/// How the menu's layer is deferred.
 #[derive(Clone, Copy, PartialEq)]
 enum Placement {
-    Deferred,
-    /// Among the root's children, unclipped.
-    Inline,
-    /// Inside a `div` that clips it.
+    /// Opted in to leave the window.
+    Beyond,
+    /// Opted in, from inside a `div` that clips.
     Clipped,
+    /// Not opted in.
+    InWindow,
 }
 
+/// What the menu opens inside it.
 #[derive(Clone, Copy, PartialEq)]
 enum Nested {
     No,
-    Inline,
-    Deferred,
+    /// A layer of its own, not opted in.
+    Plain,
+    /// A layer of its own, opted in.
+    Beyond,
 }
 
 struct Menus {
@@ -70,10 +79,10 @@ impl Render for Menu {
         let downs_out = self.downs_out.clone();
         let nested = self.nested;
         let submenu = || {
-            anchored()
+            let submenu = anchored()
                 .position(point(px(130.), bottom - px(40.)))
-                .beyond_window()
-                .child(div().id("submenu").size(px(60.)).bg(rgb(SUBMENU)))
+                .child(div().id("submenu").size(px(60.)).bg(rgb(SUBMENU)).occlude());
+            deferred(submenu).with_priority(2)
         };
         let menu = div()
             .id("menu")
@@ -81,9 +90,9 @@ impl Render for Menu {
             .h(px(self.height))
             .bg(rgb(self.color))
             .on_mouse_down_out(move |_, _, _| downs_out.set(downs_out.get() + 1))
-            .when(nested == Nested::Inline, |menu| menu.child(submenu()))
-            .when(nested == Nested::Deferred, |menu| {
-                menu.child(deferred(submenu()).with_priority(2))
+            .when(nested == Nested::Plain, |menu| menu.child(submenu()))
+            .when(nested == Nested::Beyond, |menu| {
+                menu.child(submenu().beyond_window())
             });
         menu
     }
@@ -95,10 +104,12 @@ impl Render for Menus {
         let field_downs_out = self.field_downs_out.clone();
         let field_clicks = self.field_clicks.clone();
         let window_downs = self.window_downs.clone();
-        let popup = anchored()
-            .position(point(px(20.), bottom - px(60.)))
-            .beyond_window()
-            .child(self.menu.clone());
+        let popup = deferred(
+            anchored()
+                .position(point(px(20.), bottom - px(60.)))
+                .child(self.menu.clone()),
+        )
+        .with_priority(1);
         let root = div()
             .size_full()
             .child(
@@ -127,11 +138,15 @@ impl Render for Menus {
             );
         match (self.open, self.placement) {
             (false, _) => root,
-            (true, Placement::Deferred) => root.child(deferred(popup).with_priority(1)),
-            (true, Placement::Inline) => root.child(popup),
-            (true, Placement::Clipped) => {
-                root.child(div().w(px(200.)).h_full().overflow_hidden().child(popup))
-            }
+            (true, Placement::Beyond) => root.child(popup.beyond_window()),
+            (true, Placement::InWindow) => root.child(popup),
+            (true, Placement::Clipped) => root.child(
+                div()
+                    .w(px(200.))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(popup.beyond_window()),
+            ),
         }
     }
 }
@@ -281,7 +296,7 @@ impl Fixture {
 
 #[crate::test]
 fn a_popup_draws_in_its_band_and_is_shown_beyond_the_window(cx: &mut TestAppContext) {
-    let fixture = fixture(cx, true, Placement::Deferred, Nested::No);
+    let fixture = fixture(cx, true, Placement::Beyond, Nested::No);
     fixture.frame(cx);
     assert!(fixture.shown(cx).is_empty());
     fixture.set_open(cx, true);
@@ -330,8 +345,8 @@ fn a_popup_draws_in_its_band_and_is_shown_beyond_the_window(cx: &mut TestAppCont
 }
 
 #[crate::test]
-fn without_a_host_the_element_stays_in_the_window(cx: &mut TestAppContext) {
-    let fixture = fixture(cx, false, Placement::Deferred, Nested::No);
+fn without_a_host_the_layer_stays_in_the_window(cx: &mut TestAppContext) {
+    let fixture = fixture(cx, false, Placement::Beyond, Nested::No);
     fixture.set_open(cx, true);
     let orders = fixture.quad_orders(cx, MENU);
     assert_eq!(orders.len(), 1);
@@ -348,8 +363,8 @@ fn without_a_host_the_element_stays_in_the_window(cx: &mut TestAppContext) {
 }
 
 #[crate::test]
-fn an_element_an_ancestor_clips_stays_in_the_window(cx: &mut TestAppContext) {
-    let fixture = fixture(cx, true, Placement::Clipped, Nested::No);
+fn a_layer_not_opted_in_stays_in_the_window(cx: &mut TestAppContext) {
+    let fixture = fixture(cx, true, Placement::InWindow, Nested::No);
     fixture.set_open(cx, true);
     let orders = fixture.quad_orders(cx, MENU);
     assert_eq!(orders.len(), 1);
@@ -358,10 +373,46 @@ fn an_element_an_ancestor_clips_stays_in_the_window(cx: &mut TestAppContext) {
 }
 
 #[crate::test]
+fn a_layer_deferred_from_inside_a_clip_still_leaves_the_window(cx: &mut TestAppContext) {
+    let fixture = fixture(cx, true, Placement::Clipped, Nested::No);
+    fixture.set_open(cx, true);
+    let orders = fixture.quad_orders(cx, MENU);
+    assert_eq!(orders.len(), 1);
+    assert!(orders[0] >= 1 << BAND_SHIFT);
+    let viewport = fixture.read(cx, |window| window.viewport_size());
+    let shown = fixture.shown(cx);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].2.bottom() > viewport.height + px(100.));
+}
+
+#[crate::test]
+fn a_plain_layer_deferred_inside_a_popup_stays_in_it(cx: &mut TestAppContext) {
+    let fixture = fixture(cx, true, Placement::Beyond, Nested::Plain);
+    fixture.set_open(cx, true);
+    let menu = fixture.quad_orders(cx, MENU);
+    let submenu = fixture.quad_orders(cx, SUBMENU);
+    assert_eq!((menu.len(), submenu.len()), (1, 1));
+    assert!(menu[0] >> BAND_SHIFT != 0);
+    assert_eq!(submenu[0] >> BAND_SHIFT, menu[0] >> BAND_SHIFT);
+    // Fitted to the popup's room, not the window: it reaches past the
+    // window's bottom edge, inside the one popup shown.
+    let viewport = fixture.read(cx, |window| window.viewport_size());
+    let shown = fixture.shown(cx);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].2.bottom() >= viewport.height + px(20.));
+    let regions = fixture.read(cx, |window| {
+        with_host(window, |host| {
+            host.shown.values().next().unwrap().0.input_regions().len()
+        })
+    });
+    assert_eq!(regions, 2);
+}
+
+#[crate::test]
 fn a_popup_opened_inside_a_popup_is_shown_above_it(cx: &mut TestAppContext) {
-    for placement in [Placement::Deferred, Placement::Inline] {
-        for nested in [Nested::Inline, Nested::Deferred] {
-            let fixture = fixture(cx, true, placement, nested);
+    for placement in [Placement::Beyond, Placement::Clipped] {
+        {
+            let fixture = fixture(cx, true, placement, Nested::Beyond);
             fixture.set_open(cx, true);
             let (menu_id, submenu_id) = assert_nested(cx, &fixture, MENU);
             // The menu built again on its own, where it was: the submenu in
@@ -400,7 +451,7 @@ fn assert_nested(cx: &mut TestAppContext, fixture: &Fixture, menu_color: u32) ->
 
 #[crate::test]
 fn a_popup_keeps_its_identity_and_is_not_drawn_again_unchanged(cx: &mut TestAppContext) {
-    for placement in [Placement::Deferred, Placement::Inline] {
+    for placement in [Placement::Beyond, Placement::Clipped] {
         a_popup_keeps_its_identity(cx, placement);
     }
 }
@@ -484,9 +535,53 @@ fn a_popup_keeps_its_identity(cx: &mut TestAppContext, placement: Placement) {
     assert_eq!(regions, 1);
 }
 
+/// The view the layer is deferred from is built again, then drawn from last
+/// frame, in turns: the deferred draw is grafted along with the records its
+/// views left, and the popup keeps its band and surface throughout. The
+/// menu then changes on its own and is built again inside the grafted
+/// records: still in its band, on the same surface.
+#[crate::test]
+fn a_popup_drawn_from_last_frame_with_its_deferred_draw_keeps_its_band(cx: &mut TestAppContext) {
+    let fixture = fixture(cx, true, Placement::Beyond, Nested::No);
+    fixture.set_open(cx, true);
+    let first = fixture.shown(cx);
+    assert_eq!(first.len(), 1);
+    let check = |cx: &mut TestAppContext, color: u32| {
+        let orders = fixture.quad_orders(cx, color);
+        assert_eq!(orders.len(), 1);
+        assert!(orders[0] >= 1 << BAND_SHIFT, "the menu is in its band");
+        let shown = fixture.shown(cx);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].0, first[0].0, "on the same surface");
+        let regions = fixture.read(cx, |window| {
+            with_host(window, |host| {
+                host.shown.values().next().unwrap().0.input_regions().len()
+            })
+        });
+        assert_eq!(regions, 1, "its hitboxes are its own");
+    };
+    for _ in 0..3 {
+        // Built again: the deferred draw is prepainted anew.
+        fixture.menus.update(cx, |_, cx| cx.notify());
+        fixture.frame(cx);
+        check(cx, MENU);
+        // Drawn from last frame: the deferred draw and its records grafted.
+        fixture.tick_clock(cx);
+        check(cx, MENU);
+    }
+    assert_eq!(fixture.presents_and_hides(cx).1, 0);
+    let menu = fixture.menus.read_with(cx, |menus, _| menus.menu.clone());
+    menu.update(cx, |menu, cx| {
+        menu.color = MENU_AGAIN;
+        cx.notify();
+    });
+    fixture.frame(cx);
+    check(cx, MENU_AGAIN);
+}
+
 #[crate::test]
 fn frames_without_popups_leave_nothing_behind(cx: &mut TestAppContext) {
-    let fixture = fixture(cx, true, Placement::Deferred, Nested::No);
+    let fixture = fixture(cx, true, Placement::Beyond, Nested::No);
     fixture.set_open(cx, true);
     fixture.set_open(cx, false);
     assert!(fixture.shown(cx).is_empty());
@@ -515,7 +610,7 @@ fn frames_without_popups_leave_nothing_behind(cx: &mut TestAppContext) {
 
 #[crate::test]
 fn a_press_the_window_cannot_see_reaches_only_the_popups(cx: &mut TestAppContext) {
-    let fixture = fixture(cx, true, Placement::Deferred, Nested::No);
+    let fixture = fixture(cx, true, Placement::Beyond, Nested::No);
     fixture.set_open(cx, true);
     let field = fixture.menus.read_with(cx, |menus, _| menus.field.clone());
     cx.update_window(fixture.window, |_, window, cx| {
@@ -584,7 +679,7 @@ fn a_press_the_window_cannot_see_reaches_only_the_popups(cx: &mut TestAppContext
 
 #[crate::test]
 fn a_press_the_window_cannot_see_leaves_a_click_in_progress(cx: &mut TestAppContext) {
-    let fixture = fixture(cx, true, Placement::Deferred, Nested::No);
+    let fixture = fixture(cx, true, Placement::Beyond, Nested::No);
     fixture.set_open(cx, true);
     let at = point(px(10.), px(10.));
     let button = |up: bool| {
@@ -633,12 +728,14 @@ impl Render for HoverHint {
                 },
             )))
             .when(self.shown, |root| {
-                root.child(deferred(
-                    anchored()
-                        .position(point(px(10.), bottom - px(10.)))
-                        .beyond_window()
-                        .child(div().w(px(80.)).h(px(30.)).bg(rgb(MENU))),
-                ))
+                root.child(
+                    deferred(
+                        anchored()
+                            .position(point(px(10.), bottom - px(10.)))
+                            .child(div().w(px(80.)).h(px(30.)).bg(rgb(MENU))),
+                    )
+                    .beyond_window(),
+                )
             })
     }
 }
@@ -685,4 +782,284 @@ fn a_hint_shown_while_hovered_stays_shown(cx: &mut TestAppContext) {
         .unwrap();
     assert!(shown, "still hovered");
     assert_eq!(popups, 1);
+}
+
+const BACKDROP: u32 = 0x202020;
+const CUSTOM: u32 = 0xff0000;
+
+/// The area [`Window::beyond_window_area`] gave, each time it was read.
+type Seen = Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>;
+
+/// A positioning element of an application's own, not `anchored`: it puts
+/// its child 10px below the window's bottom edge, kept inside the area the
+/// layer may be placed in, or the window when there is none.
+struct BelowWindow {
+    child: AnyElement,
+    seen: Seen,
+}
+
+impl Element for BelowWindow {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let area = window.beyond_window_area();
+        self.seen.borrow_mut().push(area);
+        let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+        let area = area.unwrap_or(viewport);
+        let top = (viewport.bottom() + px(10.)).min(area.bottom() - bounds.size.height);
+        let offset = point(px(20.), top) - bounds.origin;
+        window.with_element_offset(offset, |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.seen.borrow_mut().push(window.beyond_window_area());
+        self.child.paint(window, cx);
+    }
+}
+
+/// A window with a layer placed by [`BelowWindow`], opted in or not, and a
+/// canvas outside it noting the area it is given.
+struct Custom {
+    beyond: bool,
+    inside: Seen,
+    outside: Seen,
+}
+
+impl Render for Custom {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let outside = self.outside.clone();
+        let outside_paint = self.outside.clone();
+        let layer = deferred(BelowWindow {
+            child: div()
+                .w(px(80.))
+                .h(px(30.))
+                .bg(rgb(CUSTOM))
+                .into_any_element(),
+            seen: self.inside.clone(),
+        });
+        div()
+            .size_full()
+            .child(
+                canvas(
+                    move |_, window, _| outside.borrow_mut().push(window.beyond_window_area()),
+                    move |_, _, window, _| {
+                        outside_paint.borrow_mut().push(window.beyond_window_area())
+                    },
+                )
+                .size(px(10.)),
+            )
+            .child(if self.beyond {
+                layer.beyond_window()
+            } else {
+                layer
+            })
+    }
+}
+
+struct CustomRun {
+    inside: Vec<Option<Bounds<Pixels>>>,
+    outside: Vec<Option<Bounds<Pixels>>>,
+    /// The custom-placed quad's draw order and bounds, in window pixels.
+    quad: (u32, Bounds<Pixels>),
+    viewport: crate::Size<Pixels>,
+    shown: usize,
+    /// What the area is between frames.
+    between: Option<Bounds<Pixels>>,
+}
+
+fn custom_run(cx: &mut TestAppContext, room: Option<Bounds<Pixels>>, beyond: bool) -> CustomRun {
+    let inside = Seen::default();
+    let outside = Seen::default();
+    let window = cx.add_window({
+        let inside = inside.clone();
+        let outside = outside.clone();
+        move |window, _| {
+            window.simulate_popup_room(room);
+            Custom {
+                beyond,
+                inside,
+                outside,
+            }
+        }
+    });
+    let any: AnyWindowHandle = window.into();
+    cx.update_window(any, |_, window, cx| {
+        if window.invalidator.is_dirty() {
+            window.draw(cx).clear(cx);
+        }
+        crate::fast::composition::present(window);
+        let color: Hsla = rgb(CUSTOM).into();
+        let scale = window.scale_factor();
+        let quad = window
+            .rendered_frame
+            .scene
+            .quads
+            .iter()
+            .find(|quad| quad.background.solid == color)
+            .map(|quad| {
+                let bounds = quad.bounds;
+                let bounds = Bounds::new(
+                    point(px(bounds.origin.x.0 / scale), px(bounds.origin.y.0 / scale)),
+                    size(
+                        px(bounds.size.width.0 / scale),
+                        px(bounds.size.height.0 / scale),
+                    ),
+                );
+                (quad.order, bounds)
+            })
+            .unwrap();
+        CustomRun {
+            inside: inside.borrow().clone(),
+            outside: outside.borrow().clone(),
+            quad,
+            viewport: window.viewport_size(),
+            shown: with_host(window, |host| host.shown.len()),
+            between: window.beyond_window_area(),
+        }
+    })
+    .unwrap()
+}
+
+fn room() -> Bounds<Pixels> {
+    Bounds::new(point(px(-500.), px(-500.)), size(px(4000.), px(4000.)))
+}
+
+#[crate::test]
+fn a_layer_placed_by_a_custom_element_is_placed_past_the_window(cx: &mut TestAppContext) {
+    let run = custom_run(cx, Some(room()), true);
+    // It read the area while it prepainted and painted.
+    assert!(!run.inside.is_empty());
+    assert!(run.inside.iter().all(|area| *area == Some(room())));
+    let (order, bounds) = run.quad;
+    assert!(order >= 1 << BAND_SHIFT, "drawn in a popup's band");
+    assert_eq!(bounds.top(), run.viewport.height + px(10.));
+    assert_eq!(run.shown, 1);
+}
+
+#[crate::test]
+fn the_area_is_none_outside_a_layer_beyond_the_window_and_without_a_host(cx: &mut TestAppContext) {
+    // Outside the layer, and between frames.
+    let run = custom_run(cx, Some(room()), true);
+    assert!(!run.outside.is_empty());
+    assert!(run.outside.iter().all(Option::is_none));
+    assert_eq!(run.between, None);
+
+    // In a layer not opted in: it stays in the window.
+    let run = custom_run(cx, Some(room()), false);
+    assert!(run.inside.iter().all(Option::is_none));
+    let (order, bounds) = run.quad;
+    assert!(order < 1 << BAND_SHIFT);
+    assert_eq!(bounds.bottom(), run.viewport.height);
+    assert_eq!(run.shown, 0);
+
+    // Opted in, on a platform with no host: the same.
+    let run = custom_run(cx, None, true);
+    assert!(!run.inside.is_empty());
+    assert!(run.inside.iter().all(Option::is_none));
+    let (order, bounds) = run.quad;
+    assert!(order < 1 << BAND_SHIFT);
+    assert_eq!(bounds.bottom(), run.viewport.height);
+    assert_eq!(run.shown, 0);
+}
+
+/// A modal's backdrop over the whole window, `deferred(anchored().position(0, 0))`
+/// not opted in, under a menu that is.
+struct Backdrop;
+
+impl Render for Backdrop {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let bottom = viewport.height;
+        div()
+            .size_full()
+            .child(deferred(anchored().position(point(px(0.), px(0.))).child(
+                div().w(viewport.width).h(viewport.height).bg(rgb(BACKDROP)),
+            )))
+            .child(
+                deferred(
+                    anchored()
+                        .position(point(px(20.), bottom - px(60.)))
+                        .child(div().w(px(100.)).h(px(200.)).bg(rgb(MENU))),
+                )
+                .with_priority(1)
+                .beyond_window(),
+            )
+    }
+}
+
+#[crate::test]
+fn a_full_window_layer_not_opted_in_is_left_as_it_was(cx: &mut TestAppContext) {
+    let window = cx.add_window(|window, _| {
+        window.simulate_popup_room(Some(room()));
+        Backdrop
+    });
+    let any: AnyWindowHandle = window.into();
+    cx.update_window(any, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+        let scale = window.scale_factor();
+        let viewport = window.viewport_size();
+        let orders = |color: u32| {
+            let color: Hsla = rgb(color).into();
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .filter(|quad| quad.background.solid == color)
+                .map(|quad| (quad.order, quad.bounds))
+                .collect::<Vec<_>>()
+        };
+        let backdrop = orders(BACKDROP);
+        assert_eq!(backdrop.len(), 1);
+        let (order, bounds) = backdrop[0];
+        assert!(order < 1 << BAND_SHIFT, "the backdrop stays in the window");
+        assert_eq!(
+            bounds,
+            Bounds::new(point(px(0.), px(0.)), viewport).scale(scale)
+        );
+        let menu = orders(MENU);
+        assert_eq!(menu.len(), 1);
+        assert!(menu[0].0 >= 1 << BAND_SHIFT);
+        assert_eq!(with_host(window, |host| host.shown.len()), 1);
+    })
+    .unwrap();
 }

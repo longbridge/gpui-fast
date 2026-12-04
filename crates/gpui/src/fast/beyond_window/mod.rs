@@ -1,17 +1,18 @@
-//! Anchored elements shown beyond their window ([`Anchored::beyond_window`]).
+//! Deferred layers shown beyond their window ([`Deferred::beyond_window`]).
 //!
-//! An opted-in anchored element is fitted to the room the platform gives —
+//! An opted-in layer's content is placed in the room the platform gives —
 //! the visible area of the window's screen, in window coordinates — instead
-//! of the window, and its content mask becomes that room. It stays in the
-//! window's element tree: layout, hit testing, focus, actions and
-//! accessibility are the window's, at window coordinates. Only its drawing
-//! goes elsewhere: it paints into a band of its own ([`bands`]), and
-//! presenting a frame hands each band, moved to the popup's origin, to the
-//! platform's [`PlatformPopupHost`], which shows it above the window on a
-//! surface of its own, while the window draws the rest ([`present`]).
-//! Pointer input on a popup comes back to the window as the window's own
-//! input. A press the window cannot see — on its title bar, on another
-//! application — reaches only the popups' listeners ([`outside_press`]).
+//! of the window ([`Window::beyond_window_area`]), and its content mask
+//! becomes that room. It stays in the window's element tree: layout, hit
+//! testing, focus, actions and accessibility are the window's, at window
+//! coordinates. Only its drawing goes elsewhere: it paints into a band of its
+//! own ([`bands`]), and presenting a frame hands each band, moved to the
+//! popup's origin, to the platform's [`PlatformPopupHost`], which shows it
+//! above the window on a surface of its own, while the window draws the rest
+//! ([`present`]). Pointer input on a popup comes back to the window as the
+//! window's own input. A press the window cannot see — on its title bar, on
+//! another application — reaches only the popups' listeners
+//! ([`outside_press`]).
 //!
 //! A window that shows no popup does no more than check an empty table.
 
@@ -25,7 +26,10 @@ use std::ops::Range;
 
 use collections::{FxHashMap, FxHashSet};
 
-use crate::{Anchored, Bounds, ContentMask, GlobalElementId, Pixels, PlatformInput, Scene, Window};
+use crate::{
+    Bounds, ContentMask, Deferred, GlobalElementId, Pixels, PlatformInput, Scene, Window,
+    window::DrawPhase,
+};
 
 /// Where a platform shows popups: each on a surface of its own, above the
 /// window, drawing the part of the window's scene the popup painted, moved
@@ -87,10 +91,10 @@ impl PopupFrame {
     }
 }
 
-/// The [`Anchored`] field: whether it was opted in, and the popup it paints
-/// into this frame.
-#[derive(Default)]
-pub(crate) struct AnchoredBeyond {
+/// The [`DeferredDraw`](crate::window::DeferredDraw) field: whether the
+/// layer was opted in, and, once prepainted, the popup it paints into.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DeferredBeyond {
     enabled: bool,
     scope: Option<Scope>,
 }
@@ -101,26 +105,67 @@ struct Scope {
     room: Bounds<Pixels>,
 }
 
-impl Anchored {
-    /// Lets this element leave its window. Where the platform can show content outside a
-    /// window, the element is fitted to the visible area of the screen the window is on
-    /// instead of the window, and drawn above the window on a surface of its own; its input,
-    /// focus, actions and accessibility stay the window's. Elsewhere, or when an ancestor
-    /// clips it (it is not inside `deferred`), it stays in the window, fitted as before.
+impl Deferred {
+    /// Lets this layer leave its window. Where the platform can show content outside a
+    /// window, the layer is drawn above the window on a surface of its own and may be placed
+    /// anywhere in [`Window::beyond_window_area`], the visible area of the screen the window
+    /// is on; its input, focus, actions and accessibility stay the window's. Elsewhere it is
+    /// drawn in the window as before.
     ///
-    /// A press the window cannot see while the element is shown beyond it — on the window's
-    /// title bar, on another window or application — reaches only the mouse listeners
-    /// registered inside this element. An element that closes with `on_mouse_down_out` must
-    /// register that listener inside this anchored element, or such a press will not close it.
+    /// The layer's content places itself in that area: an [`anchored`](crate::anchored)
+    /// element in it is fitted to the area instead of the window (so `snap_to_window` and
+    /// `snap_to_window_with_margin` snap to the area's edges), and a positioning element of
+    /// the application's own reads [`Window::beyond_window_area`] while it prepaints, using
+    /// the viewport when that is `None`. A `deferred(..).beyond_window()` drawn inside such a
+    /// layer is shown on a surface of its own above it; a plain `deferred` stays in it.
+    ///
+    /// A press the window cannot see while the layer is shown beyond it — on the window's
+    /// title bar, on another window or application, or the application losing focus —
+    /// reaches only the mouse listeners registered inside the deferred layer. A layer that
+    /// closes with `on_mouse_down_out` must register that listener inside it, or such a press
+    /// will not close it.
     pub fn beyond_window(mut self) -> Self {
-        self.fast_beyond_window.enabled = true;
+        self.fast_beyond_window = true;
         self
     }
 }
 
+impl Window {
+    /// While prepainting or painting a layer shown beyond the window (see
+    /// [`Deferred::beyond_window`]): the area it may be placed in, the visible part of the
+    /// screen the window is on, in window coordinates, which may start at negative
+    /// coordinates. `None` anywhere else, and on platforms that cannot show content outside a
+    /// window.
+    pub fn beyond_window_area(&self) -> Option<Bounds<Pixels>> {
+        let band = match self.invalidator.inner.borrow().draw_phase {
+            DrawPhase::Prepaint => bands::prepaint_band(self),
+            DrawPhase::Paint => bands::current(self),
+            _ => 0,
+        };
+        if band == 0 {
+            return None;
+        }
+        Some(self.fast_popups.popup(band)?.room)
+    }
+}
+
+/// The area `anchored` is fitted in: the layer's area inside a layer shown
+/// beyond the window, otherwise `limits`, the window.
+pub(crate) fn area_or(window: &Window, limits: Bounds<Pixels>) -> Bounds<Pixels> {
+    window.beyond_window_area().unwrap_or(limits)
+}
+
+/// Forwarded to by [`Deferred`]'s prepaint once it deferred its child: the
+/// deferred draw it made may leave the window.
+pub(crate) fn opt_in(window: &mut Window, enabled: bool) {
+    if enabled && let Some(draw) = window.next_frame.deferred_draws.last_mut() {
+        draw.fast_beyond_window.enabled = true;
+    }
+}
+
 /// What identifies a popup from frame to frame: the element id path its
-/// anchored element is prepainted under, and how many popups were
-/// prepainted under the same path before it in the frame.
+/// deferred layer is prepainted under, and how many popups were prepainted
+/// under the same path before it in the frame.
 type PopupKey = (GlobalElementId, u32);
 
 /// A popup a window draws.
@@ -145,14 +190,12 @@ pub(crate) struct WindowPopups {
     ordinals: FxHashMap<GlobalElementId, u32>,
     /// This frame: the room the platform gives, once asked.
     room: Option<Option<Bounds<Pixels>>>,
-    /// This frame: the bands of the popups being prepainted, innermost last.
-    active: Vec<u32>,
     /// This frame: the deferred draws each popup's content deferred, by
-    /// their index, and the popup whose deferred draw is being prepainted.
+    /// their index.
     deferred_in: Vec<(Range<usize>, u32)>,
-    deferred_parent: Option<u32>,
-    /// The anchored elements already logged as staying in the window.
-    logged: FxHashSet<PopupKey>,
+    /// What each deferred draw being prepainted or painted changed, innermost
+    /// last, for [`finish_deferred`] to put back.
+    entered: Vec<Entered>,
     /// What the platform shows ([`present`]).
     pub(crate) shown: present::Shown,
     /// The scene a popup is handed to the platform in, kept from one present
@@ -203,9 +246,8 @@ pub(crate) fn begin_frame(window: &mut Window) {
     popups.frames += 1;
     popups.ordinals.clear();
     popups.room = None;
-    popups.active.clear();
     popups.deferred_in.clear();
-    popups.deferred_parent = None;
+    popups.entered.clear();
     if popups.by_key.is_empty() {
         return;
     }
@@ -224,65 +266,119 @@ pub(crate) fn begin_frame(window: &mut Window) {
     }
 }
 
-/// The deferred draw `deferred_draw_ix` is prepainted: a popup in it opened
-/// from the popup that deferred it.
-pub(crate) fn begin_deferred_prepaint(window: &mut Window, deferred_draw_ix: usize) {
-    let popups = &mut window.fast_popups;
-    popups.deferred_parent = popups
+/// What [`begin_prepaint`] or [`begin_paint`] changed.
+enum Entered {
+    Nothing,
+    Prepaint {
+        band: u32,
+        previous: u32,
+        deferred: usize,
+    },
+    Paint {
+        previous: u32,
+    },
+}
+
+/// The room the platform gives popups this frame, asked once a frame.
+fn room(window: &mut Window) -> Option<Bounds<Pixels>> {
+    if let Some(room) = window.fast_popups.room {
+        return room;
+    }
+    let room = window
+        .platform_window
+        .popup_host()
+        .and_then(|host| host.popup_room());
+    window.fast_popups.room = Some(room);
+    room
+}
+
+/// The deferred draw `deferred_draw_ix` starts prepainting, under its own
+/// element id path. An opted-in layer gets a popup of its own, opened from
+/// the popup it was deferred in, if any; any other layer deferred inside a
+/// popup stays in it. Either way, until [`finish_deferred`], what it
+/// prepaints goes in the popup's band, with the room as its content mask:
+/// replaced, not intersected, since the window's own mask would clip it.
+pub(crate) fn begin_prepaint(window: &mut Window, deferred_draw_ix: usize) {
+    let parent = window
+        .fast_popups
         .deferred_in
         .iter()
         .rev()
         .find(|(range, _)| range.contains(&deferred_draw_ix))
         .map(|(_, band)| *band);
+    let enabled = window.next_frame.deferred_draws[deferred_draw_ix]
+        .fast_beyond_window
+        .enabled;
+    let own = match enabled.then(|| room(window)).flatten() {
+        Some(room) => {
+            let key = key(window);
+            let band = window.fast_popups.band(key, parent, room);
+            band.map(|band| Scope { band, room })
+        }
+        None => None,
+    };
+    let scope = own.or_else(|| {
+        let band = parent?;
+        let room = window.fast_popups.popup(band)?.room;
+        Some(Scope { band, room })
+    });
+    window.next_frame.deferred_draws[deferred_draw_ix]
+        .fast_beyond_window
+        .scope = scope;
+    let entered = match scope {
+        Some(scope) => {
+            let previous = bands::switch_prepaint_to(window, scope.band);
+            window
+                .content_mask_stack
+                .push(ContentMask { bounds: scope.room });
+            Entered::Prepaint {
+                band: scope.band,
+                previous,
+                deferred: window.next_frame.deferred_draws.len(),
+            }
+        }
+        None => Entered::Nothing,
+    };
+    window.fast_popups.entered.push(entered);
 }
 
-/// The room `anchored` is fitted in: `limits`, the window, unless it shows
-/// beyond the window, when it is the room the platform gives and the element
-/// takes its popup's band.
-pub(crate) fn limits(
-    anchored: &mut AnchoredBeyond,
-    window: &mut Window,
-    limits: Bounds<Pixels>,
-) -> Bounds<Pixels> {
-    anchored.scope = None;
-    if !anchored.enabled {
-        return limits;
+/// A deferred draw starts painting: into the band it was prepainted in, with
+/// the same content mask, until [`finish_deferred`].
+pub(crate) fn begin_paint(window: &mut Window, beyond: DeferredBeyond) {
+    let entered = match beyond.scope {
+        Some(scope) => {
+            let previous = bands::current(window);
+            bands::switch_to(window, scope.band);
+            window
+                .content_mask_stack
+                .push(ContentMask { bounds: scope.room });
+            Entered::Paint { previous }
+        }
+        None => Entered::Nothing,
+    };
+    window.fast_popups.entered.push(entered);
+}
+
+/// A deferred draw is prepainted or painted: what its begin changed is put
+/// back, and the deferred draws its content deferred are noted as deferred
+/// inside its popup.
+pub(crate) fn finish_deferred(window: &mut Window) {
+    match window.fast_popups.entered.pop() {
+        None | Some(Entered::Nothing) => {}
+        Some(Entered::Prepaint {
+            band,
+            previous,
+            deferred,
+        }) => {
+            window.content_mask_stack.pop();
+            bands::switch_prepaint_to(window, previous);
+            note_deferred(window, deferred, band);
+        }
+        Some(Entered::Paint { previous }) => {
+            window.content_mask_stack.pop();
+            bands::switch_to(window, previous);
+        }
     }
-    let room = match window.fast_popups.room {
-        Some(room) => room,
-        None => {
-            let room = window
-                .platform_window
-                .popup_host()
-                .and_then(|host| host.popup_room());
-            window.fast_popups.room = Some(room);
-            room
-        }
-    };
-    let Some(room) = room else {
-        return limits;
-    };
-    let key = key(window);
-    let mask = window.content_mask().bounds;
-    // Inside a popup, the content mask is the room unless something clips;
-    // in the window, it is the window's unless something clips.
-    let parent = match window.fast_popups.active.last().copied() {
-        Some(band) if mask == room => Some(band),
-        _ if mask == limits => window.fast_popups.deferred_parent,
-        _ => {
-            if window.fast_popups.logged.insert(key) {
-                log::debug!(
-                    "beyond_window: an ancestor clips this anchored element; it stays in the window"
-                );
-            }
-            return limits;
-        }
-    };
-    let Some(band) = window.fast_popups.band(key, parent, room) else {
-        return limits;
-    };
-    anchored.scope = Some(Scope { band, room });
-    room
 }
 
 fn key(window: &mut Window) -> PopupKey {
@@ -293,58 +389,12 @@ fn key(window: &mut Window) -> PopupKey {
     key
 }
 
-/// Runs `f`, the prepaint of `anchored`'s children, with the room as their
-/// content mask when it shows beyond the window.
-pub(crate) fn prepaint_scope<R>(
-    anchored: &AnchoredBeyond,
-    window: &mut Window,
-    f: impl FnOnce(&mut Window) -> R,
-) -> R {
-    let Some(scope) = anchored.scope else {
-        return f(window);
-    };
-    let deferred = window.next_frame.deferred_draws.len();
-    window.fast_popups.active.push(scope.band);
-    let previous = bands::switch_prepaint_to(window, scope.band);
-    // Replaced, not intersected: the window's own mask would clip it.
-    window
-        .content_mask_stack
-        .push(ContentMask { bounds: scope.room });
-    let result = f(window);
-    window.content_mask_stack.pop();
-    bands::switch_prepaint_to(window, previous);
-    window.fast_popups.active.pop();
-    note_deferred(window, deferred, scope.band);
-    result
-}
-
 /// The deferred draws from `start` on were deferred inside popup `band`.
-fn note_deferred(window: &mut Window, start: usize, band: u32) {
+pub(crate) fn note_deferred(window: &mut Window, start: usize, band: u32) {
     let deferred = start..window.next_frame.deferred_draws.len();
     if !deferred.is_empty() {
         window.fast_popups.deferred_in.push((deferred, band));
     }
-}
-
-/// Runs `f`, the paint of `anchored`'s children, into its popup's band, with
-/// the room as their content mask, when it shows beyond the window.
-pub(crate) fn paint_scope<R>(
-    anchored: &AnchoredBeyond,
-    window: &mut Window,
-    f: impl FnOnce(&mut Window) -> R,
-) -> R {
-    let Some(scope) = anchored.scope else {
-        return f(window);
-    };
-    let previous = bands::current(window);
-    bands::switch_to(window, scope.band);
-    window
-        .content_mask_stack
-        .push(ContentMask { bounds: scope.room });
-    let result = f(window);
-    window.content_mask_stack.pop();
-    bands::switch_to(window, previous);
-    result
 }
 
 impl Window {

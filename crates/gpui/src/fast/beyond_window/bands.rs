@@ -264,9 +264,6 @@ pub(crate) fn enter_gap(window: &mut Window, band: u32) -> GapBand {
         }
         DrawPhase::Prepaint if band != 0 || prepaint_band(window) != 0 => {
             let previous = switch_prepaint_to(window, band);
-            if band != 0 {
-                window.fast_popups.active.push(band);
-            }
             GapBand::Prepaint {
                 band,
                 previous,
@@ -289,7 +286,6 @@ pub(crate) fn leave_gap(window: &mut Window, gap: GapBand) {
         } => {
             switch_prepaint_to(window, previous);
             if band != 0 {
-                window.fast_popups.active.pop();
                 super::note_deferred(window, deferred, band);
             }
         }
