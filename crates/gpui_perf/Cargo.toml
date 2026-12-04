@@ -45,6 +45,10 @@ required-features = ["fast"]
 name = "anchored_popup"
 required-features = ["fast"]
 
+[[example]]
+name = "beyond_window"
+required-features = ["fast"]
+
 [[test]]
 name = "windows_manifest_coexistence"
 required-features = ["fast", "upstream"]
