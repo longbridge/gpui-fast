@@ -26,6 +26,10 @@ name = "content_mask"
 required-features = ["fast"]
 
 [[example]]
+name = "rotated_text"
+required-features = ["fast"]
+
+[[example]]
 name = "views_frames"
 required-features = ["fast"]
 
@@ -35,6 +39,10 @@ required-features = ["fast"]
 
 [[example]]
 name = "linux_webview"
+required-features = ["fast"]
+
+[[example]]
+name = "anchored_popup"
 required-features = ["fast"]
 
 [[test]]

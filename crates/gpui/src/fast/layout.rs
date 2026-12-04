@@ -73,6 +73,12 @@ pub(crate) struct LayoutRetention {
     /// computations so that its table is not allocated for each one. See
     /// [`settle_measured_leaves`].
     pub(crate) measured_leaves: MeasuredLeaves,
+    /// Measured nodes claimed again this frame after going unclaimed, that
+    /// took over an earlier element's measurement instead of being measured.
+    /// Taffy can answer for them from its cache, so nothing records them in
+    /// `measured_leaves`, and what they carried may have been measured at
+    /// another width elsewhere in the meantime. See [`settle_measured_leaves`].
+    carried_leaves: Vec<taffy::NodeId>,
     /// Measured nodes given a new closure this frame and left clean for what
     /// their [`MeasureLog`] vouches for, to be measured with it before they
     /// are laid out. See [`replay_pending_measures`].
@@ -169,58 +175,119 @@ impl MeasuredLeaves {
 /// measured again each time it is asked. Its last measurement is then a probe:
 /// a `flex_1` text whose row is sized to its content is measured at width zero,
 /// and painted one glyph to a line in the box it was laid out in.
+///
+/// Leaves claimed again after going unclaimed that carried an earlier
+/// element's measurement over (see
+/// [`TaffyLayoutEngine::request_carried_measured_layout`]) are settled too
+/// once a computation under them runs. A lingering list row's node keeps
+/// Taffy's cache from its last place, so Taffy lays it out at that width
+/// without measuring it, while text kept across frames may have been measured
+/// at another width elsewhere in between (moved to another row, then back).
+/// What they were last measured at is not known to this function, so they are
+/// measured at their final size, which costs a comparison when it stands.
 pub(crate) fn settle_measured_leaves(
     engine: &mut TaffyLayoutEngine,
+    root: taffy::NodeId,
     window: &mut Window,
     cx: &mut App,
 ) {
     let mut leaves = mem::take(&mut engine.retention.measured_leaves);
     let scale_factor = window.scale_factor();
+    let mut settled_carried = Vec::new();
+    if !engine.retention.carried_leaves.is_empty() {
+        let mut carried = mem::take(&mut engine.retention.carried_leaves);
+        carried.retain(|node| {
+            // Measured in this computation: the loop below settles it already.
+            if leaves.0.contains_key(node) {
+                return false;
+            }
+            // Under another root: left for the computation that lays it out.
+            if !is_under(&engine.taffy, *node, root) {
+                return true;
+            }
+            settled_carried.push(*node);
+            false
+        });
+        engine.retention.carried_leaves = carried;
+    }
     for (node, width) in leaves.0.drain() {
-        let Ok(layout) = engine.taffy.layout(node) else {
-            continue;
-        };
-        let content = Size {
-            width: Pixels(
-                (layout.size.width
-                    - layout.padding.left
-                    - layout.padding.right
-                    - layout.border.left
-                    - layout.border.right)
-                    .max(0.)
-                    / scale_factor,
-            ),
-            height: Pixels(
-                (layout.size.height
-                    - layout.padding.top
-                    - layout.padding.bottom
-                    - layout.border.top
-                    - layout.border.bottom)
-                    .max(0.)
-                    / scale_factor,
-            ),
-        };
-        if width == Some(content.width) {
-            continue;
-        }
-        let Some(context) = engine.taffy.get_node_context_mut(node) else {
-            continue;
-        };
-        engine.retention.stats.measure_calls += 1;
-        (context.measure)(
-            Size {
-                width: Some(content.width),
-                height: Some(content.height),
-            },
-            Size {
-                width: AvailableSpace::Definite(content.width),
-                height: AvailableSpace::Definite(content.height),
-            },
-            window,
-            cx,
-        );
+        settle_measured_leaf(engine, node, width, scale_factor, window, cx);
+    }
+    for node in settled_carried {
+        settle_measured_leaf(engine, node, None, scale_factor, window, cx);
     }
     engine.retention.measured_leaves = leaves;
+}
+
+/// Measures `node` again at the size it was laid out at, unless `last_width`
+/// says it was last measured at that width already.
+///
+/// `last_width` is `None` when that width is not known, as for a leaf last
+/// asked for its content size (see [`MeasuredLeaves`]): it is then always
+/// measured.
+fn settle_measured_leaf(
+    engine: &mut TaffyLayoutEngine,
+    node: taffy::NodeId,
+    last_width: Option<Pixels>,
+    scale_factor: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Ok(layout) = engine.taffy.layout(node) else {
+        return;
+    };
+    let content = Size {
+        width: Pixels(
+            (layout.size.width
+                - layout.padding.left
+                - layout.padding.right
+                - layout.border.left
+                - layout.border.right)
+                .max(0.)
+                / scale_factor,
+        ),
+        height: Pixels(
+            (layout.size.height
+                - layout.padding.top
+                - layout.padding.bottom
+                - layout.border.top
+                - layout.border.bottom)
+                .max(0.)
+                / scale_factor,
+        ),
+    };
+    if last_width == Some(content.width) {
+        return;
+    }
+    let Some(context) = engine.taffy.get_node_context_mut(node) else {
+        return;
+    };
+    engine.retention.stats.measure_calls += 1;
+    (context.measure)(
+        Size {
+            width: Some(content.width),
+            height: Some(content.height),
+        },
+        Size {
+            width: AvailableSpace::Definite(content.width),
+            height: AvailableSpace::Definite(content.height),
+        },
+        window,
+        cx,
+    );
+}
+
+/// Whether `node` is `root` or lies under it.
+fn is_under(taffy: &TaffyTree<NodeContext>, mut node: taffy::NodeId, root: taffy::NodeId) -> bool {
+    loop {
+        if node == root {
+            return true;
+        }
+        match taffy.parent(node) {
+            Some(parent) => node = parent,
+            None => return false,
+        }
+    }
 }
 
 /// Removes a node from the tree, and with it what its measurement captured.
@@ -810,8 +877,14 @@ impl TaffyLayoutEngine {
                     && node.measured
                     && node.style_fingerprint == style_fingerprint
             })
-            .map(|node| (node.measurement.clone(), node.measure_log.clone()));
-        if let Some((previous, log)) = reusable {
+            .map(|node| {
+                (
+                    node.measurement.clone(),
+                    node.measure_log.clone(),
+                    node.claimed_in_frame,
+                )
+            });
+        if let Some((previous, log, last_claimed)) = reusable {
             let adopted = previous.map_or(Adopted::No, |previous| adopt(&state, &*previous));
             let kept = if adopted != Adopted::No {
                 self.retention.stats.measurements_kept += 1;
@@ -835,6 +908,11 @@ impl TaffyLayoutEngine {
                 && let Claim::Reused(key, id) = self.claim(key)
                 && let Some(context) = self.taffy.get_node_context_mut(id.into())
             {
+                // A node left unclaimed for a frame (a lingering list row's)
+                // may carry lines another node measured in the meantime.
+                if last_claimed.saturating_add(1) < frame {
+                    self.retention.carried_leaves.push(id.into());
+                }
                 if adopted == Adopted::Node {
                     return id;
                 }
@@ -996,6 +1074,7 @@ pub(crate) fn release_unclaimed_nodes(engine: &mut TaffyLayoutEngine) {
     }
 
     retention.claimed_this_frame = 0;
+    retention.carried_leaves.clear();
     retention.frame += 1;
 }
 

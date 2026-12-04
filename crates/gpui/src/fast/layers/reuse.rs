@@ -407,6 +407,10 @@ pub(crate) fn reuse_kept_layout(
         record.view_layouts.get(id)
     })?;
     let layout = kept.layout.clone();
+    // A layout over no keys cannot keep its root.
+    if layout.keys.is_empty() {
+        return None;
+    }
     if layout.rem_size != window.rem_size()
         || layout.text_style != window.text_style()
         || cx.dependencies_changed(&kept.dependencies, window.inside_notified_view())

@@ -160,6 +160,12 @@ pub(crate) enum PaintStatus {
 pub(crate) struct RetainedContext {
     pub(crate) composition_surface: Option<crate::fast::composition::CompositionSurfaceId>,
     pub(crate) bounds: Bounds<Pixels>,
+    /// The element offset it was prepainted under, which the bounds of what
+    /// it laid out are shifted by: equal bounds under another offset (an
+    /// anchored element moved to stay in the window, say) put the layout
+    /// nodes of the views nested in it, and how to build them again on their
+    /// own, somewhere else.
+    pub(crate) element_offset: crate::Point<Pixels>,
     pub(crate) content_mask: ContentMask<Pixels>,
     pub(crate) text_style: TextStyle,
     pub(crate) opacity: f32,
@@ -663,6 +669,7 @@ impl Window {
         !crate::fast::layers::paint::inside_layer(self)
             && !self.fonts_stale()
             && context.bounds == bounds
+            && context.element_offset == self.element_offset()
             && context.opacity == self.element_opacity
             && context.content_mask == self.content_mask()
             && context.text_style == self.text_style()
@@ -679,6 +686,10 @@ impl Window {
     ) -> Option<LayoutId> {
         let record = &self.rendered_frame.retained.records[previous];
         let layout = record.layout.as_ref()?;
+        // A record over no keys cannot keep its root.
+        if layout.keys.is_empty() {
+            return None;
+        }
         if layout.rem_size != self.rem_size() || layout.text_style != self.text_style() {
             return None;
         }
@@ -964,6 +975,7 @@ impl Window {
                 context: Rc::new(RetainedContext {
                     composition_surface: None,
                     bounds: Bounds::default(),
+                    element_offset: crate::Point::default(),
                     content_mask: ContentMask::default(),
                     text_style: TextStyle::default(),
                     opacity: 1.,
@@ -1034,6 +1046,7 @@ impl Window {
         let context = RetainedContext {
             composition_surface: crate::fast::composition::input_surface(self),
             bounds,
+            element_offset: self.element_offset(),
             content_mask: self.content_mask(),
             text_style: self.text_style(),
             opacity: self.element_opacity,
@@ -1376,6 +1389,151 @@ pub(crate) fn begin_deferred_paint(
         dependencies: cx.begin_recording_dependencies(),
         hovers_start: Some(window.retained_state.hover_dependencies.len()),
     })
+}
+
+/// The retained records a deferred draw's prepaint left in the frame it was
+/// drawn in, copied along with it when it is drawn from that frame.
+///
+/// The views a deferred draw holds are prepainted after the subtrees it was
+/// deferred from, so their records are not nested in any of them and are not
+/// copied along when one is drawn from last frame. Without copying them with
+/// the deferred draw they would be missing from the frame that drew it from
+/// last frame, and a cached view in it would be built again on the next frame
+/// that builds the deferred draw, though nothing it reads changed.
+#[derive(Clone, Default)]
+pub(crate) struct DeferredRecords(Range<usize>);
+
+/// The prepaint of one deferred draw, for the records it leaves to be noted
+/// as its own. See [`DeferredRecords`].
+pub(crate) struct DeferredRecording {
+    records_start: usize,
+    prepaint_start: PrepaintStateIndex,
+}
+
+impl DeferredRecording {
+    /// Starts recording the deferred draw about to be prepainted.
+    #[inline(always)]
+    pub(crate) fn start(window: &Window) -> Self {
+        Self {
+            records_start: window.next_frame.retained.records.len(),
+            prepaint_start: window.prepaint_index(),
+        }
+    }
+}
+
+/// Ends `recording` of the deferred draw at `deferred_draw_ix`, right after
+/// it was prepainted. When it was drawn from last frame rather than built,
+/// the records it left there are copied along with it first.
+#[inline(always)]
+pub(crate) fn end_deferred_records(
+    recording: DeferredRecording,
+    window: &mut Window,
+    deferred_draw_ix: usize,
+    cx: &App,
+) {
+    if window.next_frame.deferred_draws[deferred_draw_ix]
+        .element
+        .is_none()
+    {
+        reuse_deferred_prepaint(window, deferred_draw_ix, &recording.prepaint_start, cx);
+    }
+    let end = window.next_frame.retained.records.len();
+    window.next_frame.deferred_draws[deferred_draw_ix].retained_records =
+        DeferredRecords(recording.records_start..end);
+}
+
+/// Copies the records last frame's deferred draw at `deferred_draw_ix` left
+/// into this frame, now that its prepaint was drawn again from last frame
+/// starting at `start`.
+fn reuse_deferred_prepaint(
+    window: &mut Window,
+    deferred_draw_ix: usize,
+    start: &PrepaintStateIndex,
+    cx: &App,
+) {
+    let deferred_draw = &window.next_frame.deferred_draws[deferred_draw_ix];
+    let records = deferred_draw.retained_records.0.clone();
+    if records.is_empty() {
+        return;
+    }
+    // Still last frame's: it is set once the draw is prepainted.
+    let source = deferred_draw.prepaint_range.clone();
+    // The records can be shifted into this frame only if the copy is what
+    // it was copied from, entry for entry.
+    if window.prepaint_index() != source.end.shifted(&source.start, start) {
+        return;
+    }
+    for index in records.clone() {
+        let layout_keys = window.rendered_frame.retained.records[index]
+            .layout_keys
+            .clone();
+        window.keep_retained_layout(&layout_keys);
+    }
+    // Nothing written since the records were built changed what they read,
+    // or the deferred draw would not be drawn again from them.
+    let writes_now = cx.entities.write_generation();
+    let source_records = &window.rendered_frame.retained;
+    let target = &mut window.next_frame.retained;
+    target.reused_any = true;
+    for index in records {
+        let record = &source_records.records[index];
+        // Its own anchor: painted by `reuse_deferred_paint`, or forgotten
+        // when the frame finishes.
+        let paint = match record.paint {
+            PaintStatus::Painted { .. } => PaintStatus::Pending {
+                anchor: target.records.len(),
+            },
+            _ => PaintStatus::Unpainted,
+        };
+        target.push(RetainedSubtree {
+            id: record.id.clone(),
+            prepaint_range: record.prepaint_range.start.shifted(&source.start, start)
+                ..record.prepaint_range.end.shifted(&source.start, start),
+            paint_range: record.paint_range.clone(),
+            paint,
+            nested: record.nested,
+            context: record.context.clone(),
+            dependencies: record.dependencies.written_up_to(writes_now),
+            own_dependencies: record.own_dependencies.written_up_to(writes_now),
+            render_offset_reads: record.render_offset_reads.clone(),
+            render_dependencies: record
+                .render_dependencies
+                .as_ref()
+                .map(|render| render.written_up_to(writes_now)),
+            hover_dependencies: record.hover_dependencies.clone(),
+            own_hovers: record.own_hovers.clone(),
+            layout_keys: record.layout_keys.clone(),
+            layout: record.layout.clone(),
+            rebuild: record.rebuild.clone(),
+        });
+    }
+}
+
+/// Shifts the paint of the records [`reuse_deferred_prepaint`] copied for
+/// `deferred_draw`, now that its paint, still last frame's, was drawn again
+/// from last frame starting at `start`.
+pub(crate) fn reuse_deferred_paint(
+    window: &mut Window,
+    deferred_draw: &crate::window::DeferredDraw,
+    start: &PaintIndex,
+) {
+    let records = deferred_draw.retained_records.0.clone();
+    if records.is_empty() {
+        return;
+    }
+    let source = &deferred_draw.paint_range;
+    let copied_whole = window.paint_index() == source.end.shifted(&source.start, start);
+    for record in &mut window.next_frame.retained.records[records] {
+        if let PaintStatus::Pending { .. } = record.paint {
+            if copied_whole {
+                record.paint_range = record.paint_range.start.shifted(&source.start, start)
+                    ..record.paint_range.end.shifted(&source.start, start);
+                record.paint = PaintStatus::Painted { source: None };
+            } else {
+                record.paint = PaintStatus::Unpainted;
+            }
+        }
+    }
 }
 
 /// Ends `recording`, adding what the deferred draw read, and the hovers it

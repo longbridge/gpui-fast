@@ -685,6 +685,8 @@ impl WgpuContext {
             anyhow::bail!("surface configuration failed: {e}");
         }
 
+        crate::fast::vertex_storage_probe::check(adapter, &device, surface_config.format).await?;
+
         Ok((
             device,
             queue,
@@ -739,7 +741,7 @@ impl WgpuContext {
         Self::requires_texture_instance_data(&self.adapter)
     }
 
-    fn requires_texture_instance_data(adapter: &wgpu::Adapter) -> bool {
+    pub(crate) fn requires_texture_instance_data(adapter: &wgpu::Adapter) -> bool {
         if adapter.get_info().backend != wgpu::Backend::Gl {
             return false;
         }

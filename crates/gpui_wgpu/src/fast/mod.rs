@@ -22,4 +22,6 @@ pub(crate) mod rounded_clip;
 pub(crate) mod surface_format;
 pub(crate) mod synthetic_italic;
 #[cfg(not(target_family = "wasm"))]
+pub(crate) mod vertex_storage_probe;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod wgpu_context;
