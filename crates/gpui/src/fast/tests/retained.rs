@@ -3107,7 +3107,6 @@ fn a_reused_record_with_no_keys_is_built_again() {
         builds: child_builds.clone(),
     });
     let window = cx.add_window({
-        let child = child.clone();
         let parent_builds = parent_builds.clone();
         move |_, _| NoKeysParent {
             child: child.into(),
