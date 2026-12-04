@@ -667,13 +667,33 @@ fn a_press_the_window_cannot_see_reaches_only_the_popups(cx: &mut TestAppContext
     assert_eq!(fixture.field_downs_out.get(), 1);
     assert_eq!(fixture.window_downs.get(), 1);
 
+    // The pointer left the menu for somewhere the window cannot see, so
+    // the window still has it on the menu: the press still reaches the
+    // menu, and the window still has the pointer where it was.
+    let on_menu = fixture.read(cx, |window| {
+        point(px(30.), window.viewport_size().height - px(30.))
+    });
+    cx.update_window(fixture.window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: on_menu,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(crate::PopupFrame::outside_press(), cx);
+    })
+    .unwrap();
+    assert_eq!(fixture.menu_downs_out.get(), 3);
+    assert_eq!(fixture.read(cx, |window| window.mouse_position()), on_menu);
+
     // With no popup shown, the press reaches no one.
     fixture.set_open(cx, false);
     cx.update_window(fixture.window, |_, window, cx| {
         window.dispatch_event(crate::PopupFrame::outside_press(), cx);
     })
     .unwrap();
-    assert_eq!(fixture.menu_downs_out.get(), 2);
+    assert_eq!(fixture.menu_downs_out.get(), 3);
     assert_eq!(fixture.field_downs_out.get(), 1);
 }
 

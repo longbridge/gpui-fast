@@ -61,9 +61,13 @@ pub(crate) fn dispatch(
     }
     cx.propagate_event = true;
     window.default_prevented = false;
-    // Nothing is under a press nowhere: every hitbox reads as not hovered,
-    // and the window's own hit test comes back unchanged afterwards.
+    // Nothing is under a press nowhere: every hitbox reads as not hovered
+    // and as not holding the pointer — which may still be where the window
+    // last saw it, on a popup, as the pointer left the popup for somewhere
+    // the window cannot see — and the window's own hit test and pointer
+    // position come back unchanged afterwards.
     let hit_test = mem::replace(&mut window.mouse_hit_test, HitTest::default());
+    let position = mem::replace(&mut window.mouse_position, press.position);
     let mut listeners = mem::take(&mut window.rendered_frame.mouse_listeners);
     let event: &dyn std::any::Any = press;
     'capture: for range in &ranges {
@@ -90,6 +94,7 @@ pub(crate) fn dispatch(
     }
     window.rendered_frame.mouse_listeners = listeners;
     window.mouse_hit_test = hit_test;
+    window.mouse_position = position;
     result.propagate = cx.propagate_event;
     result.default_prevented = window.default_prevented;
     Some(result)
