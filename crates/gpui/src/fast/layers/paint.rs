@@ -340,16 +340,28 @@ fn paint_children_of_layers(
     };
     match prepainted {
         None => f(window, cx),
-        Some(Prepainted::Repaint(painting)) => match bake_background(window) {
-            Some(background) => repaint(window, cx, painting, background, f),
-            None => paint_unbaked(window, cx, painting, f),
-        },
+        Some(Prepainted::Repaint(painting)) => repaint_children(window, cx, painting, f),
         Some(Prepainted::Composite { scroll_offset, .. }) => {
             if let Some(id) = id {
                 crate::fast::layers::reuse::carry_paint(window, id);
                 composite(window, id, scroll_offset);
             }
         }
+    }
+}
+
+// Ordinary child paint recurses through the element tree. Keep the larger
+// repaint frame out of each level, including when a layer exists elsewhere.
+#[inline(never)]
+fn repaint_children(
+    window: &mut Window,
+    cx: &mut App,
+    painting: Painting,
+    f: impl FnOnce(&mut Window, &mut App),
+) {
+    match bake_background(window) {
+        Some(background) => repaint(window, cx, painting, background, f),
+        None => paint_unbaked(window, cx, painting, f),
     }
 }
 
