@@ -300,11 +300,16 @@ No application-specific timeline policy belongs here.
   window's screen instead of the window, paints into a band of the window's
   scene, and is handed to the platform to draw above the window. For that,
   `gpui` exports `PlatformPopupHost` and `PopupFrame` (both
-  `#[doc(hidden)]`), and `PlatformWindow` gains `popup_host`, which returns
-  `None` by default. On a platform without a host, or when an ancestor clips
-  the element, `beyond_window` changes nothing: the element is fitted to the
-  window as before. `Window::simulate_popup_room` (test-support only) gives
-  the test platform's window a host. It all lives in `fast::beyond_window`.
+  `#[doc(hidden)]`; `PopupFrame::outside_press` is the input a platform
+  hands the window for a press it cannot see, which only the popups'
+  listeners receive), and `PlatformWindow` gains `popup_host`, which
+  returns `None` by default. On a platform without a host, or when an
+  ancestor clips the element, `beyond_window` changes nothing: the element
+  is fitted to the window as before. `Window::simulate_popup_room`
+  (test-support only) gives the test platform's window a host. It all lives
+  in `fast::beyond_window`; `gpui_macos`'s host, in `fast::popup_host`,
+  shows each popup on a child panel of the window that lets the pointer
+  through outside the popup's hitboxes.
 
 - `scheduler`'s `Clock::utc_now` and `TestClock::set_utc_now` use
   `SystemTime` (exported next to `Instant`, both from `web_time`) instead of

@@ -74,7 +74,7 @@ pub(crate) struct MacComposition {
     /// Every GPUI surface but the base one.
     gpui_surfaces: FxHashMap<CompositionSurfaceId, MacGpuiSurface>,
     /// What the window's renderer was created with, for the surfaces'.
-    renderer_context: renderer::Context,
+    pub(crate) renderer_context: renderer::Context,
     /// Native identities, parents and sibling order, independent of geometry.
     view_order: Vec<(CompositionSurfaceId, usize, usize)>,
     native_views: Rc<Vec<usize>>,
@@ -691,6 +691,7 @@ pub(crate) fn start_window_move(state: &Rc<Mutex<MacWindowState>>) {
 
 pub(crate) fn native_event_observed(state: &MacWindowState, event: Id) -> bool {
     state.fast_composition.native_event == event as usize
+        || crate::fast::popup_host::swallows(state, event)
 }
 
 pub(crate) fn complete_event(

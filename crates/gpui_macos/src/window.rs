@@ -2230,6 +2230,10 @@ impl PlatformWindow for MacWindow {
         crate::fast::anchored_popup::set_input_region(self, region)
     }
 
+    fn popup_host(&self) -> Option<&dyn gpui::PlatformPopupHost> {
+        Some(self)
+    }
+
     fn on_hit_test_native_view(
         &self,
         callback: Box<dyn FnMut(Point<Pixels>) -> Option<gpui::NativeViewId>>,
