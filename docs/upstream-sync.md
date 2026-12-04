@@ -340,6 +340,12 @@ No application-specific timeline policy belongs here.
   without a compositing manager there is no room and popups stay in the
   window. `X11Window::popup_host` and two one-line calls in
   `X11WindowStatePtr` (`set_bounds`, `set_active`) connect it.
+  Its Wayland host, in `fast::popup_host::wayland`, shows each popup as an
+  `xdg_popup` without a grab, positioned from `PopupFrame::anchored` (flip,
+  slide, resize) or exactly where it is, drawn once configured; the window
+  losing the keyboard, or the compositor dismissing a popup, is the press
+  the popups could not see. `WaylandWindow::popup_host`, one line in
+  `set_focused` and `request_redraw` made `pub(crate)` connect it.
 
 - `scheduler`'s `Clock::utc_now` and `TestClock::set_utc_now` use
   `SystemTime` (exported next to `Instant`, both from `web_time`) instead of
