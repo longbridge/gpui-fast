@@ -89,8 +89,10 @@ fn appkit_focus() -> String {
 }
 
 /// How the scripted run moves the parent window the way a user would, which
-/// GPUI has no API for.
+/// GPUI has no API for. Only macOS changes the window, so only it reads the
+/// amounts.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum FrameChange {
     /// Moves the top edge up, as dragging it does; the window's content, and
     /// the anchor with it, moves up too.
