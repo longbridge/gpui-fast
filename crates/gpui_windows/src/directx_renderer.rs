@@ -100,6 +100,7 @@ pub(crate) struct DirectXGlobalElements {
     pub(crate) global_params_buffer: Option<ID3D11Buffer>,
     pub(crate) batch_params_buffer: Option<ID3D11Buffer>,
     pub(crate) sampler: Option<ID3D11SamplerState>,
+    pub(crate) fast_uploaded: crate::fast::globals::UploadedGlobals,
 }
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
@@ -220,9 +221,8 @@ impl DirectXRenderer {
             .expect("devices missing")
             .device_context;
         crate::fast::globals::write_globals(
-            &self.fast_frame,
+            &self.globals,
             device_context,
-            self.globals.global_params_buffer.as_ref().unwrap(),
             &[GlobalParams {
                 gamma_ratios: self.font_info.gamma_ratios,
                 viewport_size: [resources.viewport.Width, resources.viewport.Height],
@@ -1115,6 +1115,7 @@ impl DirectXGlobalElements {
             global_params_buffer,
             batch_params_buffer,
             sampler,
+            fast_uploaded: crate::fast::globals::UploadedGlobals::default(),
         })
     }
 }

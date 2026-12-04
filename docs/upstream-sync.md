@@ -316,7 +316,13 @@ No application-specific timeline policy belongs here.
   platform's window a host. It all lives in `fast::beyond_window`;
   `gpui_macos`'s host, in `fast::popup_host`, shows each popup on a child
   panel of the window that lets the pointer through outside the popup's
-  hitboxes.
+  hitboxes. `gpui_windows`'s, in `fast::popup_host` too, shows it on a
+  window the GPUI window owns, which never activates, is drawn through
+  DirectComposition with the window's renderer and is never hit, and takes
+  its input on a second window over it whose window region is the popup's
+  hitboxes; `PlatformWindow::popup_host`,
+  three one-line calls in `events.rs` (the window's move, activation and
+  pointer leaving) and one in `fast::teardown` connect it.
 
 - `scheduler`'s `Clock::utc_now` and `TestClock::set_utc_now` use
   `SystemTime` (exported next to `Instant`, both from `web_time`) instead of

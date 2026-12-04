@@ -32,6 +32,7 @@ impl Teardown {
 /// Called from `WM_DESTROY`, while the handle is still valid.
 pub(crate) fn on_destroy(teardown: &Teardown, hwnd: HWND) {
     teardown.0.set(true);
+    crate::fast::popup_host::destroyed(hwnd);
     unsafe { RevokeDragDrop(hwnd).log_err() };
 }
 
