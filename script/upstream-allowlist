@@ -35,3 +35,6 @@ crates/gpui_apple/src/text_system.rs hunk=13 added=80 removed=45 # CoreText synt
 
 crates/gpui_windows/src/platform.rs added=46 removed=24 # Platform hub: deferred-event dispatch, timer hooks, lazy CLSID_DragDropHelper initialization (fast::drop_target_helper) and the idle-wake VSync wait (fast::frame_schedule::next) alongside existing headless, device recovery and frame scheduling hooks; logic remains in fast/.
 crates/gpui_windows/build.rs any # the release shader step is decided on the target by fast::shader_build (a one-line hook), so its module is no longer gated on the host; the Windows SDK registry lookup and its call keep a cfg(windows) of their own, since only a Windows host has the registry (and the windows-registry build dependency)
+crates/gpui_linux/src/linux/platform.rs any # str::trim_prefix (stable only in Rust 1.100) replaced by trim + strip_prefix so the crate builds on Rust 1.99 (longbridge-pro pins 1.99.1); drop once upstream does the same or the MSRV moves
+crates/gpui_macros/src/derive_inspector_reflection.rs any # str::trim_prefix replaced by strip_prefix for Rust 1.99 builds; drop once upstream does the same or the MSRV moves
+crates/util/src/markdown.rs any # str::trim_prefix replaced by strip_prefix for Rust 1.99 builds; drop once upstream does the same or the MSRV moves
