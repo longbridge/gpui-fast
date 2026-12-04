@@ -292,6 +292,20 @@ No application-specific timeline policy belongs here.
   are unchanged; CPU updates refuse GPU-written metadata. A native Metal
   producer interface is outside this extension.
 
+- Anchored elements beyond their window: `Anchored` gains `beyond_window`,
+  which lets a menu, a tooltip or a popover extend past the window's edges
+  where the platform can show content there. The element stays in the
+  window's element tree, and its layout, hit testing, focus, actions and
+  accessibility stay the window's. It is fitted to the visible area of the
+  window's screen instead of the window, paints into a band of the window's
+  scene, and is handed to the platform to draw above the window. For that,
+  `gpui` exports `PlatformPopupHost` and `PopupFrame` (both
+  `#[doc(hidden)]`), and `PlatformWindow` gains `popup_host`, which returns
+  `None` by default. On a platform without a host, or when an ancestor clips
+  the element, `beyond_window` changes nothing: the element is fitted to the
+  window as before. `Window::simulate_popup_room` (test-support only) gives
+  the test platform's window a host. It all lives in `fast::beyond_window`.
+
 - `scheduler`'s `Clock::utc_now` and `TestClock::set_utc_now` use
   `SystemTime` (exported next to `Instant`, both from `web_time`) instead of
   `chrono::DateTime<Utc>`, which leaves `chrono` (RUSTSEC-2026-0543,

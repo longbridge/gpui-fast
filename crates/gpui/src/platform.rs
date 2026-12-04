@@ -1432,6 +1432,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> Result<()> {
         crate::fast::composition::unsupported("surface ordering")
     }
+    fn popup_host(&self) -> Option<&dyn crate::fast::beyond_window::PlatformPopupHost> {
+        None
+    }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;

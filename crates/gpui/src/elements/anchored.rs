@@ -22,6 +22,7 @@ pub struct Anchored {
     placement: Placement,
     position_mode: AnchoredPositionMode,
     offset: Option<Point<Pixels>>,
+    pub(crate) fast_beyond_window: crate::fast::beyond_window::AnchoredBeyond,
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +45,7 @@ pub fn anchored() -> Anchored {
         placement: Placement::InPlace,
         position_mode: AnchoredPositionMode::Window,
         offset: None,
+        fast_beyond_window: Default::default(),
     }
 }
 
@@ -183,6 +185,8 @@ impl Element for Anchored {
             origin: Point::default(),
             size: window.viewport_size(),
         };
+        let limits =
+            crate::fast::beyond_window::limits(&mut self.fast_beyond_window, window, limits);
 
         if let Placement::Attached { target, mut corner } = self.placement {
             // Compare against the window edges, not the snap margin, so an element that
@@ -285,10 +289,12 @@ impl Element for Anchored {
         let offset = desired.origin - bounds.origin;
         let offset = point(offset.x.round(), offset.y.round());
 
-        window.with_element_offset(offset, |window| {
-            for child in &mut self.children {
-                child.prepaint(window, cx);
-            }
+        crate::fast::beyond_window::prepaint_scope(&self.fast_beyond_window, window, |window| {
+            window.with_element_offset(offset, |window| {
+                for child in &mut self.children {
+                    child.prepaint(window, cx);
+                }
+            })
         })
     }
 
@@ -302,9 +308,11 @@ impl Element for Anchored {
         window: &mut Window,
         cx: &mut App,
     ) {
-        for child in &mut self.children {
-            child.paint(window, cx);
-        }
+        crate::fast::beyond_window::paint_scope(&self.fast_beyond_window, window, |window| {
+            for child in &mut self.children {
+                child.paint(window, cx);
+            }
+        })
     }
 }
 
