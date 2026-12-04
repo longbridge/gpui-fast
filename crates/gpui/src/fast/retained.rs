@@ -679,6 +679,10 @@ impl Window {
     ) -> Option<LayoutId> {
         let record = &self.rendered_frame.retained.records[previous];
         let layout = record.layout.as_ref()?;
+        // A record over no keys cannot keep its root.
+        if layout.keys.is_empty() {
+            return None;
+        }
         if layout.rem_size != self.rem_size() || layout.text_style != self.text_style() {
             return None;
         }
