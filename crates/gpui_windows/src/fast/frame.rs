@@ -285,12 +285,12 @@ pub(crate) fn draw_scene_masked(
             continue;
         }
         if restore_upload {
+            // Lines above already configured this batch's viewport depth range
+            // (0.0..1.0 for quads, or fixed quad_cursor depth for other batches);
+            // only the instance and path buffers need to be restored after a
+            // rounded clip group uploaded its child scene.
             upload(target, pipelines, scene)?;
             upload_paths(target, pipelines, frame, scene)?;
-            if let (Some(depth_scale), Some(viewport)) = (target.depth_scale, viewport.as_ref()) {
-                let depth = gpui::quad_depth(quad_cursor, depth_scale);
-                set_depth_range(device_context, viewport, depth, depth);
-            }
             restore_upload = false;
         }
         crate::fast::rounded_clip::bind(target, &mut frame.rounded_masks, mask)?;

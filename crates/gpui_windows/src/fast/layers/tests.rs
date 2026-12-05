@@ -28,11 +28,11 @@ use windows::Win32::{
             D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
         },
         Direct3D11::{
-            D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-            D3D11_RASTERIZER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-            D3D11_USAGE_STAGING, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Device,
-            ID3D11DeviceContext, ID3D11Texture2D,
+            D3D11_BIND_RENDER_TARGET, D3D11_CLEAR_DEPTH, D3D11_CPU_ACCESS_READ,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_MAP_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_SDK_VERSION,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
+            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
         },
         Dxgi::Common::DXGI_SAMPLE_DESC,
     },
@@ -41,8 +41,9 @@ use windows::Win32::{
 use crate::DirectXAtlas;
 use crate::directx_renderer::{
     DirectXGlobalElements, DirectXRenderPipelines, RENDER_TARGET_FORMAT,
+    create_depth_stencil_texture_and_view,
 };
-use crate::fast::frame::{FrameState, Target, draw_scene, upload};
+use crate::fast::frame::{FrameState, Target, draw_scene, scene_globals, upload, upload_paths};
 use crate::fast::layers::TileCache;
 use crate::fast::layers::raster::{clear_color, rasterize};
 use crate::fast::layers::tile_cache::create_globals;
@@ -894,6 +895,90 @@ impl Harness {
         upload(&target, &mut self.pipelines, scene)?;
         draw_scene(&target, &mut self.pipelines, &mut self.frame, scene)?;
         unsafe { context.OMSetRenderTargets(None, None) };
+        read_back(&self.device, context, &texture)
+    }
+
+    /// Draws `scene` with a depth buffer and the opaque quad pre-pass,
+    /// matching `DirectXRenderer::render` on hardware adapters where CPU
+    /// overdraw culling is off.
+    fn render_with_depth(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        clear: Rgba,
+    ) -> Vec<u8> {
+        self.draw_with_depth(scene, size, clear)
+            .expect("depth frame drawn")
+    }
+
+    fn draw_with_depth(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        clear: Rgba,
+    ) -> Result<Vec<u8>> {
+        let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+        let texture = create_target_texture(&self.device, width, height)?;
+        let mut render_target = None;
+        unsafe {
+            self.device
+                .CreateRenderTargetView(&texture, None, Some(&mut render_target))?
+        };
+        let (_depth_texture, depth_view) =
+            create_depth_stencil_texture_and_view(&self.device, width, height)?;
+        let depth_scale = gpui::quad_depth_scale(scene.quads.len());
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.,
+            TopLeftY: 0.,
+            Width: width as f32,
+            Height: height as f32,
+            MinDepth: 0.,
+            MaxDepth: 1.,
+        };
+        let mut params = scene_globals(&viewport, false);
+        params.depth_scale = depth_scale;
+        let global_buffer = self
+            .globals
+            .global_params_buffer
+            .as_ref()
+            .context("global params buffer missing")?;
+        crate::fast::globals::write_globals(&self.frame, &self.context, global_buffer, &[params])?;
+        let context = &self.context;
+        unsafe {
+            context.ClearRenderTargetView(
+                render_target.as_ref().context("render target view")?,
+                &[clear.r, clear.g, clear.b, clear.a],
+            );
+            context.ClearDepthStencilView(
+                depth_view.as_ref().context("depth stencil view")?,
+                D3D11_CLEAR_DEPTH.0,
+                0.0,
+                0,
+            );
+            context.OMSetRenderTargets(Some(slice::from_ref(&render_target)), depth_view.as_ref());
+            context.RSSetViewports(Some(slice::from_ref(&viewport)));
+            context
+                .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            context
+                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
+            context
+                .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+        }
+        let target = Target {
+            device: &self.device,
+            device_context: &self.context,
+            atlas: &self.atlas,
+            globals: &self.globals,
+            depth_scale: Some(depth_scale),
+        };
+        let prev_skip = self.frame.skip_occlusion;
+        self.frame.skip_occlusion = true;
+        upload(&target, &mut self.pipelines, scene)?;
+        upload_paths(&target, &mut self.pipelines, &mut self.frame, scene)?;
+        let drawn = draw_scene(&target, &mut self.pipelines, &mut self.frame, scene);
+        self.frame.skip_occlusion = prev_skip;
+        unsafe { context.OMSetRenderTargets(None, None) };
+        drawn?;
         read_back(&self.device, context, &texture)
     }
 }
@@ -1939,4 +2024,63 @@ fn partial_redraw_follows_a_transformed_sprite_inside_a_rounded_clip(
         }
         plain
     });
+}
+
+#[gpui::test]
+fn opaque_quad_after_rounded_clip_hides_preceding_quads_in_same_batch(
+    cx: &mut gpui::TestAppContext,
+) {
+    struct View;
+    impl gpui::Render for View {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{ParentElement as _, Styled as _};
+            gpui::div()
+                .relative()
+                .size(gpui::px(64.))
+                .bg(gpui::white())
+                .child(
+                    gpui::div()
+                        .size(gpui::px(48.))
+                        .overflow_hidden()
+                        .rounded(gpui::px(16.))
+                        .border_2()
+                        .border_color(rgba(0xff0000ff))
+                        .bg(rgba(0x00ff00ff))
+                        .child(gpui::div().size(gpui::px(48.)).bg(rgba(0xffff00ff))),
+                )
+                .child(gpui::div().absolute().inset_0().bg(rgba(0x0000ffff)))
+        }
+    }
+    use gpui::AppContext as _;
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| cx.new(|_| View))
+            .unwrap()
+    });
+    let mut harness = Harness::new().expect("depth regression requires Direct3D or WARP");
+    window
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let scene = window.painted_scene();
+            assert!(
+                !scene.layers.frames.is_empty(),
+                "rounded clip group must be compiled"
+            );
+            let side = (64. * window.scale_factor()) as i32;
+            let extent = size(DevicePixels(side), DevicePixels(side));
+            let pixels = harness.render_with_depth(scene, extent, rgba(0x000000ff));
+            for y in 0..side as usize {
+                for x in 0..side as usize {
+                    assert_eq!(
+                        pixel(&pixels, side as usize, x, y),
+                        [0, 0, 255, 255],
+                        "opaque overlay must hide rounded-clip border at ({x}, {y})"
+                    );
+                }
+            }
+        })
+        .unwrap();
 }
