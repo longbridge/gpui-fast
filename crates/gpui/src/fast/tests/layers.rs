@@ -546,7 +546,9 @@ fn ordinary_child_paint_keeps_a_small_stack_with_layers_present(cx: &mut crate::
         }
 
         let mut deepest = address;
-        paint_children(window, cx, None, |window, cx| {
+        // An opaque id, as a div passes: a constant `None` lets the
+        // optimiser drop the layer branches from this instance.
+        paint_children(window, cx, black_box(None), |window, cx| {
             deepest = nested_paint(window, cx, depth - 1);
         });
         black_box(&stack_byte);
@@ -561,7 +563,7 @@ fn ordinary_child_paint_keeps_a_small_stack_with_layers_present(cx: &mut crate::
         let inner = nested_paint(window, cx, 16);
         let stack_bytes = outer.abs_diff(inner);
         assert!(
-            stack_bytes < 200 * 1024,
+            stack_bytes < 32 * 1024,
             "16 ordinary child paint levels used {stack_bytes} stack bytes"
         );
     })
