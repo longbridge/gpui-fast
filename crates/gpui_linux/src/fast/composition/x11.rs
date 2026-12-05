@@ -15,6 +15,13 @@
 //! manager blends over the native content. Its input shape uses GPUI hitboxes, so
 //! input elsewhere reaches the windows below it, and its input is delivered
 //! to the window it covers.
+//!
+//! The overlay window and the window's popups (`fast::popup_host::x11`) are
+//! children of the root, so they are stacked above the root's child holding
+//! the window: the window itself, or the frame a reparenting window manager
+//! put it in. They are restacked when one is shown, when the window manager
+//! restacks that top-level window and when the window is activated, not on
+//! every frame.
 
 use super::whole_scene_layer;
 
@@ -38,6 +45,7 @@ use raw_window_handle as rwh;
 use x11rb::{
     connection::{Connection as _, RequestConnection as _},
     protocol::{
+        Event,
         shape::{self, ConnectionExt as _},
         xinput::{self, ConnectionExt as _},
         xproto::{self, ConnectionExt as _},
@@ -78,6 +86,34 @@ impl Composition {
     pub(crate) fn destroy(&self) {
         self.0.borrow_mut().destroy();
     }
+
+    /// What a popup window of the window is made with: the window's ARGB
+    /// visual, when a compositing manager blends such windows.
+    pub(crate) fn popup_visual(&self) -> Option<PopupVisual> {
+        let mut composition = self.0.borrow_mut();
+        if !composition.overlay_supported() {
+            return None;
+        }
+        let Overlay::Supported { root, colormap, .. } = composition.overlay else {
+            return None;
+        };
+        Some(PopupVisual {
+            root,
+            colormap,
+            depth: composition.depth,
+            visual_id: composition.visual_id,
+        })
+    }
+}
+
+/// The visual and colormap popup windows are made with
+/// (`fast::popup_host::x11`), and the root window they are children of.
+#[derive(Clone, Copy)]
+pub(crate) struct PopupVisual {
+    pub(crate) root: xproto::Window,
+    pub(crate) colormap: xproto::Colormap,
+    pub(crate) depth: u8,
+    pub(crate) visual_id: u32,
 }
 
 struct X11Composition {
@@ -438,6 +474,9 @@ impl X11Composition {
     }
 
     fn destroy(&mut self) {
+        // Its popups go first: they are made with its colormap.
+        crate::fast::popup_host::x11::destroyed(&self.xcb, self.x_window);
+        STACKS.with_borrow_mut(|stacks| stacks.remove(&self.x_window));
         INPUT_WINDOWS.with(|windows| {
             let mut windows = windows.borrow_mut();
             for id in self.input_windows.drain(..) {
@@ -636,6 +675,7 @@ impl X11Composition {
                         InputWindow {
                             window: window.0.clone(),
                             native: None,
+                            origin: Point::default(),
                         },
                     )
                 });
@@ -657,8 +697,7 @@ impl X11Composition {
             size,
         )?;
         overlay.set_input(&self.xcb, input)?;
-        overlay.map(&self.xcb)?;
-        overlay.raise_above(&self.xcb, self.x_window);
+        overlay.map(&self.xcb, self.x_window, StackPlace::Bottom)?;
         overlay.renderer.draw(scene);
         xcb_flush(&self.xcb);
         Ok(())
@@ -692,6 +731,27 @@ thread_local! {
 struct InputWindow {
     window: X11WindowStatePtr,
     native: Option<Weak<dyn PlatformSurfaceAttachment>>,
+    /// Where a popup window is in the window's coordinates.
+    origin: Point<gpui::Pixels>,
+}
+
+/// Routes the pointer input of popup window `x_window`, at `origin` in
+/// `window`'s coordinates, to `window` (`fast::popup_host::x11`).
+pub(crate) fn route_popup(
+    x_window: xproto::Window,
+    window: &X11WindowStatePtr,
+    origin: Point<gpui::Pixels>,
+) {
+    INPUT_WINDOWS.with(|windows| {
+        windows.borrow_mut().insert(
+            x_window,
+            InputWindow {
+                window: window.clone(),
+                native: None,
+                origin,
+            },
+        )
+    });
 }
 
 /// Overlays and opted-in native slots share the existing window dispatcher.
@@ -726,15 +786,17 @@ pub(crate) fn pointer_position(
     position: Point<gpui::Pixels>,
     scale: f32,
 ) -> Point<gpui::Pixels> {
-    let native = INPUT_WINDOWS.with(|windows| {
+    let Some((native, origin)) = INPUT_WINDOWS.with(|windows| {
         windows
             .borrow()
             .get(&x_window)
-            .and_then(|input| input.native.clone())
-    });
+            .map(|input| (input.native.clone(), input.origin))
+    }) else {
+        return position;
+    };
     native
         .and_then(|native| native.upgrade())
-        .map_or(position, |native| {
+        .map_or(position + origin, |native| {
             position + native.bounds().to_pixels(scale).origin
         })
 }
@@ -756,9 +818,9 @@ enum Overlay {
 
 /// A transparent override-redirect window kept over a window's area, drawn by
 /// a renderer sharing the window's sprite atlas.
-struct OverlayWindow {
-    x_window: xproto::Window,
-    renderer: WgpuRenderer,
+pub(crate) struct OverlayWindow {
+    pub(crate) x_window: xproto::Window,
+    pub(crate) renderer: WgpuRenderer,
     origin: Point<DevicePixels>,
     size: Size<DevicePixels>,
     input: Option<Vec<Bounds<DevicePixels>>>,
@@ -766,7 +828,8 @@ struct OverlayWindow {
 }
 
 impl OverlayWindow {
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
         xcb: &Rc<XCBConnection>,
         window_renderer: &WgpuRenderer,
         spare_renderer: Option<WgpuRenderer>,
@@ -852,23 +915,7 @@ impl OverlayWindow {
     fn set_popup_hints(&self, xcb: &XCBConnection, parent: xproto::Window) -> anyhow::Result<()> {
         use x11rb::wrapper::ConnectionExt as _;
 
-        let atom = |name: &str| -> anyhow::Result<xproto::Atom> {
-            Ok(get_reply(
-                || format!("X11 InternAtom {name} for the overlay window failed."),
-                xcb.intern_atom(false, name.as_bytes()),
-            )?
-            .atom)
-        };
-        check_reply(
-            || "X11 ChangeProperty _NET_WM_WINDOW_TYPE for the overlay window failed.",
-            xcb.change_property32(
-                xproto::PropMode::REPLACE,
-                self.x_window,
-                atom("_NET_WM_WINDOW_TYPE")?,
-                xproto::AtomEnum::ATOM,
-                &[atom("_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?],
-            ),
-        )?;
+        self.set_window_type(xcb, "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?;
         // WM_HINTS with only the input hint set, to false.
         const INPUT_HINT: u32 = 1;
         check_reply(
@@ -889,6 +936,33 @@ impl OverlayWindow {
                 xproto::AtomEnum::WM_TRANSIENT_FOR,
                 xproto::AtomEnum::WINDOW,
                 &[parent],
+            ),
+        )
+    }
+
+    /// Sets the window's `_NET_WM_WINDOW_TYPE` to `window_type`.
+    pub(crate) fn set_window_type(
+        &self,
+        xcb: &XCBConnection,
+        window_type: &str,
+    ) -> anyhow::Result<()> {
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let atom = |name: &str| -> anyhow::Result<xproto::Atom> {
+            Ok(get_reply(
+                || format!("X11 InternAtom {name} for the overlay window failed."),
+                xcb.intern_atom(false, name.as_bytes()),
+            )?
+            .atom)
+        };
+        check_reply(
+            || "X11 ChangeProperty _NET_WM_WINDOW_TYPE for the overlay window failed.",
+            xcb.change_property32(
+                xproto::PropMode::REPLACE,
+                self.x_window,
+                atom("_NET_WM_WINDOW_TYPE")?,
+                xproto::AtomEnum::ATOM,
+                &[atom(window_type)?],
             ),
         )
     }
@@ -920,7 +994,7 @@ impl OverlayWindow {
         }
     }
 
-    fn set_geometry(
+    pub(crate) fn set_geometry(
         &mut self,
         xcb: &XCBConnection,
         origin: Point<DevicePixels>,
@@ -948,7 +1022,7 @@ impl OverlayWindow {
         Ok(())
     }
 
-    fn set_input(
+    pub(crate) fn set_input(
         &mut self,
         xcb: &XCBConnection,
         input: Vec<Bounds<DevicePixels>>,
@@ -972,10 +1046,18 @@ impl OverlayWindow {
         Ok(())
     }
 
-    fn map(&mut self, xcb: &XCBConnection) -> anyhow::Result<()> {
+    /// Maps the window the first time it is called, stacked at `place` among
+    /// the windows kept above window `owner`.
+    pub(crate) fn map(
+        &mut self,
+        xcb: &XCBConnection,
+        owner: xproto::Window,
+        place: StackPlace,
+    ) -> anyhow::Result<()> {
         if self.mapped {
             return Ok(());
         }
+        stack(xcb, owner, self.x_window, place);
         check_reply(
             || "X11 MapWindow for the overlay window failed.",
             xcb.map_window(self.x_window),
@@ -985,26 +1067,10 @@ impl OverlayWindow {
         Ok(())
     }
 
-    /// Restacks the window just above `parent`, which the compositor raises
-    /// over it when `parent` is focused or clicked.
-    fn raise_above(&self, xcb: &XCBConnection, parent: xproto::Window) {
-        // Fails harmlessly when a window manager has reparented `parent`, so
-        // the two are no longer siblings.
-        check_reply(
-            || "X11 ConfigureWindow stacking for the overlay window failed.",
-            xcb.configure_window(
-                self.x_window,
-                &xproto::ConfigureWindowAux::new()
-                    .sibling(parent)
-                    .stack_mode(xproto::StackMode::ABOVE),
-            ),
-        )
-        .log_err();
-    }
-
     /// Destroys the window, returning its renderer with its surface released.
-    fn destroy(mut self, xcb: &XCBConnection) -> WgpuRenderer {
+    pub(crate) fn destroy(mut self, xcb: &XCBConnection) -> WgpuRenderer {
         INPUT_WINDOWS.with(|windows| windows.borrow_mut().remove(&self.x_window));
+        unstack(self.x_window);
         // Release the wgpu surface before the window it presents to.
         self.renderer.unconfigure_surface();
         check_reply(
@@ -1031,6 +1097,209 @@ impl rwh::HasWindowHandle for OverlayRawWindow {
         handle.visual_id = NonZeroU32::new(self.visual_id);
         // SAFETY: The overlay window outlives its renderer, which is destroyed first.
         Ok(unsafe { rwh::WindowHandle::borrow_raw(handle.into()) })
+    }
+}
+
+thread_local! {
+    /// The windows kept above each window, by its X window.
+    static STACKS: RefCell<FxHashMap<xproto::Window, Stack>> = RefCell::default();
+}
+
+/// The override-redirect windows kept above a window: its overlay window and
+/// its popups.
+///
+/// They are children of the root, so they can only be stacked relative to
+/// another child of the root: the window's top-level window, which is the
+/// window itself or, under a reparenting window manager, its frame. The window
+/// manager restacks that window when the window is raised or activated, which
+/// the windows are then restacked above.
+#[derive(Default)]
+struct Stack {
+    /// The root's child holding the window, found when first needed and again
+    /// after the window or it is reparented.
+    top_level: Option<xproto::Window>,
+    /// The window below the top-level window and its geometry, from its last
+    /// `ConfigureNotify`.
+    configured: Option<(xproto::Window, [i32; 4])>,
+    /// Bottom to top: the overlay window, then the popups in the order they
+    /// were shown, so a submenu is above its menu.
+    windows: Vec<xproto::Window>,
+}
+
+/// Where a window goes among the windows kept above a window.
+#[derive(Clone, Copy)]
+pub(crate) enum StackPlace {
+    /// Right above the window, below its popups: the overlay window.
+    Bottom,
+    /// Above all the others: a popup being shown.
+    Top,
+}
+
+impl Stack {
+    /// Restacks `self.windows[from..]`, each above the one before it, the
+    /// first of them above the top-level window. When that fails, the
+    /// top-level window is looked up again and it is tried once more.
+    fn restack(&mut self, xcb: &XCBConnection, owner: xproto::Window, from: usize) {
+        if from >= self.windows.len() {
+            return;
+        }
+        if self.try_restack(xcb, owner, from).is_ok() {
+            return;
+        }
+        self.top_level = None;
+        self.configured = None;
+        if let Err(error) = self.try_restack(xcb, owner, from) {
+            log::warn!("X11 restacking the windows above a window failed: {error:#}");
+        }
+    }
+
+    fn try_restack(
+        &mut self,
+        xcb: &XCBConnection,
+        owner: xproto::Window,
+        from: usize,
+    ) -> anyhow::Result<()> {
+        let top_level = match self.top_level {
+            Some(top_level) => top_level,
+            None => *self.top_level.insert(top_level(xcb, owner)?),
+        };
+        // Sent together and checked after, so a restack takes one round trip.
+        let cookies = (from..self.windows.len())
+            .map(|index| {
+                let below = index
+                    .checked_sub(1)
+                    .map_or(top_level, |below| self.windows[below]);
+                xcb.configure_window(
+                    self.windows[index],
+                    &xproto::ConfigureWindowAux::new()
+                        .sibling(below)
+                        .stack_mode(xproto::StackMode::ABOVE),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for cookie in cookies {
+            cookie
+                .check()
+                .context("X11 ConfigureWindow stacking failed")?;
+        }
+        Ok(())
+    }
+}
+
+/// The root's child holding `window`. When that is not `window` itself, its
+/// `ConfigureNotify` and `ReparentNotify` are selected, so
+/// [`observe_stacking`] sees the window manager restack it; `window`'s are
+/// already selected.
+fn top_level(xcb: &XCBConnection, window: xproto::Window) -> anyhow::Result<xproto::Window> {
+    let mut top_level = window;
+    loop {
+        let tree = get_reply(
+            || "X11 QueryTree for a window's top-level window failed.",
+            xcb.query_tree(top_level),
+        )?;
+        if tree.parent == tree.root || tree.parent == x11rb::NONE {
+            break;
+        }
+        top_level = tree.parent;
+    }
+    if top_level != window {
+        check_reply(
+            || "X11 ChangeWindowAttributes for a window's frame failed.",
+            xcb.change_window_attributes(
+                top_level,
+                &xproto::ChangeWindowAttributesAux::new()
+                    .event_mask(xproto::EventMask::STRUCTURE_NOTIFY),
+            ),
+        )?;
+    }
+    Ok(top_level)
+}
+
+/// Puts `window`, about to be mapped, at `place` among the windows kept above
+/// window `owner`, and stacks it there.
+fn stack(xcb: &XCBConnection, owner: xproto::Window, window: xproto::Window, place: StackPlace) {
+    STACKS.with_borrow_mut(|stacks| {
+        let stack = stacks.entry(owner).or_default();
+        stack.windows.retain(|stacked| *stacked != window);
+        let index = match place {
+            StackPlace::Bottom => 0,
+            StackPlace::Top => stack.windows.len(),
+        };
+        stack.windows.insert(index, window);
+        stack.restack(xcb, owner, index);
+    });
+}
+
+/// Takes `window`, being destroyed, out of the windows kept above a window.
+fn unstack(window: xproto::Window) {
+    STACKS.with_borrow_mut(|stacks| {
+        for stack in stacks.values_mut() {
+            stack.windows.retain(|stacked| *stacked != window);
+        }
+    });
+}
+
+/// Restacks the windows kept above window `owner` over it, when the window
+/// manager may have raised it over them (`fast::popup_host::x11`, as the
+/// window is activated).
+pub(crate) fn restack(xcb: &XCBConnection, owner: xproto::Window) {
+    STACKS.with_borrow_mut(|stacks| {
+        if let Some(stack) = stacks.get_mut(&owner) {
+            stack.restack(xcb, owner, 0);
+        }
+    });
+}
+
+/// Forwarded to by `X11Client::handle_event` with every event: restacks the
+/// windows kept above a window when the window manager restacks its
+/// top-level window, and looks that up again when the window or its frame is
+/// reparented.
+pub(crate) fn observe_stacking(xcb: &XCBConnection, event: &Event) {
+    /// Set in the `response_type` of an event sent by a client.
+    const SENT_EVENT: u8 = 0x80;
+
+    match event {
+        // Only the server's own: a window manager sends the window synthetic
+        // ones when it moves the frame.
+        Event::ConfigureNotify(event)
+            if event.event == event.window && event.response_type & SENT_EVENT == 0 =>
+        {
+            let geometry = [
+                event.x.into(),
+                event.y.into(),
+                event.width.into(),
+                event.height.into(),
+            ];
+            STACKS.with_borrow_mut(|stacks| {
+                for (&owner, stack) in stacks.iter_mut() {
+                    if stack.top_level != Some(event.window) {
+                        continue;
+                    }
+                    // A move or resize alone leaves the window below it and
+                    // needs no restack; a raise changes it, or (when it was
+                    // already right above that window) keeps the geometry.
+                    let restacked = stack.configured.is_none_or(|(below, last)| {
+                        below != event.above_sibling || last == geometry
+                    });
+                    stack.configured = Some((event.above_sibling, geometry));
+                    if restacked {
+                        stack.restack(xcb, owner, 0);
+                    }
+                }
+            });
+        }
+        Event::ReparentNotify(event) if event.event == event.window => {
+            STACKS.with_borrow_mut(|stacks| {
+                for (&owner, stack) in stacks.iter_mut() {
+                    if owner == event.window || stack.top_level == Some(event.window) {
+                        stack.top_level = None;
+                        stack.configured = None;
+                        stack.restack(xcb, owner, 0);
+                    }
+                }
+            });
+        }
+        _ => {}
     }
 }
 
@@ -1227,6 +1496,7 @@ pub(crate) fn set_composition_order(
                 InputWindow {
                     window: window.0.clone(),
                     native: Some(Rc::downgrade(attachment)),
+                    origin: Point::default(),
                 },
             ))
         })

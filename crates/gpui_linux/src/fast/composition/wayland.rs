@@ -50,6 +50,37 @@ pub(crate) struct InputSurfaces {
 struct InputSurface {
     window: WaylandWindowStatePtr,
     native: Option<Weak<RefCell<WaylandNativeSurfaceState>>>,
+    /// Where a popup's surface is in the window's coordinates.
+    origin: Point<Pixels>,
+}
+
+/// Routes the pointer input of popup surface `surface_id`, whose content
+/// starts at `origin` in `window`'s coordinates, to `window`
+/// (`fast::popup_host::wayland`).
+pub(crate) fn route_popup(
+    client: &WaylandClientStatePtr,
+    surface_id: ObjectId,
+    window: &WaylandWindowStatePtr,
+    origin: Point<Pixels>,
+) {
+    client
+        .get_client()
+        .borrow_mut()
+        .fast_composition_input_surfaces
+        .surfaces
+        .insert(
+            surface_id,
+            InputSurface {
+                window: window.clone(),
+                native: None,
+                origin,
+            },
+        );
+}
+
+/// Stops routing the pointer input of popup surface `surface_id`.
+pub(crate) fn unroute_popup(client: &WaylandClientStatePtr, surface_id: &ObjectId) {
+    client.unregister_composition_input_surface(surface_id);
 }
 
 /// Resolves the window receiving pointer input on `surface_id`, including GPUI
@@ -97,12 +128,14 @@ pub(crate) fn pointer_position(
     if let Some(surface) = surface {
         input.focused = Some(surface.clone());
     }
-    input
-        .focused
+    let Some(surface) = input.focused.as_ref().and_then(|id| input.surfaces.get(id)) else {
+        return position;
+    };
+    surface
+        .native
         .as_ref()
-        .and_then(|id| input.surfaces.get(id))
-        .and_then(|surface| surface.native.as_ref()?.upgrade())
-        .map_or(position, |native| {
+        .and_then(Weak::upgrade)
+        .map_or(position + surface.origin, |native| {
             let native = native.borrow();
             position + native.bounds.to_pixels(native.scale.get()).origin
         })
@@ -113,6 +146,7 @@ pub(crate) fn forget_input_surfaces(
     state: &mut WaylandClientState,
     closed_window: &WaylandWindowStatePtr,
 ) {
+    crate::fast::popup_host::wayland::window_closed(closed_window);
     state
         .fast_composition_input_surfaces
         .surfaces
@@ -130,7 +164,14 @@ impl WaylandClientStatePtr {
             .borrow_mut()
             .fast_composition_input_surfaces
             .surfaces
-            .insert(surface_id, InputSurface { window, native });
+            .insert(
+                surface_id,
+                InputSurface {
+                    window,
+                    native,
+                    origin: Point::default(),
+                },
+            );
     }
 
     fn unregister_composition_input_surface(&self, surface_id: &ObjectId) {
@@ -237,7 +278,7 @@ fn logical_point(point: Point<DevicePixels>, scale: f32) -> Point<i32> {
     point.map(|value| (value.0 as f32 / scale).round() as i32)
 }
 
-fn raw_window(surface: &wl_surface::WlSurface) -> anyhow::Result<RawWindow> {
+pub(crate) fn raw_window(surface: &wl_surface::WlSurface) -> anyhow::Result<RawWindow> {
     Ok(RawWindow {
         window: surface.id().as_ptr().cast::<c_void>(),
         display: surface

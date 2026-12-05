@@ -7,8 +7,10 @@
 //! that base visual, a visual per further GPUI surface (each with a swap
 //! chain of its own, drawn and presented with the base one), and the visuals
 //! of native surfaces such as a WebView2 controller's. A native surface is a
-//! visual with a rectangle clip, placed at its bounds and hidden through its
-//! opacity.
+//! visual with a rectangle clip, placed at its bounds and hidden by an effect
+//! group of zero opacity set on it: upstream creates the window's device with
+//! `DCompositionCreateDevice`, whose visuals have no opacity of their own
+//! (they implement neither `IDCompositionVisual2` nor `IDCompositionVisual3`).
 //!
 //! Recovering from a lost device recreates upstream's `DirectComposition`;
 //! [`recreate`] then rebuilds the tree on it: new swap chains for the GPUI
@@ -33,8 +35,8 @@ use windows::{
     Win32::Graphics::{
         Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D},
         DirectComposition::{
-            IDCompositionDevice, IDCompositionRectangleClip, IDCompositionVisual,
-            IDCompositionVisual3,
+            IDCompositionDevice, IDCompositionEffectGroup, IDCompositionRectangleClip,
+            IDCompositionVisual,
         },
         Dxgi::{DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG, IDXGISwapChain1},
     },
@@ -85,6 +87,8 @@ struct PortalState {
     comp_device: IDCompositionDevice,
     visual: IDCompositionVisual,
     clip: IDCompositionRectangleClip,
+    /// A zero opacity effect, set on the visual while it is hidden.
+    hidden_effect: IDCompositionEffectGroup,
     bounds: Cell<Bounds<DevicePixels>>,
     parent_origin: Cell<Point<DevicePixels>>,
     visible: Cell<bool>,
@@ -476,13 +480,16 @@ impl PortalState {
     fn new(comp_device: &IDCompositionDevice) -> Result<Self> {
         let visual = unsafe { comp_device.CreateVisual() }?;
         let clip = unsafe { comp_device.CreateRectangleClip() }?;
+        let hidden_effect = unsafe { comp_device.CreateEffectGroup() }?;
         unsafe {
             visual.SetClip(&clip)?;
+            hidden_effect.SetOpacity2(0.0)?;
         }
         Ok(Self {
             comp_device: comp_device.clone(),
             visual,
             clip,
+            hidden_effect,
             bounds: Cell::new(Bounds::default()),
             parent_origin: Cell::new(Point::default()),
             visible: Cell::new(true),
@@ -509,16 +516,26 @@ impl PortalState {
             replacement.clip.SetTop2(0.0)?;
             replacement.clip.SetRight2(width)?;
             replacement.clip.SetBottom2(height)?;
-            replacement
-                .visual
-                .cast::<IDCompositionVisual3>()?
-                .SetOpacity2(if visible { 1.0 } else { 0.0 })?;
         }
+        replacement.show(visible)?;
         replacement.bounds.set(bounds);
         replacement.parent_origin.set(parent_origin);
         replacement.visible.set(visible);
         *replacement.compositor_recreated_callback.borrow_mut() = compositor_recreated_callback;
         *state = replacement;
+        Ok(())
+    }
+
+    /// Shows the visual with no effect, as it was created, or hides it behind
+    /// the zero opacity effect.
+    fn show(&self, visible: bool) -> Result<()> {
+        unsafe {
+            if visible {
+                self.visual.SetEffect(None)?;
+            } else {
+                self.visual.SetEffect(&self.hidden_effect)?;
+            }
+        }
         Ok(())
     }
 }
@@ -560,13 +577,8 @@ impl PlatformSurfaceAttachment for Portal {
     fn set_visible(&self, visible: bool) -> Result<()> {
         let state = self.state.borrow();
         if state.visible.get() != visible {
-            unsafe {
-                state
-                    .visual
-                    .cast::<IDCompositionVisual3>()?
-                    .SetOpacity2(if visible { 1.0 } else { 0.0 })?;
-                state.comp_device.Commit()?;
-            }
+            state.show(visible)?;
+            unsafe { state.comp_device.Commit()? };
             state.visible.set(visible);
         }
         Ok(())
@@ -636,5 +648,92 @@ impl OverlayResources {
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui::PlatformSurfaceAttachment;
+    use windows::{
+        Win32::{
+            Foundation::HMODULE,
+            Graphics::{
+                Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
+                Direct3D11::{
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+                },
+                DirectComposition::{DCompositionCreateDevice, IDCompositionDevice},
+                Dxgi::IDXGIDevice,
+            },
+        },
+        core::Interface,
+    };
+
+    use super::{Portal, PortalState};
+
+    /// A DirectComposition device made as `DirectComposition::new` makes the
+    /// window's, on a hardware device or on WARP, or `None` when neither can
+    /// be created (the tests then skip).
+    fn comp_device() -> Option<IDCompositionDevice> {
+        let create = |driver_type: D3D_DRIVER_TYPE| {
+            let mut device = None;
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    driver_type,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )
+            }
+            .ok()?;
+            device
+        };
+        let device = [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP]
+            .into_iter()
+            .find_map(create)?;
+        let dxgi_device = device.cast::<IDXGIDevice>().ok()?;
+        unsafe { DCompositionCreateDevice(&dxgi_device) }.ok()
+    }
+
+    #[test]
+    fn native_surface_hides_and_shows_on_the_window_device() {
+        let Some(comp_device) = comp_device() else {
+            eprintln!("skipped: no Direct3D device for DirectComposition");
+            return;
+        };
+        let portal = Portal {
+            state: Rc::new(RefCell::new(PortalState::new(&comp_device).unwrap())),
+        };
+        for _ in 0..10 {
+            portal.set_visible(false).unwrap();
+            assert!(!portal.state.borrow().visible.get());
+            portal.set_visible(true).unwrap();
+            assert!(portal.state.borrow().visible.get());
+        }
+    }
+
+    #[test]
+    fn rebinding_a_native_surface_keeps_it_hidden() {
+        let (Some(lost), Some(recreated)) = (comp_device(), comp_device()) else {
+            eprintln!("skipped: no Direct3D device for DirectComposition");
+            return;
+        };
+        let portal = Portal {
+            state: Rc::new(RefCell::new(PortalState::new(&lost).unwrap())),
+        };
+        portal.set_visible(false).unwrap();
+        PortalState::rebind(&mut portal.state.borrow_mut(), &recreated).unwrap();
+        assert!(!portal.state.borrow().visible.get());
+        portal.set_visible(true).unwrap();
+        assert!(portal.state.borrow().visible.get());
+        PortalState::rebind(&mut portal.state.borrow_mut(), &lost).unwrap();
+        assert!(portal.state.borrow().visible.get());
     }
 }

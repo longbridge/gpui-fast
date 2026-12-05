@@ -30,7 +30,7 @@
 //! size is drawn.
 
 #[path = "anchored_popup_placement.rs"]
-mod placement;
+pub(crate) mod placement;
 
 use std::{cell::RefCell, ptr, sync::OnceLock};
 
@@ -283,7 +283,7 @@ unsafe fn popup_resized(panel: *mut AnyObject) {
 }
 
 /// A notification observer, removed when dropped.
-struct Observer(Retained<AnyObject>);
+pub(crate) struct Observer(Retained<AnyObject>);
 
 impl Drop for Observer {
     fn drop(&mut self) {
@@ -294,7 +294,11 @@ impl Drop for Observer {
     }
 }
 
-unsafe fn observe(name: &str, object: *mut AnyObject, handler: impl Fn() + 'static) -> Observer {
+pub(crate) unsafe fn observe(
+    name: &str,
+    object: *mut AnyObject,
+    handler: impl Fn() + 'static,
+) -> Observer {
     unsafe {
         let block = RcBlock::new(move |_notification: *mut AnyObject| handler());
         let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
@@ -428,7 +432,7 @@ unsafe fn start_grab(panel: *mut AnyObject, executor: ForegroundExecutor) -> Gra
 /// Whether a mouse press in this application lands on content GPUI draws,
 /// and so reaches GPUI, rather than on a part of a window it does not draw
 /// (a native title bar, its buttons) or on a window that is not GPUI's.
-unsafe fn press_reaches_gpui(event: *mut AnyObject) -> bool {
+pub(crate) unsafe fn press_reaches_gpui(event: *mut AnyObject) -> bool {
     unsafe {
         let window: *mut AnyObject = msg_send![event, window];
         if window.is_null() || !is_gpui_window(window) {
@@ -525,7 +529,10 @@ extern "C" fn close_popup(this: &AnyObject, _: Sel) {
 
 /// A rectangle in the parent's GPUI coordinates, in screen coordinates with
 /// y growing downwards (Cocoa's y negated).
-unsafe fn parent_rect_in_screen(parent: *mut AnyObject, rect: Bounds<Pixels>) -> Bounds<Pixels> {
+pub(crate) unsafe fn parent_rect_in_screen(
+    parent: *mut AnyObject,
+    rect: Bounds<Pixels>,
+) -> Bounds<Pixels> {
     unsafe {
         let view = get_window_state(&*parent).lock().native_view.as_ptr();
         let view_bounds: NSRect = msg_send![view, bounds];
@@ -538,7 +545,7 @@ unsafe fn parent_rect_in_screen(parent: *mut AnyObject, rect: Bounds<Pixels>) ->
 }
 
 /// Every screen's area, and which of them shows `window`.
-unsafe fn screen_areas(window: *mut AnyObject) -> (Vec<ScreenArea>, Option<usize>) {
+pub(crate) unsafe fn screen_areas(window: *mut AnyObject) -> (Vec<ScreenArea>, Option<usize>) {
     unsafe {
         let window_screen: *mut AnyObject = msg_send![window, screen];
         let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
@@ -572,7 +579,7 @@ fn from_cocoa(rect: NSRect) -> Bounds<Pixels> {
     )
 }
 
-fn to_cocoa(bounds: Bounds<Pixels>) -> NSRect {
+pub(crate) fn to_cocoa(bounds: Bounds<Pixels>) -> NSRect {
     let x = f64::from(bounds.origin.x.as_f32());
     let top = f64::from(bounds.origin.y.as_f32());
     let width = f64::from(bounds.size.width.as_f32());
