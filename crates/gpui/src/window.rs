@@ -1049,6 +1049,7 @@ pub(crate) struct DeferredDraw {
     pub(crate) accessed_entities: FxHashSet<EntityId>,
     pub(crate) enclosing_retained: crate::fast::retained::EnclosingRetained,
     pub(crate) retained_records: crate::fast::retained::DeferredRecords,
+    pub(crate) fast_beyond_window: crate::fast::beyond_window::DeferredBeyond,
 }
 
 pub(crate) struct Frame {
@@ -1275,6 +1276,7 @@ pub struct Window {
     pub(crate) fast_glyph_transformation: crate::fast::glyph_transform::GlyphTransformation,
     pub(crate) fast_layers: crate::fast::layers::WindowLayers,
     pub(crate) fast_composition: crate::fast::composition::WindowCompositionHandle,
+    pub(crate) fast_popups: crate::fast::beyond_window::WindowPopups,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
@@ -2487,6 +2489,7 @@ impl Window {
             fast_glyph_transformation: crate::fast::glyph_transform::GlyphTransformation::default(),
             fast_layers: crate::fast::layers::WindowLayers::default(),
             fast_composition: crate::fast::composition::WindowCompositionHandle::default(),
+            fast_popups: Default::default(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
@@ -4464,6 +4467,7 @@ impl Window {
             let content_mask = deferred_draw.content_mask;
             if let Some(element) = deferred_draw.element.as_mut() {
                 let enclosing = &deferred_draw.enclosing_retained;
+                crate::fast::beyond_window::begin_paint(self, deferred_draw.fast_beyond_window);
                 let recording = crate::fast::retained::begin_deferred_paint(self, enclosing, cx);
                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                     self.with_rendered_view(deferred_draw.current_view, |window| {
@@ -4508,6 +4512,7 @@ impl Window {
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
         crate::fast::a11y::reuse_prepaint(self, &range);
+        crate::fast::beyond_window::bands::reuse_prepaint(self, &range);
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4557,6 +4562,7 @@ impl Window {
                     accessed_entities: deferred_draw.accessed_entities.clone(),
                     enclosing_retained: crate::fast::retained::EnclosingRetained::default(),
                     retained_records: deferred_draw.retained_records.clone(),
+                    fast_beyond_window: deferred_draw.fast_beyond_window,
                 }),
         );
     }
@@ -5047,6 +5053,7 @@ impl Window {
             accessed_entities: FxHashSet::default(),
             enclosing_retained: crate::fast::retained::enclosing_retained(self),
             retained_records: crate::fast::retained::DeferredRecords::default(),
+            fast_beyond_window: Default::default(),
         });
     }
 
@@ -6276,6 +6283,10 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        if let Some(result) = crate::fast::beyond_window::outside_press::dispatch(self, &event, cx)
+        {
+            return result;
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();

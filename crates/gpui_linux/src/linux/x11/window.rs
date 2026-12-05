@@ -1358,6 +1358,7 @@ impl X11WindowStatePtr {
         if !is_resize && let Some(ref mut fun) = callbacks.moved {
             fun();
         }
+        crate::fast::popup_host::x11::moved(self);
 
         Ok(())
     }
@@ -1375,6 +1376,7 @@ impl X11WindowStatePtr {
     }
 
     pub fn set_active(&self, focus: bool) {
+        crate::fast::popup_host::x11::activated(self, focus);
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -1838,6 +1840,10 @@ impl PlatformWindow for X11Window {
         fast_surfaces: &[gpui::PlatformCompositionSurface],
     ) -> anyhow::Result<()> {
         crate::fast::composition::x11::set_composition_order(self, fast_surfaces)
+    }
+
+    fn popup_host(&self) -> Option<&dyn gpui::PlatformPopupHost> {
+        Some(self)
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

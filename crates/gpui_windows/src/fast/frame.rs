@@ -27,14 +27,12 @@ use crate::directx_renderer::{
     DirectXGlobalElements, DirectXRenderPipelines, GlobalParams, PipelineState,
 };
 use crate::fast::draw_state::DrawState;
-use crate::fast::globals::UploadedGlobals;
 use crate::fast::layers::{TileCache, composite};
 use crate::{DirectXAtlas, DirectXRenderer};
 
 /// The renderer's gpui-fast state, kept from frame to frame.
 #[derive(Default)]
 pub(crate) struct FrameState {
-    pub(crate) globals: UploadedGlobals,
     pub(crate) state: DrawState,
     /// The frame's path tiles, curves and paints, kept from frame to frame.
     path_tiles: Vec<gpui::PathTile>,

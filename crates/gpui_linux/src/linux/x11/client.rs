@@ -888,6 +888,7 @@ impl X11Client {
     }
 
     fn handle_event(&self, event: Event) -> Option<()> {
+        crate::fast::composition::x11::observe_stacking(&self.0.borrow().xcb_connection, &event);
         match event {
             Event::UnmapNotify(event) => {
                 let mut state = self.0.borrow_mut();

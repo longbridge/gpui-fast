@@ -128,6 +128,8 @@ pub use elements::*;
 pub use executor::*;
 #[doc(hidden)]
 pub use fast::app_borrow::app_is_borrowed;
+#[doc(hidden)]
+pub use fast::beyond_window::{AnchoredPlacement, PlatformPopupHost, PopupFrame};
 pub use fast::composition::{
     ComposedScene, ComposedSceneLayer, CompositionSurfaceId, CompositionSurfaceKind,
     PlatformCompositionSurface, PlatformCompositionSurfaceContent, PlatformSurfaceAttachment,

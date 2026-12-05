@@ -1072,7 +1072,7 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    fn request_redraw(&self) {
+    pub(crate) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
         self.schedule_frame();
     }
@@ -1646,6 +1646,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn set_focused(&self, focus: bool) {
+        crate::fast::popup_host::wayland::activated(self, focus);
         self.state.borrow_mut().active = focus;
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
@@ -2129,6 +2130,10 @@ impl PlatformWindow for WaylandWindow {
         fast_surfaces: &[gpui::PlatformCompositionSurface],
     ) -> anyhow::Result<()> {
         crate::fast::composition::wayland::set_composition_order(self, fast_surfaces)
+    }
+
+    fn popup_host(&self) -> Option<&dyn gpui::PlatformPopupHost> {
+        Some(self)
     }
 
     fn schedule_frame(&self) {

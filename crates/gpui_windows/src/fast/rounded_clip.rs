@@ -190,11 +190,11 @@ pub(crate) fn draw_group(
         // group's depth with its quad pass drawing opaque rectangles (no
         // opaque pre-pass: it could not be masked); its globals say so.
         let depth = frame.group_depth;
-        let viewport = group_globals(target, frame, depth, true)?;
+        let viewport = group_globals(target, depth, true)?;
         upload(&content_target, pipelines, child)?;
         let drawn = draw_scene_masked(&content_target, pipelines, frame, child, view.as_ref());
         if let Some(viewport) = viewport {
-            restore_globals(target, frame, &viewport)?;
+            restore_globals(target, &viewport)?;
         }
         drawn
     })();
@@ -210,7 +210,6 @@ pub(crate) fn draw_group(
 /// where the globals already say so (layer tiles).
 fn group_globals(
     target: &Target<'_>,
-    frame: &crate::fast::frame::FrameState,
     depth: Option<f32>,
     draws_opaque: bool,
 ) -> Result<Option<windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT>> {
@@ -222,15 +221,9 @@ fn group_globals(
     let mut viewport = [windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT::default()];
     unsafe { context.RSGetViewports(&mut count, Some(viewport.as_mut_ptr())) };
     let viewport = viewport[0];
-    let buffer = target
-        .globals
-        .global_params_buffer
-        .as_ref()
-        .context("global params buffer missing")?;
     crate::fast::globals::write_globals(
-        frame,
+        target.globals,
         context,
-        buffer,
         &[crate::fast::frame::scene_globals(&viewport, draws_opaque)],
     )?;
     let at_depth = windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT {
@@ -245,17 +238,11 @@ fn group_globals(
 /// Restores the frame globals and viewport [`group_globals`] replaced.
 fn restore_globals(
     target: &Target<'_>,
-    frame: &crate::fast::frame::FrameState,
     viewport: &windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT,
 ) -> Result<()> {
-    let buffer = target
-        .globals
-        .global_params_buffer
-        .as_ref()
-        .context("global params buffer missing")?;
     let mut params = crate::fast::frame::scene_globals(viewport, false);
     params.depth_scale = target.depth_scale.unwrap_or(0.0);
-    crate::fast::globals::write_globals(frame, target.device_context, buffer, &[params])?;
+    crate::fast::globals::write_globals(target.globals, target.device_context, &[params])?;
     unsafe {
         target
             .device_context
