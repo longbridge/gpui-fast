@@ -61,10 +61,8 @@ use windows::{
             MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2, MODIFIERKEYS_FLAGS,
         },
         UI::{
-            Controls::{HOVER_DEFAULT, WM_MOUSELEAVE},
-            Input::KeyboardAndMouse::{
-                GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-            },
+            Controls::WM_MOUSELEAVE,
+            Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TME_LEAVE},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_HWNDPARENT, GWLP_USERDATA,
                 GetCursorPos, GetWindowRect, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LWA_ALPHA,
@@ -309,7 +307,7 @@ fn handle_input(
         }
         WM_MOUSELEAVE => {
             log::debug!("popup {:?}: the pointer left what can be hit", hwnd.0);
-            super::pointer_left(window, hwnd);
+            super::pointer_left(window, hwnd, crate::fast::pointer_exit::message_point());
             Some(LRESULT(0))
         }
         WM_LBUTTONDOWN => button(hwnd, window, MouseButton::Left, true, lparam),
@@ -383,15 +381,7 @@ fn window_point(
 fn mouse_move(hwnd: HWND, window: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     let inner = window_from_hwnd(window)?;
     if super::pointer_entered(window, hwnd) {
-        unsafe {
-            TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                dwHoverTime: HOVER_DEFAULT,
-            })
-        }
-        .log_err();
+        crate::fast::pointer_exit::track(hwnd, TME_LEAVE);
         log::debug!("popup {:?}: the pointer came over what can be hit", hwnd.0);
         set_hovered(&inner, true);
     }
@@ -578,13 +568,12 @@ fn key_flag(button: MouseButton) -> MODIFIERKEYS_FLAGS {
     }
 }
 
-/// Tells GPUI window `window` the pointer left it and its popups, where it
-/// is now: the window's own leave is not an exit while the pointer is on a
-/// popup, so nothing else does, and what shows while hovered would stay.
-pub(super) fn exited(inner: &WindowsWindowInner, window: HWND) {
-    let mut at = POINT::default();
+/// Tells GPUI window `window` the pointer left it and its popups, for
+/// screen point `at`: the window's own leave is not an exit while the pointer
+/// is on a popup, so nothing else does, and what shows while hovered would
+/// stay.
+pub(super) fn exited(inner: &WindowsWindowInner, window: HWND, mut at: POINT) {
     unsafe {
-        let _ = GetCursorPos(&mut at);
         let _ = ScreenToClient(window, &mut at);
     }
     let position = logical_point(at.x as f32, at.y as f32, inner.state.scale_factor.get());
