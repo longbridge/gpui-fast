@@ -159,6 +159,8 @@ pub(crate) enum PaintStatus {
 #[derive(Clone, PartialEq)]
 pub(crate) struct RetainedContext {
     pub(crate) composition_surface: Option<crate::fast::composition::CompositionSurfaceId>,
+    /// The popup band it was drawn in (`fast::beyond_window::bands`).
+    pub(crate) popup_band: u32,
     pub(crate) bounds: Bounds<Pixels>,
     /// The element offset it was prepainted under, which the bounds of what
     /// it laid out are shifted by: equal bounds under another offset (an
@@ -674,6 +676,7 @@ impl Window {
             && context.content_mask == self.content_mask()
             && context.text_style == self.text_style()
             && context.composition_surface == crate::fast::composition::input_surface(self)
+            && context.popup_band == crate::fast::beyond_window::bands::prepaint_band(self)
     }
 
     /// Lays out the view last frame's record `previous` stands for as it was
@@ -974,6 +977,7 @@ impl Window {
                 nested: 0,
                 context: Rc::new(RetainedContext {
                     composition_surface: None,
+                    popup_band: 0,
                     bounds: Bounds::default(),
                     element_offset: crate::Point::default(),
                     content_mask: ContentMask::default(),
@@ -1045,6 +1049,7 @@ impl Window {
         }
         let context = RetainedContext {
             composition_surface: crate::fast::composition::input_surface(self),
+            popup_band: crate::fast::beyond_window::bands::prepaint_band(self),
             bounds,
             element_offset: self.element_offset(),
             content_mask: self.content_mask(),
@@ -1347,6 +1352,7 @@ pub(crate) fn begin_deferred_prepaint(
     deferred_draw_ix: usize,
     cx: &mut App,
 ) -> Option<DeferredRetainedRecording> {
+    crate::fast::beyond_window::begin_prepaint(window, deferred_draw_ix);
     let enclosing = &window.next_frame.deferred_draws[deferred_draw_ix].enclosing_retained;
     if enclosing.0.is_empty() {
         return None;
@@ -1544,6 +1550,7 @@ pub(crate) fn finish_deferred(
     recording: Option<DeferredRetainedRecording>,
     cx: &mut App,
 ) {
+    crate::fast::beyond_window::finish_deferred(window);
     let Some(recording) = recording else {
         return;
     };

@@ -1370,6 +1370,7 @@ pub(crate) fn leave_gap(window: &mut Window, surface: GapSurface) {
 /// Stacks what the root view positions, as it prepaints, below the overlay
 /// surface.
 pub(crate) fn begin_base_prepaint(window: &mut Window) {
+    crate::fast::beyond_window::begin_frame(window);
     begin_input(window, false);
 }
 
@@ -1415,6 +1416,7 @@ pub(crate) fn begin_overlay(window: &mut Window) {
 /// frame being drawn, as [`Window::reuse_paint`] replays its scene, and
 /// leaves painting on the surface it was on before.
 pub(crate) fn reuse_starts(window: &mut Window, range: &Range<PaintIndex>) {
+    crate::fast::beyond_window::bands::reuse_paint(window, range);
     let scenes = range.start.scene_index..range.end.scene_index;
     let starts = &window.rendered_frame.fast_composition_starts.0;
     let first = starts.partition_point(|(_, start)| *start < scenes.start);
@@ -1466,6 +1468,7 @@ fn ordered_plain_scene(
     state: &WindowCompositionState,
     starts: &[(CompositionSurfaceId, usize)],
     scene: &Scene,
+    popups: Option<&[Range<usize>]>,
 ) -> Result<Option<Scene>> {
     let mut seen_overlay = false;
     let mut out_of_order = false;
@@ -1484,7 +1487,10 @@ fn ordered_plain_scene(
     if !out_of_order {
         return Ok(None);
     }
-    let layers = composed_scene_layers(&state.tree, starts, scene.len())?;
+    let mut layers = composed_scene_layers(&state.tree, starts, scene.len())?;
+    if let Some(popups) = popups {
+        crate::fast::beyond_window::present::leave_out(&mut layers, popups);
+    }
     let mut ordered = Scene::default();
     for layer in layers {
         for range in layer.ranges {
@@ -1496,8 +1502,22 @@ fn ordered_plain_scene(
 }
 
 /// Presents the frame last drawn: on its one surface, or split along the
-/// composition tree while the window composes around another surface.
+/// composition tree while the window composes around another surface. The
+/// popups the frame draws beyond the window are presented first, and the
+/// window draws the rest.
 pub(crate) fn present(window: &mut Window) {
+    let popups = crate::fast::beyond_window::present::present_popups(window);
+    let Some(popups) = popups else {
+        present_window(window, None);
+        return;
+    };
+    let tails = crate::fast::beyond_window::bands::split_tails(&mut window.rendered_frame.scene);
+    present_window(window, Some(&popups));
+    crate::fast::beyond_window::bands::restore_tails(&mut window.rendered_frame.scene, tails);
+}
+
+/// Presents the frame on the window, leaving out the operations `popups`.
+fn present_window(window: &mut Window, popups: Option<&[Range<usize>]>) {
     let state = window.fast_composition.0.clone();
     let splits = {
         let state = state.borrow();
@@ -1510,6 +1530,7 @@ pub(crate) fn present(window: &mut Window) {
                 &state.borrow(),
                 &frame.fast_composition_starts.0,
                 &frame.scene,
+                popups,
             )
             .log_err()
             .flatten()
@@ -1524,7 +1545,7 @@ pub(crate) fn present(window: &mut Window) {
     synchronize_geometry(window);
     let state = state.borrow();
     let scene = &window.rendered_frame.scene;
-    let layers = composed_scene_layers(
+    let mut layers = composed_scene_layers(
         &state.tree,
         &window.rendered_frame.fast_composition_starts.0,
         scene.len(),
@@ -1537,6 +1558,9 @@ pub(crate) fn present(window: &mut Window) {
         }]
     });
     drop(state);
+    if let Some(popups) = popups {
+        crate::fast::beyond_window::present::leave_out(&mut layers, popups);
+    }
     window.platform_window.draw_composed(ComposedScene::new(
         scene,
         layers,
@@ -2103,7 +2127,7 @@ pub(crate) mod tests {
             (state.overlay_surface, 1),
             (state.base_surface, 2),
         ];
-        let ordered = ordered_plain_scene(&state, &starts, &scene)?.unwrap();
+        let ordered = ordered_plain_scene(&state, &starts, &scene, None)?.unwrap();
         let sides: Vec<_> = ordered
             .quads
             .iter()
@@ -2118,7 +2142,7 @@ pub(crate) mod tests {
             ]
         );
         let in_order = [(state.base_surface, 0), (state.overlay_surface, 2)];
-        assert!(ordered_plain_scene(&state, &in_order, &scene)?.is_none());
+        assert!(ordered_plain_scene(&state, &in_order, &scene, None)?.is_none());
         Ok(())
     }
 

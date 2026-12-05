@@ -1043,7 +1043,7 @@ pub(crate) fn translation(window: &Window, scroll_offset: Point<Pixels>) -> Poin
 }
 
 /// `scene` moved by `delta`, finished.
-fn translated_scene(scene: &Scene, delta: Point<ScaledPixels>) -> Scene {
+pub(crate) fn translated_scene(scene: &Scene, delta: Point<ScaledPixels>) -> Scene {
     let mut translated = Scene::default();
     for operation in &scene.paint_operations {
         match operation {

@@ -609,7 +609,8 @@ fn insert_bounded_pieces(scene: &mut Scene, pieces: &[(Quad, crate::Bounds<crate
     let Some(union) = union else {
         return;
     };
-    let order = scene.primitive_bounds.insert(union);
+    let index = scene.paint_operations.len();
+    let order = crate::fast::beyond_window::bands::order(scene, union, index);
     for (piece, bounds) in pieces {
         if bounds.is_empty() {
             continue;
@@ -693,7 +694,8 @@ pub(crate) fn replay_flat_layer(
         .paint_operations
         .push(PaintOperation::StartLayer(*layer_bounds));
     if let Some(union) = union {
-        let order = scene.primitive_bounds.insert(union);
+        let index = scene.paint_operations.len();
+        let order = crate::fast::beyond_window::bands::order(scene, union, index);
         for (index, operation) in operations[..end].iter().enumerate().skip(1) {
             if let PaintOperation::Primitive(primitive) = operation
                 && !clipped_away.contains(&index)

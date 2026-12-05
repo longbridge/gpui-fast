@@ -1072,6 +1072,10 @@ impl PlatformWindow for WindowsWindow {
         crate::fast::composition::set_composition_order(self, surfaces)
     }
 
+    fn popup_host(&self) -> Option<&dyn gpui::PlatformPopupHost> {
+        crate::fast::popup_host::host(self)
+    }
+
     #[cfg(feature = "test-support")]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
         self.state

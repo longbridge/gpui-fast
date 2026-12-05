@@ -65,6 +65,7 @@ pub(crate) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    pub(crate) fast_popup_host: crate::fast::beyond_window::test_host::TestPopupHost,
 }
 
 #[derive(Clone)]
@@ -147,6 +148,7 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            fast_popup_host: Default::default(),
         })))
     }
     pub fn simulate_close(&self) {
@@ -701,6 +703,10 @@ impl PlatformWindow for TestWindow {
 
     fn as_test(&mut self) -> Option<&mut TestWindow> {
         Some(self)
+    }
+
+    fn popup_host(&self) -> Option<&dyn crate::fast::beyond_window::PlatformPopupHost> {
+        crate::fast::beyond_window::test_host::host(self)
     }
 
     #[cfg(target_os = "windows")]

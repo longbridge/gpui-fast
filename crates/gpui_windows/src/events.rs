@@ -200,6 +200,7 @@ impl WindowsWindowInner {
                 )?);
             }
         }
+        crate::fast::popup_host::moved(self);
         if let Some(mut callback) = self.state.callbacks.moved.take() {
             callback();
             self.state.callbacks.moved.set(Some(callback));
@@ -393,6 +394,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_leave_msg(&self) -> Option<isize> {
+        crate::fast::popup_host::mouse_left(self)?;
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
@@ -797,6 +799,7 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        crate::fast::popup_host::activated(self, activated);
 
         let events = self
             .state
