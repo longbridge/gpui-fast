@@ -52,7 +52,13 @@ pub(crate) fn compile(scene: &mut Scene) {
     let mut stack = vec![new_scene(trees.take(None))];
     let mut shapes = Vec::new();
     let mut redundant = Vec::new();
-    for operation in &operations {
+    // What popups painted goes in their bands again (see
+    // `fast::beyond_window::bands`).
+    let popups = mem::take(&mut scene.fast_popups);
+    for (index, operation) in operations.iter().enumerate() {
+        if !popups.operations.is_empty() {
+            stack[0].fast_popups.forced = Some(popups.operations.band_at(index));
+        }
         match operation {
             PaintOperation::FastRoundedClip(ClipOperation::Begin(shape)) => {
                 let already_active = shapes.contains(shape);
@@ -133,6 +139,7 @@ pub(crate) fn compile(scene: &mut Scene) {
     );
     let mut compiled = stack.pop().unwrap();
     compiled.paint_operations = operations;
+    compiled.fast_popups = popups;
     compiled.fast_rounded_clip = mem::take(&mut scene.fast_rounded_clip);
     // The scene keeps the tree it was painted with, for the next paint.
     let root = mem::replace(

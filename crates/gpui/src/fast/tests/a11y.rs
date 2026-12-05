@@ -772,3 +772,37 @@ fn a11y_click_reaches_only_the_visible_part_of_a_scrolled_node(cx: &mut TestAppC
     })
     .unwrap();
 }
+
+/// A frame drawn after accessibility turns off without `Window::refresh` (as
+/// happens when an assistive-technology adapter clears its active flag from a
+/// background thread before the deactivation callback runs) must not reuse
+/// records from the active frame whose accessibility ranges cannot be copied.
+#[crate::test]
+fn turning_accessibility_off_builds_every_view(cx: &mut TestAppContext) {
+    let window = cx.add_window(|_, cx| ListView {
+        items: (0..3)
+            .map(|label| {
+                cx.new(|_| Item {
+                    label,
+                    placed: true,
+                })
+            })
+            .collect(),
+        focus: cx.focus_handle(),
+        title: 0,
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.set_a11y_active_for_tests(true);
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        assert!(window.rendered_frame.retained.reused_any());
+
+        crate::fast::a11y::set_active_flag(&window.a11y, false);
+        window.draw(cx).clear(cx);
+        assert!(!window.rendered_frame.retained.reused_any());
+
+        window.draw(cx).clear(cx);
+        assert!(window.rendered_frame.retained.reused_any());
+    })
+    .unwrap();
+}

@@ -533,6 +533,13 @@ impl CosmicTextSystemState {
             params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
         );
 
+        if params.is_emoji // crate::fast::colr_v1 draws the COLRv1 emoji swash leaves blank
+            && let Some(image) =
+                crate::fast::colr_v1::for_params(&loaded_font.font, self.font_system.db(), params)
+        {
+            return Ok(image);
+        }
+
         let mut scaler = self
             .swash_scale_context
             .builder(font_ref)

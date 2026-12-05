@@ -12,4 +12,5 @@ pub(crate) mod ime_edit;
 pub(crate) mod ime_keys;
 #[cfg(target_family = "wasm")]
 pub(crate) mod ime_position;
+#[cfg(target_family = "wasm")]
 pub(crate) mod wgpu_context;

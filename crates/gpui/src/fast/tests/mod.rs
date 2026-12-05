@@ -2,17 +2,21 @@
 
 mod a11y;
 mod animated_image;
+mod beyond_window;
 mod cached_layout;
 mod dependencies;
 mod dispatch;
 mod dynamic_textures;
 mod em_metrics;
+mod font_resolution;
 mod global_id;
+mod glyph_transform;
 mod interactive_text;
 mod layers;
 mod layers_lists;
 mod layers_oracle;
 mod layout;
+mod list_height_hint;
 mod list_measure;
 mod misc;
 mod number_shaping;

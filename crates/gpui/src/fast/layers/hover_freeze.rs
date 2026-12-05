@@ -8,15 +8,31 @@
 //! costs without layers.
 //!
 //! So for [`HOVER_FREEZE`] after a wheel event, while the pointer stays where
-//! the event was, hover styling is held still: while a frame is drawn,
-//! [`crate::HitboxId::is_hovered`] is false, hover listeners of either
-//! [`HoverListenerMode`] hear nothing, and the hit test a list foretells for
-//! its rows is empty. Only drawing is held. The frame's hit test stays the
-//! geometry under the pointer, so the cursor follows it, and events dispatched
-//! between frames read it: a click at the spot the wheel scrolled under
-//! reaches its handler. When the wheel stops the window is drawn again, and
-//! hover follows the pointer as before. A pointer that moves ends the freeze
-//! at once.
+//! the event was, hover is held still: while a frame is drawn,
+//! [`crate::HitboxId::is_hovered`] is false and the hit test a list foretells
+//! for its rows is empty, and hover listeners of either [`HoverListenerMode`]
+//! hear nothing, as a frame is drawn or as the pointer moves. Nothing else is
+//! held. The frame's hit test stays the geometry under the pointer, so the
+//! cursor follows it, and events dispatched between frames read it: a click at
+//! the spot the wheel scrolled under reaches its handler. When the wheel stops
+//! the window is drawn again, and hover follows the pointer as before. A
+//! pointer moved away, or moved with a button held as a drag is, ends the
+//! freeze at once.
+//!
+//! A pointer on a trackpad drifts while fingers swipe and while momentum
+//! scrolls on: moves of a point or less, often fractional, that add up to
+//! about a dozen points between two wheel events and to far more over a
+//! gesture. So the pointer counts as still while it stays within
+//! [`HOVER_FREEZE_SLOP`] of where it was at the last wheel event, measured
+//! afresh at each event rather than over the whole scroll.
+//!
+//! A pointer moved farther than that between two wheel events is moved on
+//! purpose, and the freeze ends for the rest of the scroll: the wheel events
+//! that keep coming do not bring it back while the pointer keeps moving, or
+//! hover would flash on and off with each move. Once the pointer stays within
+//! the slop for a whole interval between wheel events, the next one holds
+//! hover still again, as does the first of a scroll that starts after the
+//! hold lapsed.
 //!
 //! A trackpad swipe holds the freeze until its fingers lift, however long they
 //! pause: a finger that stops sends nothing, and content that keeps moving on
@@ -34,19 +50,31 @@ use scheduler::Instant;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use crate::{
-    App, Hitbox, HoverListenerMode, MouseDownEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    TouchPhase, Window,
+    App, Hitbox, HoverListenerMode, MouseDownEvent, Pixels, PlatformInput, Point, ScrollDelta,
+    ScrollEvent, TouchPhase, Window,
 };
 
 /// How long after the last wheel event hover stays held still.
 pub(crate) const HOVER_FREEZE: Duration = Duration::from_millis(100);
 
-/// When the window last got a wheel event, and where the pointer was.
+/// How far, in logical pixels, the pointer may drift between two wheel events
+/// and still count as still.
+pub(crate) const HOVER_FREEZE_SLOP: f32 = 16.;
+
+/// When the window last got a wheel event, where the pointer was, and whether
+/// it has moved since.
 pub(crate) struct HoverFreeze {
-    last_wheel: Option<(Instant, Point<Pixels>)>,
+    last_wheel: Option<Instant>,
+    /// Where the pointer was at the last wheel event.
+    anchor: Option<Point<Pixels>>,
+    /// Whether the pointer has moved farther than [`HOVER_FREEZE_SLOP`] from
+    /// the anchor since the last wheel event.
+    moved: bool,
+    /// Whether a moved pointer ended the freeze for this scroll.
+    released: bool,
     fingers: Fingers,
     /// Off in the crate's own tests, which scroll under a still pointer to
-    /// test what hover does as rows move; see [`set_enabled`].
+    /// test what hover does as rows move; see `Window::set_hover_freeze`.
     enabled: bool,
     /// The hover listeners that last heard `true`.
     hovered: Vec<HoveredListener>,
@@ -196,6 +224,9 @@ impl Default for HoverFreeze {
     fn default() -> Self {
         Self {
             last_wheel: None,
+            anchor: None,
+            moved: false,
+            released: false,
             fingers: Fingers::default(),
             enabled: !cfg!(test),
             hovered: Vec::new(),
@@ -204,13 +235,19 @@ impl Default for HoverFreeze {
 }
 
 /// Notes a wheel event at the pointer's position, and draws the window again
-/// once hover is no longer held still for it.
+/// once hover is no longer held still for it. A freeze a moved pointer ended
+/// stays ended if the pointer moved again since the last wheel event and the
+/// hold has not lapsed.
 pub(crate) fn note_wheel(window: &mut Window, cx: &mut App, event: &ScrollEvent) {
+    let mouse_position = window.mouse_position;
     let freeze = &mut window.fast_layers.hover_freeze;
     if !freeze.enabled {
         return;
     }
-    freeze.last_wheel = Some((Instant::now(), window.mouse_position));
+    freeze.released = freeze.released && freeze.held() && freeze.moved;
+    freeze.moved = false;
+    freeze.anchor = Some(mouse_position);
+    freeze.last_wheel = Some(Instant::now());
     freeze.fingers = freeze.fingers.after(event.touch_phase, event.delta);
     window
         .spawn(cx, async move |cx| {
@@ -227,15 +264,59 @@ pub(crate) fn note_wheel(window: &mut Window, cx: &mut App, event: &ScrollEvent)
         .detach();
 }
 
+/// Ends the freeze for the rest of the scroll once an event other than a
+/// wheel's puts the pointer farther than [`HOVER_FREEZE_SLOP`] from where it
+/// was at the last wheel event, or moves it with a button held: a drag, or
+/// files dragged over the window, whose drop target shows by its hover.
+pub(crate) fn note_pointer(window: &mut Window, event: &PlatformInput) {
+    let dragged = match event {
+        PlatformInput::Scroll(_) => return,
+        PlatformInput::MouseMove(event) => event.pressed_button.is_some(),
+        _ => false,
+    };
+    let mouse_position = window.mouse_position;
+    let freeze = &mut window.fast_layers.hover_freeze;
+    if freeze
+        .anchor
+        .is_some_and(|anchor| dragged || !within_slop(anchor, mouse_position))
+    {
+        let ended = freeze.held() && !freeze.released && !freeze.hovered.is_empty();
+        freeze.moved = true;
+        freeze.released = true;
+        // A pointer that stays over the same hitboxes dirties nothing, and only
+        // a frame drawn now tells the listeners scrolled away that hover ended.
+        if ended {
+            window.refresh();
+        }
+    }
+}
+
 /// Whether hover is held still: a wheel event came less than
-/// [`HOVER_FREEZE`] ago, or a swipe's fingers are still down, and the
-/// pointer has not moved since.
+/// [`HOVER_FREEZE`] ago, or a swipe's fingers are still down, no moved
+/// pointer ended the freeze, and the pointer is within [`HOVER_FREEZE_SLOP`]
+/// of where it was at the last wheel event.
 pub(crate) fn frozen(window: &Window) -> bool {
     let freeze = &window.fast_layers.hover_freeze;
-    freeze.last_wheel.is_some_and(|(at, position)| {
-        (freeze.fingers == Fingers::Scrolling || at.elapsed() < HOVER_FREEZE)
-            && position == window.mouse_position
-    })
+    freeze.held()
+        && !freeze.released
+        && freeze
+            .anchor
+            .is_some_and(|anchor| within_slop(anchor, window.mouse_position))
+}
+
+impl HoverFreeze {
+    /// Whether the wheel holds hover still, wherever the pointer is: a wheel
+    /// event came less than [`HOVER_FREEZE`] ago, or a swipe's fingers are
+    /// still down.
+    fn held(&self) -> bool {
+        self.last_wheel
+            .is_some_and(|at| self.fingers == Fingers::Scrolling || at.elapsed() < HOVER_FREEZE)
+    }
+}
+
+/// Whether `position` lies within [`HOVER_FREEZE_SLOP`] of `anchor`.
+fn within_slop(anchor: Point<Pixels>, position: Point<Pixels>) -> bool {
+    f32::from(anchor.x - position.x).hypot(f32::from(anchor.y - position.y)) <= HOVER_FREEZE_SLOP
 }
 
 /// Whether hover reads as nothing for a hitbox the pointer has not captured,
@@ -263,6 +344,9 @@ impl Window {
     pub(crate) fn set_hover_freeze(&mut self, enabled: bool) {
         self.fast_layers.hover_freeze.enabled = enabled;
         self.fast_layers.hover_freeze.last_wheel = None;
+        self.fast_layers.hover_freeze.anchor = None;
+        self.fast_layers.hover_freeze.moved = false;
+        self.fast_layers.hover_freeze.released = false;
         self.fast_layers.hover_freeze.fingers = Fingers::default();
     }
 }
@@ -271,6 +355,9 @@ impl Window {
 impl HoverFreeze {
     pub(crate) fn end_for_test(&mut self) {
         self.last_wheel = None;
+        self.anchor = None;
+        self.moved = false;
+        self.released = false;
         self.fingers = Fingers::default();
     }
 
@@ -284,8 +371,9 @@ impl HoverFreeze {
 mod tests {
     use super::{HOVER_FREEZE, frozen};
     use crate::{
-        Context, IntoElement, MouseMoveEvent, PlatformInput, Render, ScrollDelta, ScrollEvent,
-        Styled as _, TestAppContext, TouchPhase, Window, WindowHandle, div, point, px,
+        Context, FileDropEvent, IntoElement, MouseButton, MouseMoveEvent, PlatformInput, Render,
+        ScrollDelta, ScrollEvent, Styled as _, TestAppContext, TouchPhase, Window, WindowHandle,
+        div, point, px,
     };
 
     struct Page;
@@ -305,11 +393,21 @@ mod tests {
     }
 
     fn wheel(cx: &mut TestAppContext, window: WindowHandle<Page>, phase: TouchPhase, dy: f32) {
+        wheel_at(cx, window, phase, dy, (10., 10.));
+    }
+
+    fn wheel_at(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Page>,
+        phase: TouchPhase,
+        dy: f32,
+        (x, y): (f32, f32),
+    ) {
         window
             .update(cx, |_, window, cx| {
                 window.dispatch_event(
                     PlatformInput::Scroll(ScrollEvent {
-                        position: point(px(10.), px(10.)),
+                        position: point(px(x), px(y)),
                         delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
                         touch_phase: phase,
                         ..Default::default()
@@ -325,7 +423,7 @@ mod tests {
     fn held_after_a_pause(cx: &mut TestAppContext, window: WindowHandle<Page>) -> bool {
         window
             .update(cx, |_, window, _| {
-                if let Some((at, _)) = &mut window.fast_layers.hover_freeze.last_wheel {
+                if let Some(at) = &mut window.fast_layers.hover_freeze.last_wheel {
                     *at = at.checked_sub(HOVER_FREEZE * 2).unwrap();
                 }
                 frozen(window)
@@ -365,23 +463,133 @@ mod tests {
         assert!(!held_after_a_pause(cx, window), "wheel");
     }
 
+    fn move_to(cx: &mut TestAppContext, window: WindowHandle<Page>, (x, y): (f32, f32)) {
+        dispatch(
+            cx,
+            window,
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(y)),
+                pressed_button: None,
+                modifiers: Default::default(),
+            }),
+        );
+    }
+
+    fn dispatch(cx: &mut TestAppContext, window: WindowHandle<Page>, event: PlatformInput) {
+        window
+            .update(cx, |_, window, cx| window.dispatch_event(event, cx))
+            .unwrap();
+    }
+
+    fn is_frozen(cx: &mut TestAppContext, window: WindowHandle<Page>) -> bool {
+        window.update(cx, |_, window, _| frozen(window)).unwrap()
+    }
+
     #[crate::test]
     fn a_pointer_that_moves_ends_a_held_swipe(cx: &mut TestAppContext) {
         let window = open(cx);
         wheel(cx, window, TouchPhase::Started, 0.);
         wheel(cx, window, TouchPhase::Moved, -12.);
-        window
-            .update(cx, |_, window, cx| {
-                window.dispatch_event(
-                    PlatformInput::MouseMove(MouseMoveEvent {
-                        position: point(px(30.), px(30.)),
-                        pressed_button: None,
-                        modifiers: Default::default(),
-                    }),
-                    cx,
-                );
-            })
-            .unwrap();
-        assert!(!window.update(cx, |_, window, _| frozen(window)).unwrap());
+        move_to(cx, window, (30., 30.));
+        assert!(!is_frozen(cx, window));
+    }
+
+    #[crate::test]
+    fn drift_adding_up_past_the_slop_across_wheel_events_keeps_a_swipe_held(
+        cx: &mut TestAppContext,
+    ) {
+        let window = open(cx);
+        wheel(cx, window, TouchPhase::Started, 0.);
+        wheel(cx, window, TouchPhase::Moved, -12.);
+        // Sub-point moves and a jump of about ten points between packets,
+        // each packet sent where the pointer is: about 100 px in all, never
+        // the slop between two.
+        let mut position = (10., 10.);
+        for step in 0..10 {
+            position = (position.0 + 0.4, position.1 + 0.3);
+            move_to(cx, window, position);
+            position = (position.0 + 8., position.1 + 6.);
+            move_to(cx, window, position);
+            assert!(is_frozen(cx, window), "step {step}: moved to {position:?}");
+            wheel_at(cx, window, TouchPhase::Moved, -6., position);
+            assert!(held_after_a_pause(cx, window), "step {step}: wheel");
+        }
+    }
+
+    #[crate::test]
+    fn a_pointer_moved_past_the_slop_ends_a_swipe_held_until_it_rests(cx: &mut TestAppContext) {
+        let window = open(cx);
+        wheel(cx, window, TouchPhase::Started, 0.);
+        wheel(cx, window, TouchPhase::Moved, -12.);
+        move_to(cx, window, (40., 10.));
+        assert!(!is_frozen(cx, window), "moved 30 px");
+        move_to(cx, window, (12., 10.));
+        assert!(!is_frozen(cx, window), "came back");
+
+        // Packets that come while the pointer keeps moving leave hover live.
+        let mut x = 12.;
+        for step in 0..3 {
+            wheel_at(cx, window, TouchPhase::Moved, -6., (x, 10.));
+            assert!(!is_frozen(cx, window), "step {step}: wheel while moving");
+            x += 20.;
+            move_to(cx, window, (x, 10.));
+            assert!(!is_frozen(cx, window), "step {step}: moved");
+        }
+
+        // An interval in which the pointer drifts 10 px, within the slop: the packet
+        // after it holds hover still again, as do those after.
+        wheel_at(cx, window, TouchPhase::Moved, -6., (x, 10.));
+        assert!(
+            !is_frozen(cx, window),
+            "the pointer moved before this packet"
+        );
+        move_to(cx, window, (x + 8., 16.));
+        wheel_at(cx, window, TouchPhase::Moved, -6., (x + 8., 16.));
+        assert!(held_after_a_pause(cx, window), "rested through an interval");
+        wheel_at(cx, window, TouchPhase::Moved, -6., (x + 8., 16.));
+        assert!(held_after_a_pause(cx, window), "and still resting");
+    }
+
+    #[crate::test]
+    fn a_drag_within_the_slop_ends_a_held_swipe(cx: &mut TestAppContext) {
+        let window = open(cx);
+        wheel(cx, window, TouchPhase::Started, 0.);
+        wheel(cx, window, TouchPhase::Moved, -12.);
+        dispatch(
+            cx,
+            window,
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(11.), px(10.)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Default::default(),
+            }),
+        );
+        assert!(!is_frozen(cx, window), "a drag");
+
+        let window = open(cx);
+        wheel(cx, window, TouchPhase::Started, 0.);
+        wheel(cx, window, TouchPhase::Moved, -12.);
+        dispatch(
+            cx,
+            window,
+            PlatformInput::FileDrop(FileDropEvent::Pending {
+                position: point(px(11.), px(10.)),
+            }),
+        );
+        assert!(!is_frozen(cx, window), "files dragged over the window");
+    }
+
+    #[crate::test]
+    fn a_scroll_after_the_hold_lapsed_holds_hover_still_again(cx: &mut TestAppContext) {
+        let window = open(cx);
+        // A wheel, and a pointer moved while it held.
+        wheel(cx, window, TouchPhase::Moved, -40.);
+        move_to(cx, window, (30., 10.));
+        assert!(!is_frozen(cx, window), "moved");
+        assert!(!held_after_a_pause(cx, window), "lapsed");
+
+        // The pointer moved since the last wheel event, but that scroll is over.
+        wheel_at(cx, window, TouchPhase::Moved, -40., (30., 10.));
+        assert!(is_frozen(cx, window), "a new scroll");
     }
 }
