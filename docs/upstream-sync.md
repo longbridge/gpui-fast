@@ -325,9 +325,12 @@ No application-specific timeline policy belongs here.
   it is; `anchored` alone lays out as if unconstrained and describes how it
   is attached (`PopupFrame::anchored`, a `#[doc(hidden)]`
   `AnchoredPlacement`, exported next to `PopupFrame`), and moves to where
-  the platform put it. For that, `Anchored`'s placement fields and its
-  `Placement` enum are `pub(crate)`, and `Anchored::prepaint` calls
-  `fast::beyond_window::fit_anchored` and `placed` (one line each).
+  the platform put it; what it describes is where its content is laid out
+  (a child may sit away from its origin by insets of its own), so `placed`
+  takes the children's bounds along. For that, `Anchored`'s placement
+  fields and its `Placement` enum are `pub(crate)`, and
+  `Anchored::prepaint` calls `fast::beyond_window::fit_anchored` and
+  `placed` (one line each).
   `Window::simulate_popup_room` (test-support only) gives the test
   platform's window a host. It all lives in `fast::beyond_window`;
   `gpui_macos`'s host, in `fast::popup_host`, shows each popup on a child

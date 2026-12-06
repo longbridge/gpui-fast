@@ -86,7 +86,10 @@ pub struct AnchoredPlacement {
     pub target_anchor: Anchor,
     /// Its own point attached there.
     pub anchor: Anchor,
-    /// How far it is moved from there.
+    /// How far it is moved from there: its offset, and as far as its content
+    /// is laid out from the `anchored` element's own origin (a child with
+    /// insets of its own), so that the platform places [`Self::bounds`],
+    /// what is drawn, and a flip treats the move as it does an offset.
     pub offset: Point<Pixels>,
     /// Whether it slides along an edge it would cross (`snap_to_window*`)
     /// rather than switching to the other side.
@@ -95,7 +98,7 @@ pub struct AnchoredPlacement {
     /// the platform's last placement: the frame presented, less this, is
     /// where GPUI laid it out, which the platform places it from.
     pub shift: Point<Pixels>,
-    /// Where it laid itself out (before [`Self::shift`]): the box the
+    /// Where its content is laid out (before [`Self::shift`]): the box the
     /// platform places, the rest of the frame (shadows, room for motion)
     /// going along around it.
     pub bounds: Bounds<Pixels>,
@@ -348,10 +351,18 @@ fn placement(anchored: &Anchored, bounds: Bounds<Pixels>) -> AnchoredPlacement {
     }
 }
 
-/// Forwarded to by `Anchored::prepaint` once it placed itself: where the
-/// platform places popups, where it laid itself out is noted for the
-/// platform, and if the platform put it elsewhere, it moves there.
-pub(crate) fn placed(window: &mut Window, desired: &mut Bounds<Pixels>) {
+/// Forwarded to by `Anchored::prepaint` once it placed itself at `desired`,
+/// its children laid out at `children` and itself at `bounds` (children may
+/// sit away from its origin, by insets of their own): where the platform
+/// places popups, where its content is laid out is noted for the platform,
+/// its offset growing by as far, and if the platform put it elsewhere, it
+/// moves there.
+pub(crate) fn placed(
+    window: &mut Window,
+    desired: &mut Bounds<Pixels>,
+    children: Bounds<Pixels>,
+    bounds: Bounds<Pixels>,
+) {
     let band = bands::prepaint_band(window);
     if let Some(popup) = window.fast_popups.popup_mut(band)
         && popup.placed_by_platform
@@ -359,7 +370,9 @@ pub(crate) fn placed(window: &mut Window, desired: &mut Bounds<Pixels>) {
         if let Some(anchored) = &mut popup.anchored
             && anchored.bounds == Bounds::default()
         {
-            anchored.bounds = *desired;
+            let content = children.origin - bounds.origin;
+            anchored.bounds = Bounds::new(desired.origin + content, desired.size);
+            anchored.offset += content;
         }
         desired.origin += popup.shift;
     }

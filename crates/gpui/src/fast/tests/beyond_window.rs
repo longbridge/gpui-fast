@@ -1388,3 +1388,75 @@ fn a_layer_is_placed_in_the_screen_it_is_attached_on(cx: &mut TestAppContext) {
         assert!(areas.iter().all(|area| *area == Some(screen)));
     }
 }
+
+/// Where the platform places popups, an `anchored` element whose child sits
+/// away from its origin (by insets of its own, as a submenu beside its row)
+/// is described by where that child is: the platform places what is drawn.
+#[crate::test]
+fn where_the_platform_places_popups_a_childs_own_offset_is_described(cx: &mut TestAppContext) {
+    struct Offset;
+    impl Render for Offset {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                deferred(
+                    anchored().anchor(crate::Anchor::BottomLeft).child(
+                        div()
+                            .left(px(150.))
+                            .top(px(-4.))
+                            .w(px(60.))
+                            .h(px(40.))
+                            .bg(rgb(SUBMENU)),
+                    ),
+                )
+                .beyond_window(),
+            )
+        }
+    }
+    let window = cx.add_window(|window, _| {
+        place_popups(window);
+        Offset
+    });
+    let any: AnyWindowHandle = window.into();
+    cx.update_window(any, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+        let scale = window.scale_factor();
+        let color: Hsla = rgb(SUBMENU).into();
+        let drawn = window
+            .rendered_frame
+            .scene
+            .quads
+            .iter()
+            .find(|quad| quad.background.solid == color)
+            .map(|quad| {
+                let bounds = quad.bounds;
+                Bounds::new(
+                    point(px(bounds.origin.x.0 / scale), px(bounds.origin.y.0 / scale)),
+                    size(
+                        px(bounds.size.width.0 / scale),
+                        px(bounds.size.height.0 / scale),
+                    ),
+                )
+            })
+            .unwrap();
+        // Bottom left at its origin, (0, 0), then 150 right and 4 up.
+        assert_eq!(
+            drawn,
+            Bounds::new(point(px(150.), px(-44.)), size(px(60.), px(40.)))
+        );
+        let anchored = with_host(window, |host| {
+            host.shown.values().next().unwrap().0.anchored().copied()
+        })
+        .expect("described to the platform");
+        assert_eq!(anchored.bounds, drawn);
+        // Attached where `anchored` is, its child's insets an offset from
+        // there: placed unconstrained, the box lands where it is drawn, and
+        // a flip mirrors the offset, never attaching it past what it is
+        // attached to.
+        assert_eq!(anchored.target.origin, point(px(0.), px(0.)));
+        assert_eq!(anchored.offset, point(px(150.), px(-4.)));
+        assert_eq!(anchored.target_anchor, crate::Anchor::TopLeft);
+        assert_eq!(anchored.anchor, crate::Anchor::BottomLeft);
+    })
+    .unwrap();
+}

@@ -283,7 +283,7 @@ impl Element for Anchored {
             desired.origin.y = limits.origin.y + edges.top;
         }
 
-        crate::fast::beyond_window::placed(window, &mut desired);
+        crate::fast::beyond_window::placed(window, &mut desired, children_bounds, bounds);
         let offset = desired.origin - bounds.origin;
         let offset = point(offset.x.round(), offset.y.round());
 
