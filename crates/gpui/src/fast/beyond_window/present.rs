@@ -81,16 +81,13 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
         keep
     });
 
-    let room = if host.places_popups() {
-        Some(super::UNCONSTRAINED)
-    } else {
-        host.popup_room()
-    };
+    let places = host.places_popups();
     let mut stale_room = false;
     for (&band, ranges) in &drawn {
         let Some(&super::Popup {
             id,
             parent,
+            at,
             room: popup_room,
             anchored,
             shift,
@@ -98,6 +95,11 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
         }) = popups.popup(band)
         else {
             continue;
+        };
+        let room = if places {
+            Some(super::UNCONSTRAINED)
+        } else {
+            host.popup_room(at)
         };
         stale_room |= room != Some(popup_room);
         let operations = ranges.iter().map(Range::len).sum();
@@ -178,7 +180,7 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
             },
         );
     }
-    // The window moved, or its screen changed, since the popups were fitted:
+    // The window moved, or a screen changed, since the popups were fitted:
     // draw them again in the room there is now.
     if stale_room {
         window.refresh();

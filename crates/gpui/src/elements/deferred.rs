@@ -65,7 +65,7 @@ impl Element for Deferred {
         let child = self.child.take().unwrap();
         let element_offset = window.element_offset();
         window.defer_draw(child, element_offset, self.priority, None);
-        crate::fast::beyond_window::opt_in(window, self.fast_beyond_window);
+        crate::fast::beyond_window::opt_in(window, self.fast_beyond_window, _bounds.origin);
     }
 
     fn paint(

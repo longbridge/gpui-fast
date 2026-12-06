@@ -85,7 +85,7 @@ pub(crate) struct PopupKey {
 }
 
 impl PlatformPopupHost for WaylandWindow {
-    fn popup_room(&self) -> Option<Bounds<Pixels>> {
+    fn popup_room(&self, _: gpui::Point<Pixels>) -> Option<Bounds<Pixels>> {
         None
     }
 

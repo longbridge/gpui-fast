@@ -16,7 +16,7 @@ use crate::{
     canvas, deferred, div,
     fast::beyond_window::{
         bands::BAND_SHIFT,
-        test_host::{place_popups, simulate_placement, with_host},
+        test_host::{place_popups, set_screens, simulate_placement, with_host},
     },
     point, px, rgb, size,
 };
@@ -1258,5 +1258,133 @@ fn where_the_platform_places_popups_each_placement_starts_from_the_layout(cx: &m
         assert_eq!(shift, point(px(0.), px(-up)));
         // Its frame moved with it rather than growing over both places.
         assert!(bounds.size.height.as_f32() < height + 100.);
+    }
+}
+
+const LEFT: u32 = 0xaa0000;
+const RIGHT: u32 = 0x00aa00;
+const UNANCHORED: u32 = 0x0000aa;
+const BORDER: u32 = 0xaaaa00;
+
+/// The window's screen, where the window's centre is, ending at x 300, and
+/// a screen right of it.
+fn left_screen() -> Bounds<Pixels> {
+    Bounds::new(point(px(-500.), px(-500.)), size(px(800.), px(4000.)))
+}
+
+fn right_screen() -> Bounds<Pixels> {
+    Bounds::new(point(px(300.), px(-500.)), size(px(3000.), px(4000.)))
+}
+
+/// Four layers: two placed by `anchored` at a point on either side of x
+/// 300, one at x 300 opening to its left, all snapping into the area they
+/// may take, and one without `anchored` that sits at x 320 in the window,
+/// with a canvas each noting the area.
+struct Screens {
+    seen: Rc<RefCell<Vec<(u32, Option<Bounds<Pixels>>)>>>,
+}
+
+impl Render for Screens {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let content = |color: u32| {
+            let seen = self.seen.clone();
+            div().w(px(100.)).h(px(30.)).bg(rgb(color)).child(
+                canvas(
+                    move |_, window, _| {
+                        seen.borrow_mut().push((color, window.beyond_window_area()))
+                    },
+                    |_, _, _, _| {},
+                )
+                .size(px(1.)),
+            )
+        };
+        let attached = |x: f32, color: u32| {
+            deferred(
+                anchored()
+                    .position(point(px(x), px(10.)))
+                    .snap_to_window()
+                    .child(content(color)),
+            )
+            .beyond_window()
+        };
+        div()
+            .size_full()
+            .child(attached(250., LEFT))
+            .child(attached(320., RIGHT))
+            .child(
+                deferred(
+                    anchored()
+                        .position(point(px(300.), px(60.)))
+                        .anchor(crate::Anchor::TopRight)
+                        .snap_to_window()
+                        .child(content(BORDER)),
+                )
+                .beyond_window(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(320.))
+                    .top(px(100.))
+                    .child(deferred(content(UNANCHORED)).beyond_window()),
+            )
+    }
+}
+
+/// A window across two screens: a layer gets the screen it is attached on,
+/// not the window's.
+#[crate::test]
+fn a_layer_is_placed_in_the_screen_it_is_attached_on(cx: &mut TestAppContext) {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let window = cx.add_window({
+        let seen = seen.clone();
+        move |window, _| {
+            window.simulate_popup_room(Some(left_screen()));
+            set_screens(window, vec![right_screen()]);
+            Screens { seen }
+        }
+    });
+    let any: AnyWindowHandle = window.into();
+    cx.update_window(any, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+        // The rooms are the ones presenting asks for: nothing to draw again.
+        assert!(!window.invalidator.is_dirty());
+        let scale = window.scale_factor();
+        let left_of = |color: u32| {
+            let color: Hsla = rgb(color).into();
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .find(|quad| quad.background.solid == color)
+                .map(|quad| quad.bounds.origin.x.0 / scale)
+                .unwrap()
+        };
+        // Snapped to the right edge of the window's screen.
+        assert_eq!(left_of(LEFT), 200.);
+        // Where it is attached: the right screen has room for it.
+        assert_eq!(left_of(RIGHT), 320.);
+        assert_eq!(left_of(UNANCHORED), 320.);
+        // On the border, opening onto the left screen: placed there.
+        assert_eq!(left_of(BORDER), 200.);
+        assert_eq!(with_host(window, |host| host.shown.len()), 4);
+    })
+    .unwrap();
+    let seen = seen.borrow();
+    for (color, screen) in [
+        (LEFT, left_screen()),
+        (RIGHT, right_screen()),
+        (UNANCHORED, right_screen()),
+        (BORDER, left_screen()),
+    ] {
+        let areas: Vec<_> = seen
+            .iter()
+            .filter(|(seen, _)| *seen == color)
+            .map(|(_, area)| *area)
+            .collect();
+        assert!(!areas.is_empty());
+        assert!(areas.iter().all(|area| *area == Some(screen)));
     }
 }
