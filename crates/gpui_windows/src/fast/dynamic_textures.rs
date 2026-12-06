@@ -15,7 +15,9 @@
 //! same `DirectXDevices`, and a texture created for one window must be visible
 //! to whichever renderer draws it. The device is replaced when the renderer
 //! recovers from a lost device; textures are then recreated on their next
-//! upload instead of being handed a stale pointer.
+//! upload instead of being handed a stale pointer. While the platform is
+//! headless the backend holds no device at all, so the device and the driver
+//! can be released; the next renderer brings its device back.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -45,8 +47,9 @@ struct Entry {
 
 struct DirectXDynamicTextures {
     /// The device and immediate context of the renderer that installed this
-    /// backend. Replaced when that renderer recovers from a lost device.
-    gpu: RwLock<(ID3D11Device, ID3D11DeviceContext)>,
+    /// backend. Replaced when that renderer recovers from a lost device; `None`
+    /// while the platform is headless.
+    gpu: RwLock<Option<(ID3D11Device, ID3D11DeviceContext)>>,
     textures: Mutex<HashMap<u32, Entry>>,
 }
 
@@ -61,16 +64,40 @@ static PLATFORM: RwLock<Option<Arc<DirectXDynamicTextures>>> = RwLock::new(None)
 ///
 /// Called from the renderer's constructor. The first call wins: every renderer
 /// in the process shares one device, and textures must stay on the device that
-/// draws them.
+/// draws them. After [`release_device`] the next renderer's device is adopted.
 pub(crate) fn init(device: &ID3D11Device, device_context: &ID3D11DeviceContext) {
     let mut platform = PLATFORM.write();
-    if platform.is_none() {
-        let textures = Arc::new(DirectXDynamicTextures {
-            gpu: RwLock::new((device.clone(), device_context.clone())),
-            textures: Mutex::new(HashMap::new()),
-        });
-        set_dynamic_texture_platform(textures.clone());
-        *platform = Some(textures);
+    match platform.as_ref() {
+        Some(textures) => {
+            let mut gpu = textures.gpu.write();
+            if gpu.is_none() {
+                *gpu = Some((device.clone(), device_context.clone()));
+            }
+        }
+        None => {
+            let textures = Arc::new(DirectXDynamicTextures {
+                gpu: RwLock::new(Some((device.clone(), device_context.clone()))),
+                textures: Mutex::new(HashMap::new()),
+            });
+            set_dynamic_texture_platform(textures.clone());
+            *platform = Some(textures);
+        }
+    }
+}
+
+/// Lets go of the device when the platform goes headless, so the last
+/// reference to it can drop with the platform's own.
+///
+/// Every texture keeps its size and loses its GPU objects, as after a lost
+/// device; the first renderer created afterwards supplies the device that
+/// [`init`] adopts, and the next upload rebuilds each texture on it.
+pub(crate) fn release_device() {
+    let Some(platform) = PLATFORM.read().clone() else {
+        return;
+    };
+    *platform.gpu.write() = None;
+    for entry in platform.textures.lock().values_mut() {
+        entry.gpu = None;
     }
 }
 
@@ -82,7 +109,7 @@ pub(crate) fn handle_device_lost(device: &ID3D11Device, device_context: &ID3D11D
     let Some(platform) = PLATFORM.read().clone() else {
         return;
     };
-    *platform.gpu.write() = (device.clone(), device_context.clone());
+    *platform.gpu.write() = Some((device.clone(), device_context.clone()));
     for entry in platform.textures.lock().values_mut() {
         entry.gpu = None;
     }
@@ -97,6 +124,15 @@ pub(crate) fn view(id: AtlasTextureId) -> Option<[Option<ID3D11ShaderResourceVie
     Some([Some(view.clone())])
 }
 
+impl DirectXDynamicTextures {
+    fn device(&self) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+        self.gpu
+            .read()
+            .clone()
+            .context("no DirectX device while the platform is headless")
+    }
+}
+
 impl DynamicTexturePlatform for DirectXDynamicTextures {
     fn create_texture(
         &self,
@@ -104,7 +140,7 @@ impl DynamicTexturePlatform for DirectXDynamicTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<()> {
-        let (device, device_context) = self.gpu.read().clone();
+        let (device, device_context) = self.device()?;
         let texture = create_texture_2d(&device, size)?;
         let bounds = Bounds {
             origin: gpui::point(DevicePixels(0), DevicePixels(0)),
@@ -129,7 +165,7 @@ impl DynamicTexturePlatform for DirectXDynamicTextures {
         bytes: &[u8],
     ) -> Result<()> {
         let index = id.atlas_texture_id().index;
-        let (device, device_context) = self.gpu.read().clone();
+        let (device, device_context) = self.device()?;
         let mut textures = self.textures.lock();
         let entry = textures
             .get_mut(&index)

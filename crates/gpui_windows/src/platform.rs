@@ -420,6 +420,8 @@ impl WindowsPlatform {
             crate::fast::frame_schedule::stop_vsync(stop, &self.inner.state.draw_coordinator);
         }
         self.inner.state.directx_devices.borrow_mut().take();
+        // Otherwise the dynamic texture backend keeps the device and its driver alive.
+        crate::fast::dynamic_textures::release_device();
     }
 
     fn begin_vsync_thread(&self) {
