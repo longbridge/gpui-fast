@@ -937,12 +937,7 @@ impl Harness {
         };
         let mut params = scene_globals(&viewport, false);
         params.depth_scale = depth_scale;
-        let global_buffer = self
-            .globals
-            .global_params_buffer
-            .as_ref()
-            .context("global params buffer missing")?;
-        crate::fast::globals::write_globals(&self.frame, &self.context, global_buffer, &[params])?;
+        crate::fast::globals::write_globals(&self.globals, &self.context, &[params])?;
         let context = &self.context;
         unsafe {
             context.ClearRenderTargetView(
