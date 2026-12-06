@@ -330,26 +330,56 @@ fn paint_children_of_layers(
     id: Option<&GlobalElementId>,
     f: impl FnOnce(&mut Window, &mut App),
 ) {
-    let prepainted = match id {
-        Some(id) if !window.fast_layers.layers.is_empty() => window
-            .fast_layers
-            .layers
-            .get_mut(id)
-            .and_then(|layer| layer.prepainted.take()),
-        _ => None,
-    };
+    // Ordinary child paint recurses through here: keep it to a lookup, and
+    // a layer's prepainted state off this frame.
+    match id {
+        Some(id)
+            if window
+                .fast_layers
+                .layers
+                .get(id)
+                .is_some_and(|layer| layer.prepainted.is_some()) =>
+        {
+            paint_prepainted_children(window, cx, id, f)
+        }
+        _ => f(window, cx),
+    }
+}
+
+#[inline(never)]
+fn paint_prepainted_children(
+    window: &mut Window,
+    cx: &mut App,
+    id: &GlobalElementId,
+    f: impl FnOnce(&mut Window, &mut App),
+) {
+    let prepainted = window
+        .fast_layers
+        .layers
+        .get_mut(id)
+        .and_then(|layer| layer.prepainted.take());
     match prepainted {
         None => f(window, cx),
-        Some(Prepainted::Repaint(painting)) => match bake_background(window) {
-            Some(background) => repaint(window, cx, painting, background, f),
-            None => paint_unbaked(window, cx, painting, f),
-        },
+        Some(Prepainted::Repaint(painting)) => repaint_children(window, cx, painting, f),
         Some(Prepainted::Composite { scroll_offset, .. }) => {
-            if let Some(id) = id {
-                crate::fast::layers::reuse::carry_paint(window, id);
-                composite(window, id, scroll_offset);
-            }
+            crate::fast::layers::reuse::carry_paint(window, id);
+            composite(window, id, scroll_offset);
         }
+    }
+}
+
+// Only a layer that repaints needs this frame: keep it out of the paint of
+// one that composites.
+#[inline(never)]
+fn repaint_children(
+    window: &mut Window,
+    cx: &mut App,
+    painting: Painting,
+    f: impl FnOnce(&mut Window, &mut App),
+) {
+    match bake_background(window) {
+        Some(background) => repaint(window, cx, painting, background, f),
+        None => paint_unbaked(window, cx, painting, f),
     }
 }
 
