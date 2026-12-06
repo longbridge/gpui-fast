@@ -420,6 +420,7 @@ impl WindowsPlatform {
             crate::fast::frame_schedule::stop_vsync(stop, &self.inner.state.draw_coordinator);
         }
         self.inner.state.directx_devices.borrow_mut().take();
+        crate::fast::dynamic_textures::release_device();
     }
 
     fn begin_vsync_thread(&self) {
