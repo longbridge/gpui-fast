@@ -507,12 +507,18 @@ pub(crate) fn begin_frame(window: &mut Window) {
     if popups.by_key.is_empty() {
         return;
     }
-    // Where the platform placed the popups it places since last frame.
+    // Where the platform placed the popups it places since last frame. Only
+    // what `anchored` placed (last frame) follows: the platform places any
+    // other popup where it is laid out, short of rounding it to its
+    // coordinates, and following that would move its frame off whole device
+    // pixels, and so what the platform is asked, every time.
     if let Some(host) = window.platform_window.popup_host()
         && host.places_popups()
     {
         for popup in window.fast_popups.popups.iter_mut().flatten() {
-            if let Some((laid_out, placed)) = host.take_popup_placement(popup.id) {
+            if let Some((laid_out, placed)) = host.take_popup_placement(popup.id)
+                && popup.anchored.is_some()
+            {
                 popup.shift = placed.origin - laid_out.origin;
             }
         }

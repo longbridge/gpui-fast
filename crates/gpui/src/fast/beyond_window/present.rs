@@ -122,7 +122,10 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
             continue;
         };
         // The frame it had, moved along with its content when the platform
-        // placed it elsewhere since: it grows from there, not over both.
+        // placed it elsewhere since: it grows from there, not over both. It
+        // stays on whole device pixels (a move need not be whole ones at a
+        // fractional scale), or its content would be copied at a sub-pixel
+        // offset.
         let previous = popups
             .shown
             .0
@@ -130,6 +133,7 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
             .filter(|shown| shown.scale == scale)
             .map(|shown| {
                 let moved = (shift - shown.shift).scale(scale);
+                let moved = point(moved.x.round(), moved.y.round());
                 Bounds::new(shown.frame.origin + moved, shown.frame.size)
             });
         let frame = frame(
