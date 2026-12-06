@@ -53,14 +53,13 @@ use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{
         ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-        PtInRect, ScreenToClient,
     },
     UI::{
         Input::KeyboardAndMouse::{GetCapture, ReleaseCapture},
         WindowsAndMessaging::{
-            DestroyWindow, GetClientRect, GetCursorPos, HWND_TOP, IsIconic, IsWindowVisible,
-            SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-            SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WindowFromPoint,
+            DestroyWindow, GetCursorPos, HWND_TOP, IsIconic, IsWindowVisible, SET_WINDOW_POS_FLAGS,
+            SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WindowFromPoint,
         },
     },
 };
@@ -206,7 +205,11 @@ impl PlatformPopupHost for WindowsWindow {
         // later turn, as this runs while the window draws.
         self.0
             .executor
-            .spawn(async move { pointer_left(window, hidden) })
+            .spawn(async move {
+                let mut at = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut at) };
+                pointer_left(window, hidden, at)
+            })
             .detach();
     }
 }
@@ -455,7 +458,7 @@ pub(crate) fn mouse_left(inner: &WindowsWindowInner) -> Option<()> {
     let Some(window) = hwnd_of_inner(inner) else {
         return Some(());
     };
-    if popup_under_pointer(window).is_some() {
+    if popup_at(window, crate::fast::pointer_exit::message_point()).is_some() {
         inner.state.hovered.set(false);
         return None;
     }
@@ -469,12 +472,10 @@ pub(crate) fn destroyed(window: HWND) {
     drop(host);
 }
 
-/// The input window of a popup of `window` under the pointer, if one is:
+/// The input window of a popup of `window` at screen point `at`, if one is:
 /// only there, over what can be hit, is a popup found.
-fn popup_under_pointer(window: HWND) -> Option<HWND> {
-    let mut cursor = POINT::default();
-    unsafe { GetCursorPos(&mut cursor) }.ok()?;
-    let under = unsafe { WindowFromPoint(cursor) };
+pub(crate) fn popup_at(window: HWND, at: POINT) -> Option<HWND> {
+    let under = unsafe { WindowFromPoint(at) };
     HOSTS.with_borrow(|hosts| {
         hosts
             .get(&(window.0 as isize))?
@@ -498,10 +499,11 @@ fn pointer_entered(window: HWND, popup: HWND) -> bool {
     })
 }
 
-/// The pointer left input window `popup` (what can be hit in it), or it
-/// hid: unless the pointer went to another of the window's popups or to the
-/// window, the window is no longer hovered.
-fn pointer_left(window: HWND, popup: HWND) {
+/// The pointer left input window `popup` (what can be hit in it) for screen
+/// point `at`, or it hid: unless the pointer went to another of the window's
+/// popups or to the window (its title bar and borders included), the window
+/// is no longer hovered.
+fn pointer_left(window: HWND, popup: HWND, at: POINT) {
     let was_in = HOSTS.with_borrow_mut(|hosts| {
         let host = hosts.get_mut(&(window.0 as isize))?;
         if host.pointer_in != Some(popup.0 as isize) {
@@ -509,27 +511,15 @@ fn pointer_left(window: HWND, popup: HWND) {
         }
         host.pointer_in.take()
     });
-    if was_in.is_none() || popup_under_pointer(window).is_some() || pointer_on_client(window) {
+    if was_in.is_none()
+        || popup_at(window, at).is_some()
+        || unsafe { WindowFromPoint(at) } == window
+    {
         return;
     }
     log::debug!("popup {:?}: the pointer left it, and the window", popup.0);
     if let Some(inner) = window_from_hwnd(window) {
         panel::set_hovered(&inner, false);
-        panel::exited(&inner, window);
-    }
-}
-
-/// Whether the pointer is over `window`'s client area, with nothing above.
-fn pointer_on_client(window: HWND) -> bool {
-    let mut cursor = POINT::default();
-    if unsafe { GetCursorPos(&mut cursor) }.is_err() || unsafe { WindowFromPoint(cursor) } != window
-    {
-        return false;
-    }
-    let mut client = RECT::default();
-    unsafe {
-        let _ = ScreenToClient(window, &mut cursor);
-        let _ = GetClientRect(window, &mut client);
-        PtInRect(&client, cursor).as_bool()
+        panel::exited(&inner, window, at);
     }
 }

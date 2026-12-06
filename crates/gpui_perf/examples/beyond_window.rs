@@ -55,6 +55,9 @@
 extern crate gpui_fast as gpui;
 extern crate gpui_platform_fast as gpui_platform;
 
+#[path = "example_support/stderr_log.rs"]
+mod stderr_log;
+
 use gpui::{
     Anchor, AnyElement, App, Bounds, Context, Element, ElementId, Entity, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, MouseButton, MouseDownEvent, Pixels, Render, Role, ScrollHandle,
@@ -66,6 +69,7 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+use stderr_log::{install_log, time_of_day};
 
 const ROWS: usize = 30;
 const ROW_HEIGHT: f32 = 24.;
@@ -77,61 +81,8 @@ const SUBMENU: [&str; 3] = ["Copy", "Share", "Export"];
 const WARMUP_FRAMES: usize = 60;
 const MEASURED_FRAMES: usize = 300;
 
-/// The logger `RUST_LOG` asks for, if it does.
-struct StderrLog {
-    target: String,
-}
-
-impl log::Log for StderrLog {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.target().starts_with(&self.target)
-    }
-
-    fn log(&self, record: &log::Record) {
-        if self.enabled(record.metadata()) {
-            eprintln!(
-                "{} [{} {}] {}",
-                time_of_day(),
-                record.level(),
-                record.target(),
-                record.args()
-            );
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-fn install_log() {
-    let Ok(filter) = std::env::var("RUST_LOG") else {
-        return;
-    };
-    let (target, level) = filter.rsplit_once('=').unwrap_or(("", &filter));
-    let Ok(level) = level.parse::<log::LevelFilter>() else {
-        return;
-    };
-    let target = target.to_string();
-    if log::set_boxed_logger(Box::new(StderrLog { target })).is_ok() {
-        log::set_max_level(level);
-    }
-}
-
 fn log(message: impl AsRef<str>) {
     eprintln!("{} [beyond_window] {}", time_of_day(), message.as_ref());
-}
-
-/// The UTC time of day, `HH:MM:SS.mmm`, to line logs up with other tools'.
-fn time_of_day() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let (seconds, millis) = (now.as_secs() % 86_400, now.subsec_millis());
-    format!(
-        "{:02}:{:02}:{:02}.{millis:03}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    )
 }
 
 fn has_flag(flag: &str) -> bool {

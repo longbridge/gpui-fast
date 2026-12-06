@@ -49,6 +49,10 @@ required-features = ["fast"]
 name = "beyond_window"
 required-features = ["fast"]
 
+[[example]]
+name = "window_exit"
+required-features = ["fast"]
+
 [[test]]
 name = "windows_manifest_coexistence"
 required-features = ["fast", "upstream"]
