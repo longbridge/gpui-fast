@@ -4,7 +4,7 @@
 
 use collections::FxHashMap;
 
-use crate::{Bounds, Pixels, Scene, TestWindow, Window};
+use crate::{Bounds, Pixels, Point, Scene, TestWindow, Window};
 
 use super::{PlatformPopupHost, PopupFrame};
 
@@ -12,6 +12,9 @@ use super::{PlatformPopupHost, PopupFrame};
 #[derive(Default)]
 pub(crate) struct TestPopupHost {
     room: Option<Bounds<Pixels>>,
+    /// The visible areas of further screens, in window coordinates: a popup
+    /// attached in one of them gets it instead of `room`.
+    pub(crate) screens: Vec<Bounds<Pixels>>,
     /// The popups shown, by id, with how many operations each last drew.
     pub(crate) shown: FxHashMap<u64, (PopupFrame, usize)>,
     /// How many times a popup was presented, and hidden.
@@ -32,6 +35,16 @@ pub(crate) fn host(window: &TestWindow) -> Option<&dyn PlatformPopupHost> {
 pub(crate) fn set_room(window: &mut Window, room: Option<Bounds<Pixels>>) {
     if let Some(test_window) = window.platform_window.as_test() {
         test_window.0.lock().fast_popup_host.room = room;
+    }
+}
+
+/// Gives the test platform's host of `window` further screens, whose
+/// visible areas are `screens` (window coordinates); the room it was given
+/// is the window's screen.
+#[cfg(test)]
+pub(crate) fn set_screens(window: &mut Window, screens: Vec<Bounds<Pixels>>) {
+    if let Some(test_window) = window.platform_window.as_test() {
+        test_window.0.lock().fast_popup_host.screens = screens;
     }
 }
 
@@ -74,8 +87,14 @@ pub(crate) fn with_host<R>(window: &mut Window, f: impl FnOnce(&TestPopupHost) -
 }
 
 impl PlatformPopupHost for TestWindow {
-    fn popup_room(&self) -> Option<Bounds<Pixels>> {
-        self.0.lock().fast_popup_host.room
+    fn popup_room(&self, at: Point<Pixels>) -> Option<Bounds<Pixels>> {
+        let state = self.0.lock();
+        let host = &state.fast_popup_host;
+        host.screens
+            .iter()
+            .find(|screen| screen.contains(&at))
+            .copied()
+            .or(host.room)
     }
 
     fn present_popup(&self, popup: &PopupFrame, scene: &Scene) {

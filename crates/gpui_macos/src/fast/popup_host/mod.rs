@@ -13,16 +13,22 @@
 //! window coordinates ([`input`]); elsewhere on it the panel lets the
 //! pointer through to whatever is below.
 //!
+//! A popup's room is the visible frame of the screen containing the point
+//! it is attached at, else of the window's screen ([`room`]); with displays
+//! having separate Spaces, always the window's screen, the only one that
+//! shows it.
+//!
 //! A window keeps up to [`POOL_SIZE`] hidden panels for its next popups.
 //! Its panels close with it, and hide while it is miniaturized or not
 //! visible.
 
 mod input;
+mod room;
 
 use std::{cell::RefCell, ptr, rc::Rc, sync::OnceLock};
 
 use collections::FxHashMap;
-use gpui::{Bounds, DevicePixels, ForegroundExecutor, Pixels, PopupFrame, Scene, Size};
+use gpui::{Bounds, DevicePixels, ForegroundExecutor, Pixels, Point, PopupFrame, Scene, Size};
 use objc2::{
     class, msg_send,
     rc::Retained,
@@ -34,9 +40,7 @@ use objc2_foundation::{NSInteger, NSPoint, NSRect, NSSize, NSUInteger};
 use parking_lot::Mutex;
 
 use crate::{
-    fast::anchored_popup::{
-        Observer, observe, parent_rect_in_screen, placement::popup_area, screen_areas, to_cocoa,
-    },
+    fast::anchored_popup::{Observer, observe, parent_rect_in_screen, screen_areas, to_cocoa},
     renderer,
     window::{MacWindow, MacWindowState, get_window_state},
 };
@@ -50,10 +54,11 @@ thread_local! {
     /// The popups of each window showing or having shown any, by its
     /// `NSWindow`.
     static HOSTS: RefCell<FxHashMap<usize, Host>> = RefCell::default();
-    /// Each window's room for popups as last asked of AppKit, until the
-    /// window moves, resizes or changes screen, or the screens change. Kept
-    /// apart from [`HOSTS`], as AppKit tells of those changes at any time.
-    static ROOMS: RefCell<FxHashMap<usize, Option<Bounds<Pixels>>>> = RefCell::default();
+    /// The screens as each window's popups see them, as last asked of
+    /// AppKit, until the window moves, resizes or changes screen, or the
+    /// screens change. Kept apart from [`HOSTS`], as AppKit tells of those
+    /// changes at any time.
+    static SCREENS: RefCell<FxHashMap<usize, room::Screens>> = RefCell::default();
 }
 
 /// What one window shows beyond itself.
@@ -98,17 +103,21 @@ struct Panel {
 }
 
 impl gpui::PlatformPopupHost for MacWindow {
-    fn popup_room(&self) -> Option<Bounds<Pixels>> {
+    fn popup_room(&self, at: Point<Pixels>) -> Option<Bounds<Pixels>> {
         let (parent, executor) = {
             let state = self.0.lock();
             (state.native_window, state.foreground_executor.clone())
         };
-        if let Some(room) = ROOMS.with_borrow(|rooms| rooms.get(&(parent as usize)).copied()) {
+        let key = parent as usize;
+        if let Some(room) =
+            SCREENS.with_borrow(|screens| screens.get(&key).map(|screens| screens.room_at(at)))
+        {
             return room;
         }
         ensure_host(parent, executor);
-        let room = unsafe { room_now(parent) };
-        ROOMS.with_borrow_mut(|rooms| rooms.insert(parent as usize, room));
+        let screens = unsafe { screens_now(parent) };
+        let room = screens.room_at(at);
+        SCREENS.with_borrow_mut(|all| all.insert(key, screens));
         room
     }
 
@@ -219,18 +228,18 @@ impl gpui::PlatformPopupHost for MacWindow {
     }
 }
 
-/// Window `parent`'s room for popups, the visible area of its screen, in its
-/// view's coordinates.
-unsafe fn room_now(parent: *mut AnyObject) -> Option<Bounds<Pixels>> {
+/// The screens as window `parent`'s popups see them now.
+unsafe fn screens_now(parent: *mut AnyObject) -> room::Screens {
     unsafe {
         let view_origin = parent_rect_in_screen(parent, Bounds::default()).origin;
-        let (screens, shown_on) = screen_areas(parent);
-        let area = popup_area(
-            &screens,
+        let (areas, shown_on) = screen_areas(parent);
+        let separate_spaces: Bool = msg_send![class!(NSScreen), screensHaveSeparateSpaces];
+        room::Screens {
+            areas,
             shown_on,
-            Bounds::new(view_origin, Size::default()),
-        )?;
-        Some(Bounds::new(area.origin - view_origin, area.size))
+            separate_spaces: separate_spaces.as_bool(),
+            view_origin,
+        }
     }
 }
 
@@ -310,7 +319,7 @@ unsafe fn new_host(parent: *mut AnyObject, executor: ForegroundExecutor) -> Host
             observers.push(observe(name, parent, visibility_changed.clone()));
         }
         let forget_room = move || {
-            ROOMS.with_borrow_mut(|rooms| rooms.remove(&parent_key));
+            SCREENS.with_borrow_mut(|screens| screens.remove(&parent_key));
         };
         for name in [
             "NSWindowDidMoveNotification",
@@ -343,7 +352,7 @@ unsafe fn new_host(parent: *mut AnyObject, executor: ForegroundExecutor) -> Host
 /// there to take them off; the rest, its observers among them, on a later
 /// turn, out of the notification that runs this.
 fn parent_closing(parent: usize) {
-    ROOMS.with_borrow_mut(|rooms| rooms.remove(&parent));
+    SCREENS.with_borrow_mut(|screens| screens.remove(&parent));
     let Some(mut host) = HOSTS.with_borrow_mut(|hosts| hosts.remove(&parent)) else {
         return;
     };

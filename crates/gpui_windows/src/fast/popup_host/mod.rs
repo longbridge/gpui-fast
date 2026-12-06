@@ -26,9 +26,10 @@
 //! popup opened from another (a submenu) shows and takes the pointer above
 //! that one where they overlap.
 //!
-//! The room popups get is the work area of the window's monitor
-//! (`MonitorFromWindow`, `rcWork`). A window drawn without DirectComposition
-//! has none, and its popups stay in it.
+//! The room a popup gets is the work area (`rcWork`) of the monitor
+//! containing the point it is attached at, else of the window's monitor
+//! (`MonitorFromWindow`). A window drawn without DirectComposition has none,
+//! and its popups stay in it.
 //!
 //! A press GPUI cannot see — on another application, or anything else that
 //! takes the activation from the window — reaches the popups as
@@ -39,6 +40,7 @@
 //! popup's windows are left out of the control and content views ([`uia`]).
 
 mod panel;
+mod room;
 mod surface;
 mod uia;
 
@@ -46,14 +48,12 @@ use std::{cell::RefCell, rc::Rc};
 
 use anyhow::{Context as _, Result};
 use collections::FxHashMap;
-use gpui::{Bounds, Pixels, PlatformPopupHost, PopupFrame, Scene, point, px, size};
+use gpui::{Bounds, Pixels, PlatformPopupHost, Point, PopupFrame, Scene, point, px, size};
 use gpui_util::ResultExt;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::{
-        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    },
+    Graphics::Gdi::ClientToScreen,
     UI::{
         Input::KeyboardAndMouse::{GetCapture, ReleaseCapture},
         WindowsAndMessaging::{
@@ -145,7 +145,7 @@ fn client_origin(hwnd: HWND) -> POINT {
 }
 
 impl PlatformPopupHost for WindowsWindow {
-    fn popup_room(&self) -> Option<Bounds<Pixels>> {
+    fn popup_room(&self, at: Point<Pixels>) -> Option<Bounds<Pixels>> {
         let hwnd = hwnd_of(self)?;
         let composes = self
             .0
@@ -159,7 +159,7 @@ impl PlatformPopupHost for WindowsWindow {
         HOSTS.with_borrow_mut(|hosts| {
             hosts.entry(hwnd.0 as isize).or_default().inner = Rc::as_ptr(&self.0) as usize;
         });
-        room(hwnd, self.0.state.scale_factor.get())
+        room(hwnd, self.0.state.scale_factor.get(), at)
     }
 
     fn present_popup(&self, popup: &PopupFrame, scene: &Scene) {
@@ -214,33 +214,32 @@ impl PlatformPopupHost for WindowsWindow {
     }
 }
 
-/// The work area of `window`'s monitor, in its client area's logical pixels.
-fn room(window: HWND, scale: f32) -> Option<Bounds<Pixels>> {
+/// The room of a popup attached at `at` (`window`'s client area's logical
+/// pixels), in the same coordinates: the work area of the monitor
+/// containing `at`, else of `window`'s monitor.
+fn room(window: HWND, scale: f32, at: Point<Pixels>) -> Option<Bounds<Pixels>> {
     unsafe {
         if IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() {
             return None;
         }
-        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return None;
-        }
-        let origin = client_origin(window);
-        let work = info.rcWork;
-        Some(Bounds::new(
-            point(
-                px((work.left - origin.x) as f32 / scale),
-                px((work.top - origin.y) as f32 / scale),
-            ),
-            size(
-                px((work.right - work.left) as f32 / scale),
-                px((work.bottom - work.top) as f32 / scale),
-            ),
-        ))
     }
+    let origin = client_origin(window);
+    let (monitors, window_monitor) = room::monitors(window);
+    let at = POINT {
+        x: origin.x + (at.x.as_f32() * scale).round() as i32,
+        y: origin.y + (at.y.as_f32() * scale).round() as i32,
+    };
+    let work = room::room_at(&monitors, window_monitor, at)?;
+    Some(Bounds::new(
+        point(
+            px((work.left - origin.x) as f32 / scale),
+            px((work.top - origin.y) as f32 / scale),
+        ),
+        size(
+            px((work.right - work.left) as f32 / scale),
+            px((work.bottom - work.top) as f32 / scale),
+        ),
+    ))
 }
 
 fn present(window: &WindowsWindow, hwnd: HWND, popup: &PopupFrame, scene: &Scene) -> Result<()> {

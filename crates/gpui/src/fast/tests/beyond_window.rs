@@ -16,7 +16,7 @@ use crate::{
     canvas, deferred, div,
     fast::beyond_window::{
         bands::BAND_SHIFT,
-        test_host::{place_popups, simulate_placement, with_host},
+        test_host::{place_popups, set_screens, simulate_placement, with_host},
     },
     point, px, rgb, size,
 };
@@ -1258,5 +1258,344 @@ fn where_the_platform_places_popups_each_placement_starts_from_the_layout(cx: &m
         assert_eq!(shift, point(px(0.), px(-up)));
         // Its frame moved with it rather than growing over both places.
         assert!(bounds.size.height.as_f32() < height + 100.);
+    }
+}
+
+const LEFT: u32 = 0xaa0000;
+const RIGHT: u32 = 0x00aa00;
+const UNANCHORED: u32 = 0x0000aa;
+const BORDER: u32 = 0xaaaa00;
+
+/// The window's screen, where the window's centre is, ending at x 300, and
+/// a screen right of it.
+fn left_screen() -> Bounds<Pixels> {
+    Bounds::new(point(px(-500.), px(-500.)), size(px(800.), px(4000.)))
+}
+
+fn right_screen() -> Bounds<Pixels> {
+    Bounds::new(point(px(300.), px(-500.)), size(px(3000.), px(4000.)))
+}
+
+/// Four layers: two placed by `anchored` at a point on either side of x
+/// 300, one at x 300 opening to its left, all snapping into the area they
+/// may take, and one without `anchored` that sits at x 320 in the window,
+/// with a canvas each noting the area.
+struct Screens {
+    seen: Rc<RefCell<Vec<(u32, Option<Bounds<Pixels>>)>>>,
+}
+
+impl Render for Screens {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let content = |color: u32| {
+            let seen = self.seen.clone();
+            div().w(px(100.)).h(px(30.)).bg(rgb(color)).child(
+                canvas(
+                    move |_, window, _| {
+                        seen.borrow_mut().push((color, window.beyond_window_area()))
+                    },
+                    |_, _, _, _| {},
+                )
+                .size(px(1.)),
+            )
+        };
+        let attached = |x: f32, color: u32| {
+            deferred(
+                anchored()
+                    .position(point(px(x), px(10.)))
+                    .snap_to_window()
+                    .child(content(color)),
+            )
+            .beyond_window()
+        };
+        div()
+            .size_full()
+            .child(attached(250., LEFT))
+            .child(attached(320., RIGHT))
+            .child(
+                deferred(
+                    anchored()
+                        .position(point(px(300.), px(60.)))
+                        .anchor(crate::Anchor::TopRight)
+                        .snap_to_window()
+                        .child(content(BORDER)),
+                )
+                .beyond_window(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(320.))
+                    .top(px(100.))
+                    .child(deferred(content(UNANCHORED)).beyond_window()),
+            )
+    }
+}
+
+/// A window across two screens: a layer gets the screen it is attached on,
+/// not the window's.
+#[crate::test]
+fn a_layer_is_placed_in_the_screen_it_is_attached_on(cx: &mut TestAppContext) {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let window = cx.add_window({
+        let seen = seen.clone();
+        move |window, _| {
+            window.simulate_popup_room(Some(left_screen()));
+            set_screens(window, vec![right_screen()]);
+            Screens { seen }
+        }
+    });
+    let any: AnyWindowHandle = window.into();
+    cx.update_window(any, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+        // The rooms are the ones presenting asks for: nothing to draw again.
+        assert!(!window.invalidator.is_dirty());
+        let scale = window.scale_factor();
+        let left_of = |color: u32| {
+            let color: Hsla = rgb(color).into();
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .find(|quad| quad.background.solid == color)
+                .map(|quad| quad.bounds.origin.x.0 / scale)
+                .unwrap()
+        };
+        // Snapped to the right edge of the window's screen.
+        assert_eq!(left_of(LEFT), 200.);
+        // Where it is attached: the right screen has room for it.
+        assert_eq!(left_of(RIGHT), 320.);
+        assert_eq!(left_of(UNANCHORED), 320.);
+        // On the border, opening onto the left screen: placed there.
+        assert_eq!(left_of(BORDER), 200.);
+        assert_eq!(with_host(window, |host| host.shown.len()), 4);
+    })
+    .unwrap();
+    let seen = seen.borrow();
+    for (color, screen) in [
+        (LEFT, left_screen()),
+        (RIGHT, right_screen()),
+        (UNANCHORED, right_screen()),
+        (BORDER, left_screen()),
+    ] {
+        let areas: Vec<_> = seen
+            .iter()
+            .filter(|(seen, _)| *seen == color)
+            .map(|(_, area)| *area)
+            .collect();
+        assert!(!areas.is_empty());
+        assert!(areas.iter().all(|area| *area == Some(screen)));
+    }
+}
+
+/// Where the platform places popups, an `anchored` element whose child sits
+/// away from its origin (by insets of its own, as a submenu beside its row)
+/// is described by where that child is: the platform places what is drawn.
+#[crate::test]
+fn where_the_platform_places_popups_a_childs_own_offset_is_described(cx: &mut TestAppContext) {
+    struct Offset;
+    impl Render for Offset {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                deferred(
+                    anchored().anchor(crate::Anchor::BottomLeft).child(
+                        div()
+                            .left(px(150.))
+                            .top(px(-4.))
+                            .w(px(60.))
+                            .h(px(40.))
+                            .bg(rgb(SUBMENU)),
+                    ),
+                )
+                .beyond_window(),
+            )
+        }
+    }
+    let window = cx.add_window(|window, _| {
+        place_popups(window);
+        Offset
+    });
+    let any: AnyWindowHandle = window.into();
+    cx.update_window(any, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+        let scale = window.scale_factor();
+        let color: Hsla = rgb(SUBMENU).into();
+        let drawn = window
+            .rendered_frame
+            .scene
+            .quads
+            .iter()
+            .find(|quad| quad.background.solid == color)
+            .map(|quad| {
+                let bounds = quad.bounds;
+                Bounds::new(
+                    point(px(bounds.origin.x.0 / scale), px(bounds.origin.y.0 / scale)),
+                    size(
+                        px(bounds.size.width.0 / scale),
+                        px(bounds.size.height.0 / scale),
+                    ),
+                )
+            })
+            .unwrap();
+        // Bottom left at its origin, (0, 0), then 150 right and 4 up.
+        assert_eq!(
+            drawn,
+            Bounds::new(point(px(150.), px(-44.)), size(px(60.), px(40.)))
+        );
+        let anchored = with_host(window, |host| {
+            host.shown.values().next().unwrap().0.anchored().copied()
+        })
+        .expect("described to the platform");
+        assert_eq!(anchored.bounds, drawn);
+        // Attached where `anchored` is, its child's insets an offset from
+        // there: placed unconstrained, the box lands where it is drawn, and
+        // a flip mirrors the offset, never attaching it past what it is
+        // attached to.
+        assert_eq!(anchored.target.origin, point(px(0.), px(0.)));
+        assert_eq!(anchored.offset, point(px(150.), px(-4.)));
+        assert_eq!(anchored.target_anchor, crate::Anchor::TopLeft);
+        assert_eq!(anchored.anchor, crate::Anchor::BottomLeft);
+    })
+    .unwrap();
+}
+
+/// Where the platform places popups, one not placed by `anchored` is placed
+/// where it is laid out, which the platform may round (at a fractional scale,
+/// a layout off whole logical pixels): its content does not follow, and
+/// neither does its frame, so what the platform is asked stays the same.
+#[crate::test]
+fn where_the_platform_places_popups_one_placed_by_the_app_keeps_its_frame(cx: &mut TestAppContext) {
+    struct Placed;
+    impl Render for Placed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                deferred(
+                    div()
+                        .absolute()
+                        .left(px(100.))
+                        .top(px(30.))
+                        .w(px(80.))
+                        .h(px(40.))
+                        .bg(rgb(SUBMENU)),
+                )
+                .beyond_window(),
+            )
+        }
+    }
+    let window = cx.add_window(|window, _| {
+        place_popups(window);
+        Placed
+    });
+    let any: AnyWindowHandle = window.into();
+    let presented = |cx: &mut TestAppContext| {
+        cx.update_window(any, |_, window, _| {
+            let scale = window.scale_factor();
+            let color: Hsla = rgb(SUBMENU).into();
+            let left = window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .find(|quad| quad.background.solid == color)
+                .map(|quad| quad.bounds.origin.x.0 / scale)
+                .unwrap();
+            with_host(window, |host| {
+                let (frame, _) = host.shown.values().next().unwrap();
+                assert!(frame.anchored().is_none());
+                (frame.id(), frame.bounds(), left)
+            })
+        })
+        .unwrap()
+    };
+    cx.update_window(any, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+    })
+    .unwrap();
+    let (id, bounds, left) = presented(cx);
+    assert_eq!(left, 100.);
+    for _ in 0..3 {
+        cx.update_window(any, |_, window, cx| {
+            simulate_placement(
+                window,
+                id,
+                Bounds::new(bounds.origin - point(px(0.4), px(0.4)), bounds.size),
+            );
+            window.refresh();
+            window.draw(cx).clear(cx);
+            crate::fast::composition::present(window);
+        })
+        .unwrap();
+        assert_eq!(presented(cx), (id, bounds, left));
+    }
+}
+
+/// Where the platform places popups, at a fractional scale, an `anchored`
+/// popup the platform moves by a distance off whole device pixels (3 logical
+/// pixels at 1.25) keeps its frame on whole device pixels, so that its
+/// content is not copied into it at a sub-pixel offset.
+#[crate::test]
+fn where_the_platform_places_popups_a_moved_frame_stays_on_device_pixels(cx: &mut TestAppContext) {
+    struct Menu;
+    impl Render for Menu {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                deferred(
+                    anchored()
+                        .position(point(px(100.), px(40.)))
+                        .child(div().w(px(80.)).h(px(40.)).bg(rgb(SUBMENU))),
+                )
+                .beyond_window(),
+            )
+        }
+    }
+    let window = cx.add_window(|window, _| {
+        place_popups(window);
+        Menu
+    });
+    let any: AnyWindowHandle = window.into();
+    cx.test_window(any).simulate_scale_factor_change(1.25);
+    let frame = |cx: &mut TestAppContext| {
+        cx.update_window(any, |_, window, _| {
+            with_host(window, |host| {
+                let (frame, _) = host.shown.values().next().unwrap();
+                (frame.id(), frame.bounds(), frame.anchored().unwrap().shift)
+            })
+        })
+        .unwrap()
+    };
+    let on_device_pixels = |bounds: Bounds<Pixels>| {
+        let x = bounds.origin.x.as_f32() * 1.25;
+        let y = bounds.origin.y.as_f32() * 1.25;
+        (x - x.round()).abs() < 1e-3 && (y - y.round()).abs() < 1e-3
+    };
+    cx.update_window(any, |_, window, cx| {
+        assert_eq!(window.scale_factor(), 1.25);
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+    })
+    .unwrap();
+    let (id, bounds, _) = frame(cx);
+    assert!(on_device_pixels(bounds), "{bounds:?}");
+    for moved in [3., 6., 1.] {
+        // Placed `moved` from where it is laid out, as the frame presented
+        // says.
+        let (_, bounds, shift) = frame(cx);
+        let laid_out = bounds.origin - shift;
+        cx.update_window(any, |_, window, cx| {
+            simulate_placement(
+                window,
+                id,
+                Bounds::new(laid_out + point(px(moved), px(moved)), bounds.size),
+            );
+            window.refresh();
+            window.draw(cx).clear(cx);
+            crate::fast::composition::present(window);
+        })
+        .unwrap();
+        let (_, bounds, _) = frame(cx);
+        assert!(on_device_pixels(bounds), "moved {moved}: {bounds:?}");
     }
 }

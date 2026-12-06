@@ -10,11 +10,12 @@
 //! its pointer input is the window's, moved by where it is in the window.
 //!
 //! It takes a compositing manager to blend such a window over what is below;
-//! without one, the window has no room for popups and they stay in it. The
-//! room is the work area (`_NET_WORKAREA`) on the RandR monitor the window
-//! is on. Popups follow the window as it moves (`ConfigureNotify`), and a
-//! window that loses the input focus to another (another application's)
-//! hands its popups the press it could not see.
+//! without one, the window has no room for popups and they stay in it. A
+//! popup's room is the work area (`_NET_WORKAREA`) on the RandR monitor
+//! containing the point it is attached at, else on the window's monitor, the
+//! one containing its centre. Popups follow the window as it moves
+//! (`ConfigureNotify`), and a window that loses the input focus to another
+//! (another application's) hands its popups the press it could not see.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -51,8 +52,8 @@ thread_local! {
 struct Host {
     shown: FxHashMap<u64, Popup>,
     spare: Vec<WgpuRenderer>,
-    /// The room, until the window moves.
-    room: Option<Option<Bounds<gpui::Pixels>>>,
+    /// The monitors, until the window moves.
+    screens: Option<Option<Screens>>,
     scale: f32,
     root: xproto::Window,
 }
@@ -64,26 +65,85 @@ struct Popup {
     tooltip: Option<bool>,
 }
 
+/// The monitors as a window's popups see them, in device pixels.
+struct Screens {
+    /// The window's origin on the screen.
+    origin: gpui::Point<i32>,
+    monitors: Vec<Monitor>,
+    /// The window's monitor.
+    window_monitor: Option<usize>,
+}
+
+/// A RandR monitor, in device pixels on the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Monitor {
+    area: Bounds<i32>,
+    /// Its part of the work area.
+    work: Bounds<i32>,
+}
+
+impl Screens {
+    /// The room of a popup attached at `at`, in the window's logical pixels.
+    fn room_at(&self, at: gpui::Point<gpui::Pixels>, scale: f32) -> Option<Bounds<gpui::Pixels>> {
+        let at = point(
+            self.origin.x + (at.x.as_f32() * scale).round() as i32,
+            self.origin.y + (at.y.as_f32() * scale).round() as i32,
+        );
+        let work = room_at(&self.monitors, self.window_monitor, at)?;
+        Some(Bounds::new(
+            point(
+                px((work.origin.x - self.origin.x) as f32 / scale),
+                px((work.origin.y - self.origin.y) as f32 / scale),
+            ),
+            size(
+                px(work.size.width as f32 / scale),
+                px(work.size.height as f32 / scale),
+            ),
+        ))
+    }
+}
+
+/// The work area on the monitor containing `at`, else on
+/// `monitors[window_monitor]`, the window's; `None` if it is empty.
+fn room_at(
+    monitors: &[Monitor],
+    window_monitor: Option<usize>,
+    at: gpui::Point<i32>,
+) -> Option<Bounds<i32>> {
+    monitors
+        .iter()
+        .find(|monitor| monitor.area.contains(&at))
+        .or_else(|| monitors.get(window_monitor?))
+        .map(|monitor| monitor.work)
+        .filter(|work| work.size.width > 0 && work.size.height > 0)
+}
+
 impl PlatformPopupHost for X11Window {
-    fn popup_room(&self) -> Option<Bounds<gpui::Pixels>> {
+    fn popup_room(&self, at: gpui::Point<gpui::Pixels>) -> Option<Bounds<gpui::Pixels>> {
         let visual = popup_visual(self)?;
         let x_window = self.0.x_window;
         let scale = self.scale_factor();
-        if let Some(room) = HOSTS.with_borrow_mut(|hosts| {
+        let cached = HOSTS.with_borrow_mut(|hosts| {
             let host = hosts.entry(x_window).or_default();
             host.root = visual.root;
             if host.scale != scale {
                 host.scale = scale;
-                host.room = None;
+                host.screens = None;
             }
-            host.room
-        }) {
+            host.screens.as_ref().map(|screens| {
+                screens
+                    .as_ref()
+                    .and_then(|screens| screens.room_at(at, scale))
+            })
+        });
+        if let Some(room) = cached {
             return room;
         }
-        let room = room(&self.0.xcb, x_window, visual.root, scale)
-            .log_err()
-            .flatten();
-        HOSTS.with_borrow_mut(|hosts| hosts.entry(x_window).or_default().room = Some(room));
+        let screens = screens(&self.0.xcb, x_window, visual.root).log_err();
+        let room = screens
+            .as_ref()
+            .and_then(|screens| screens.room_at(at, scale));
+        HOSTS.with_borrow_mut(|hosts| hosts.entry(x_window).or_default().screens = Some(screens));
         room
     }
 
@@ -265,14 +325,14 @@ fn window_origin(
     ))
 }
 
-/// The work area on the RandR monitor window `x_window` is on, in its
-/// logical pixels.
-fn room(
+/// The RandR monitors with their parts of the work area, and the one window
+/// `x_window` is on, the one containing its centre (the whole screen if none
+/// does).
+fn screens(
     xcb: &XCBConnection,
     x_window: xproto::Window,
     root: xproto::Window,
-    scale: f32,
-) -> anyhow::Result<Option<Bounds<gpui::Pixels>>> {
+) -> anyhow::Result<Screens> {
     let origin = window_origin(xcb, x_window, root)?;
     let geometry = get_reply(
         || "X11 GetGeometry for a popup's window failed.",
@@ -282,50 +342,48 @@ fn room(
         origin.x.0 + i32::from(geometry.width) / 2,
         origin.y.0 + i32::from(geometry.height) / 2,
     );
-    let monitors = get_reply(
+    let mut monitors: Vec<Bounds<i32>> = get_reply(
         || "X11 RandR GetMonitors failed.",
         xcb.randr_get_monitors(root, true),
     )?
-    .monitors;
-    let monitor = monitors
+    .monitors
+    .iter()
+    .map(|monitor| {
+        Bounds::new(
+            point(i32::from(monitor.x), i32::from(monitor.y)),
+            size(i32::from(monitor.width), i32::from(monitor.height)),
+        )
+    })
+    .collect();
+    let window_monitor = match monitors
         .iter()
-        .map(|monitor| {
-            Bounds::new(
-                point(i32::from(monitor.x), i32::from(monitor.y)),
-                size(i32::from(monitor.width), i32::from(monitor.height)),
-            )
-        })
-        .find(|monitor| monitor.contains(&center));
-    let monitor = match monitor {
-        Some(monitor) => monitor,
+        .position(|monitor| monitor.contains(&center))
+    {
+        Some(index) => index,
         None => {
             let root = get_reply(
                 || "X11 GetGeometry for the root window failed.",
                 xcb.get_geometry(root),
             )?;
-            Bounds::new(
+            monitors.push(Bounds::new(
                 point(0, 0),
                 size(i32::from(root.width), i32::from(root.height)),
-            )
+            ));
+            monitors.len() - 1
         }
     };
-    let area = match work_area(xcb, root)? {
-        Some(work_area) => monitor.intersect(&work_area),
-        None => monitor,
-    };
-    if area.size.width <= 0 || area.size.height <= 0 {
-        return Ok(None);
-    }
-    Ok(Some(Bounds::new(
-        point(
-            px((area.origin.x - origin.x.0) as f32 / scale),
-            px((area.origin.y - origin.y.0) as f32 / scale),
-        ),
-        size(
-            px(area.size.width as f32 / scale),
-            px(area.size.height as f32 / scale),
-        ),
-    )))
+    let work_area = work_area(xcb, root)?;
+    Ok(Screens {
+        origin: point(origin.x.0, origin.y.0),
+        monitors: monitors
+            .into_iter()
+            .map(|area| Monitor {
+                area,
+                work: work_area.map_or(area, |work_area| area.intersect(&work_area)),
+            })
+            .collect(),
+        window_monitor: Some(window_monitor),
+    })
 }
 
 /// `_NET_WORKAREA` of the current desktop, if the window manager sets it.
@@ -384,7 +442,7 @@ pub(crate) fn moved(window: &X11WindowStatePtr) {
     let xcb = &window.xcb;
     let placed = HOSTS.with_borrow_mut(|hosts| {
         let host = hosts.get_mut(&window.x_window)?;
-        host.room = None;
+        host.screens = None;
         if host.shown.is_empty() {
             return None;
         }
@@ -439,4 +497,83 @@ pub(crate) fn destroyed(xcb: &Rc<XCBConnection>, x_window: xproto::Window) {
         renderer.destroy();
     }
     xcb_flush(xcb);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Monitor, Screens, room_at};
+    use gpui::{Bounds, point, px, size};
+
+    fn bounds(x: i32, y: i32, width: i32, height: i32) -> Bounds<i32> {
+        Bounds::new(point(x, y), size(width, height))
+    }
+
+    /// Two monitors side by side (as RandR lists them), with a 32 pixel
+    /// panel along the top of the screen.
+    fn monitors() -> Vec<Monitor> {
+        vec![
+            Monitor {
+                area: bounds(0, 0, 1920, 1080),
+                work: bounds(0, 32, 1920, 1048),
+            },
+            Monitor {
+                area: bounds(1920, 0, 1280, 720),
+                work: bounds(1920, 32, 1280, 688),
+            },
+        ]
+    }
+
+    #[test]
+    fn a_popup_gets_the_monitor_it_is_attached_on() {
+        // The window's centre is on the right monitor, its trigger on the left one.
+        assert_eq!(
+            room_at(&monitors(), Some(1), point(1650, 300)),
+            Some(bounds(0, 32, 1920, 1048))
+        );
+        assert_eq!(
+            room_at(&monitors(), Some(0), point(1950, 300)),
+            Some(bounds(1920, 32, 1280, 688))
+        );
+    }
+
+    #[test]
+    fn a_popup_attached_on_no_monitor_gets_the_windows() {
+        assert_eq!(
+            room_at(&monitors(), Some(1), point(2000, 900)),
+            Some(bounds(1920, 32, 1280, 688))
+        );
+        assert_eq!(room_at(&monitors(), None, point(-5, 0)), None);
+    }
+
+    #[test]
+    fn a_point_on_the_border_belongs_to_the_monitor_it_starts() {
+        assert_eq!(
+            room_at(&monitors(), Some(0), point(1920, 10)),
+            Some(bounds(1920, 32, 1280, 688))
+        );
+    }
+
+    #[test]
+    fn an_empty_work_area_is_no_room() {
+        let mut monitors = monitors();
+        monitors[1].work = bounds(1920, 0, 0, 0);
+        assert_eq!(room_at(&monitors, Some(0), point(2000, 10)), None);
+    }
+
+    #[test]
+    fn the_room_is_in_the_windows_logical_pixels() {
+        let screens = Screens {
+            origin: point(1500, 100),
+            monitors: monitors(),
+            window_monitor: Some(1),
+        };
+        // At scale 2, the window's logical x 75 is screen x 1650: the left monitor.
+        assert_eq!(
+            screens.room_at(point(px(75.), px(10.)), 2.),
+            Some(Bounds::new(
+                point(px(-750.), px(-34.)),
+                size(px(960.), px(524.))
+            ))
+        );
+    }
 }

@@ -37,7 +37,10 @@
 //! `--secondary` opens on a display other than the primary one; `--bench`
 //! opens and closes the menu 12 times; `--stats` logs once a second how
 //! often the menu rendered and whether its list composited a scroll layer;
-//! `--dark` shows the example dark whatever the system's appearance.
+//! `--dark` shows the example dark whatever the system's appearance;
+//! `--submenu-inset` places the submenu at "More"'s top left and moves its
+//! content beside the list by insets of its own, as some toolkits lay out
+//! submenus, instead of attaching it to "More"'s top right.
 //!
 //! `RUST_LOG=<level>` prints log records at that level or above to stderr;
 //! `RUST_LOG=<target>=<level>` only those whose target starts with
@@ -373,13 +376,19 @@ impl MenuButton {
     fn submenu(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = self.submenu_bounds.clone();
         let highlighted = self.sub_highlighted;
+        let more = self.more_bounds.get();
+        let inset = has_flag("--submenu-inset");
         anchored()
-            .attach(self.more_bounds.get(), Anchor::TopRight)
+            .when(!inset, |this| this.attach(more, Anchor::TopRight))
+            .when(inset, |this| this.position(more.origin))
             .anchor(Anchor::TopLeft)
-            .offset(point(px(4.), px(-6.)))
+            .when(!inset, |this| this.offset(point(px(4.), px(-6.))))
             .child(
                 div()
                     .id("submenu")
+                    .when(inset, |this| {
+                        this.left(more.size.width + px(4.)).top(px(-6.))
+                    })
                     .w(px(160.))
                     .py(px(6.))
                     .rounded_md()

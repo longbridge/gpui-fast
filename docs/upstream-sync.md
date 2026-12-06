@@ -296,18 +296,23 @@ No application-specific timeline policy belongs here.
   which lets a layer (a menu, a tooltip, a popover) extend past the
   window's edges where the platform can show content there, and `Window`
   gains `beyond_window_area`, which, while such a layer is prepainted or
-  painted, returns the area it may be placed in: the visible part of the
-  window's screen, in window coordinates (`None` elsewhere, and where the
-  platform cannot show content outside a window). `anchored` reads it to
-  fit itself to that area instead of the window (one line in
-  `Anchored::prepaint`), and a positioning element of an application's
-  own reads it the same way. The layer stays in the window's element tree,
-  and its layout, hit testing, focus, actions and accessibility stay the
-  window's; it paints into a band of the window's scene, which is handed to
-  the platform to draw above the window. A `deferred(..).beyond_window()`
+  painted, returns the area it may be placed in, in window coordinates:
+  the visible part of the screen containing the point the layer's
+  `anchored` element is attached at, or, without one, the point the layer
+  sits at, and of the window's screen when no screen contains that point
+  (`None` elsewhere, and where the platform cannot show content outside a
+  window). `anchored` reads it to fit itself to that area instead of the
+  window (one line in `Anchored::prepaint`), and a positioning element of
+  an application's own reads it the same way; `Deferred::prepaint` hands
+  `fast::beyond_window::opt_in` where the layer sits (one line). The layer
+  stays in the window's element tree, and its layout, hit testing, focus,
+  actions and accessibility stay the window's; it paints into a band of the
+  window's scene, which is handed to the platform to draw above the
+  window. A `deferred(..).beyond_window()`
   inside such a layer is shown above it on a surface of its own; a plain
   `deferred` inside it stays in it. For the platform side, `gpui` exports
-  `PlatformPopupHost` and `PopupFrame` (both `#[doc(hidden)]`;
+  `PlatformPopupHost` (whose `popup_room` takes the point a popup is
+  attached at) and `PopupFrame` (both `#[doc(hidden)]`;
   `PopupFrame::outside_press` is the input a platform hands the window for
   a press it cannot see, which only the popups' listeners receive), and
   `PlatformWindow` gains `popup_host`, which returns `None` by default. On
@@ -320,9 +325,12 @@ No application-specific timeline policy belongs here.
   it is; `anchored` alone lays out as if unconstrained and describes how it
   is attached (`PopupFrame::anchored`, a `#[doc(hidden)]`
   `AnchoredPlacement`, exported next to `PopupFrame`), and moves to where
-  the platform put it. For that, `Anchored`'s placement fields and its
-  `Placement` enum are `pub(crate)`, and `Anchored::prepaint` calls
-  `fast::beyond_window::fit_anchored` and `placed` (one line each).
+  the platform put it; what it describes is where its content is laid out
+  (a child may sit away from its origin by insets of its own), so `placed`
+  takes the children's bounds along. For that, `Anchored`'s placement
+  fields and its `Placement` enum are `pub(crate)`, and
+  `Anchored::prepaint` calls `fast::beyond_window::fit_anchored` and
+  `placed` (one line each).
   `Window::simulate_popup_room` (test-support only) gives the test
   platform's window a host. It all lives in `fast::beyond_window`;
   `gpui_macos`'s host, in `fast::popup_host`, shows each popup on a child
