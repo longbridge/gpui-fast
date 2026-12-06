@@ -2235,9 +2235,12 @@ fn paint_component(
     let ViewPrepaint::Built { element, .. } = prepaint else {
         unreachable!("a stateless view is always built");
     };
-    window.with_id(ElementId::Name(crate::SharedString::new_static(name)), |window| {
-        element.paint(window, cx);
-    });
+    window.with_id(
+        ElementId::Name(crate::SharedString::new_static(name)),
+        |window| {
+            element.paint(window, cx);
+        },
+    );
 }
 
 impl HitboxId {
