@@ -469,14 +469,18 @@ impl MetalRenderer {
         // nothing to do
     }
 
-    pub fn draw(&mut self, scene: &Scene) {
+    /// Draws `scene` into the layer's next drawable and presents it. Returns
+    /// `false` only when a layer with a non-empty drawable size got no
+    /// drawable in time, so the caller can present the latest frame again
+    /// once one is free; other failures would fail again and return `true`.
+    pub fn draw(&mut self, scene: &Scene) -> bool {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
                 log::error!(
                     "draw() called on headless renderer - use render_scene_to_image() instead"
                 );
-                return;
+                return true;
             }
         };
         // Native views sit beneath the layer, so it can only be opaque, and
@@ -487,11 +491,9 @@ impl MetalRenderer {
             layer.setOpaque(self.opaque && !shows_native_views);
         }
         let Some(drawable) = layer.nextDrawable() else {
-            log::error!(
-                "failed to retrieve next drawable, drawable size: {:?}",
-                layer.drawableSize()
-            );
-            return;
+            let drawable_size = layer.drawableSize();
+            log::error!("failed to retrieve next drawable, drawable size: {drawable_size:?}");
+            return drawable_size.width < 1. || drawable_size.height < 1.;
         };
         // The drawable was sized when the layer handed it out, which can be
         // before a resize the layer has since taken.
@@ -505,7 +507,7 @@ impl MetalRenderer {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
-                return;
+                return true;
             }
         };
 
@@ -517,6 +519,7 @@ impl MetalRenderer {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
         }
+        true
     }
 
     pub(crate) fn render_frame(

@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, App, Bounds, Context, Window, WindowBounds, WindowOptions, div,
+    Animation, AnimationExt as _, App, Bounds, Context, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div,
     prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
@@ -22,9 +22,23 @@ impl Render for Probe {
                 .bg(rgb(0x3366ff))
                 .with_animation(
                     "pulse",
-                    Animation::new(Duration::from_secs(1)).repeat(),
+                    {
+                        let animation = Animation::new(Duration::from_secs(1)).repeat();
+                        if std::env::var("PROBE_FPS30").is_ok() {
+                            animation.with_max_fps(30.)
+                        } else {
+                            animation
+                        }
+                    },
                     |el, delta| {
                         FRAMES.fetch_add(1, Ordering::Relaxed);
+                        // Stands in for a frame that waits in `nextDrawable`.
+                        if let Some(ms) = std::env::var("PROBE_BUSY_MS")
+                            .ok()
+                            .and_then(|ms| ms.parse().ok())
+                        {
+                            std::thread::sleep(Duration::from_millis(ms));
+                        }
                         el.opacity(0.2 + 0.8 * delta)
                     },
                 ),
@@ -42,6 +56,11 @@ fn main() {
                 size(px(300.), px(300.)),
                 cx,
             ))),
+            window_background: if std::env::var("PROBE_TRANSPARENT").is_ok() {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
             ..Default::default()
         };
         cx.open_window(options, |_, cx| {

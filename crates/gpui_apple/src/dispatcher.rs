@@ -49,10 +49,7 @@ impl PlatformDispatcher for AppleDispatcher {
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
-        let context = runnable.into_raw().as_ptr() as *mut c_void;
-        unsafe {
-            DispatchQueue::main().exec_async_f(context, trampoline);
-        }
+        main_queue::push(runnable);
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
@@ -192,10 +189,127 @@ fn set_audio_thread_priority() -> anyhow::Result<()> {
 extern "C" fn trampoline(context: *mut c_void) {
     let runnable =
         unsafe { Runnable::<RunnableMeta>::from_raw(NonNull::new_unchecked(context as *mut ())) };
+    run(runnable);
+}
 
+fn run(runnable: Runnable<RunnableMeta>) {
     let location = runnable.metadata().location;
     let spawned = runnable.metadata().spawned;
     gpui::profiler::update_running_task(spawned, location);
     runnable.run();
     gpui::profiler::save_task_timing();
+}
+
+/// GPUI's main-thread runnables, drained by whichever of two wakeups runs
+/// first: an item on the GCD main queue, or a version 0 `CFRunLoopSource` on
+/// the main run loop.
+///
+/// The GCD main queue alone can starve while a `CADisplayLink` keeps the main
+/// thread busy. AppKit re-enters the run loop once per event or source it
+/// handles, and every `CFRunLoopRunInMode` skips the main queue's port on its
+/// first pass. When a display-link frame takes about a refresh interval, as it
+/// does while `-[CAMetalLayer nextDrawable]` waits for a drawable, the next
+/// tick is already queued each time the run loop is entered, so tasks wait
+/// for seconds and run all at once when the animation ends (#4418,
+/// zed-industries/zed#67699). The run loop performs signalled version 0
+/// sources on every pass, so the source keeps them running; the GCD item
+/// keeps them running wherever only the main queue is drained.
+mod main_queue {
+    use super::{Runnable, RunnableMeta, run};
+    use core_foundation_sys::runloop::{
+        CFRunLoopAddSource, CFRunLoopGetMain, CFRunLoopSourceContext, CFRunLoopSourceCreate,
+        CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopWakeUp, kCFRunLoopCommonModes,
+    };
+    use dispatch2::DispatchQueue;
+    use std::{
+        cell::Cell,
+        collections::VecDeque,
+        ffi::c_void,
+        ptr,
+        sync::{Mutex, OnceLock, PoisonError},
+    };
+
+    static QUEUE: Mutex<VecDeque<Runnable<RunnableMeta>>> = Mutex::new(VecDeque::new());
+    static SOURCE: OnceLock<SourceRef> = OnceLock::new();
+
+    struct SourceRef(CFRunLoopSourceRef);
+    // SAFETY: a run loop source is never released, and signalling it and waking
+    // its run loop are thread-safe.
+    unsafe impl Send for SourceRef {}
+    unsafe impl Sync for SourceRef {}
+
+    thread_local! {
+        static DRAINING: Cell<bool> = const { Cell::new(false) };
+        static SKIPPED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn push(runnable: Runnable<RunnableMeta>) {
+        let was_empty = {
+            let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.push_back(runnable);
+            queue.len() == 1
+        };
+        if was_empty {
+            wake();
+        }
+    }
+
+    fn wake() {
+        let source = SOURCE.get_or_init(|| {
+            let mut context = CFRunLoopSourceContext {
+                version: 0,
+                info: ptr::null_mut(),
+                retain: None,
+                release: None,
+                copyDescription: None,
+                equal: None,
+                hash: None,
+                schedule: None,
+                cancel: None,
+                perform: perform_source,
+            };
+            // SAFETY: the context is copied by `CFRunLoopSourceCreate`, and the
+            // source lives for the rest of the process on the main run loop.
+            unsafe {
+                let source = CFRunLoopSourceCreate(ptr::null(), 0, &mut context);
+                CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+                SourceRef(source)
+            }
+        });
+        // SAFETY: `source` is a live source added to the main run loop.
+        unsafe {
+            CFRunLoopSourceSignal(source.0);
+            CFRunLoopWakeUp(CFRunLoopGetMain());
+            DispatchQueue::main().exec_async_f(ptr::null_mut(), perform_queue);
+        }
+    }
+
+    extern "C" fn perform_source(_: *const c_void) {
+        drain();
+    }
+
+    extern "C" fn perform_queue(_: *mut c_void) {
+        drain();
+    }
+
+    /// Runs the runnables queued so far. A nested run loop inside a runnable
+    /// does not run more of them, as the serial GCD main queue would not.
+    fn drain() {
+        if DRAINING.replace(true) {
+            SKIPPED.set(true);
+            return;
+        }
+        let batch = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(PoisonError::into_inner));
+        for runnable in batch {
+            run(runnable);
+        }
+        DRAINING.set(false);
+        // Runnables a nested run loop skipped are still queued, with their
+        // wakeups already spent.
+        if SKIPPED.replace(false)
+            && !QUEUE.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+        {
+            wake();
+        }
+    }
 }
