@@ -650,7 +650,7 @@ impl Drop for WindowsWindow {
                 }
                 let handle = this.hwnd;
                 unsafe {
-                    RevokeDragDrop(handle).log_err();
+                    crate::fast::teardown::revoke_drop_target(&this.state.fast_teardown, handle);
                     DestroyWindow(handle).log_err();
                 }
             })
