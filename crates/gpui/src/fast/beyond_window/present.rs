@@ -8,7 +8,7 @@
 
 use std::{collections::BTreeMap, ops::Range};
 
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 
 use crate::{Bounds, Pixels, Point, ScaledPixels, Scene, Window, point, px, size, window::Frame};
 

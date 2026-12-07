@@ -85,12 +85,12 @@ impl PlatformTextSystem for Fonts {
             descent: px(3.),
             runs: vec![ShapedRun {
                 font_id,
-                glyphs: vec![ShapedGlyph {
+                glyphs: crate::ShapedGlyphs::from_vec(vec![ShapedGlyph {
                     id,
                     position: point(px(0.), px(0.)),
                     index: 0,
                     is_emoji: false,
-                }],
+                }]),
             }],
             len: text.len(),
         }

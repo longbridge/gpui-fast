@@ -28,7 +28,7 @@ pub(crate) mod test_host;
 
 use std::ops::Range;
 
-use collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 
 use crate::{
     Anchor, Anchored, AnchoredFitMode, AnchoredPositionMode, Bounds, ContentMask, Deferred,

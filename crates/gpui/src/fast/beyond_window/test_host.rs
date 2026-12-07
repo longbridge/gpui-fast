@@ -2,7 +2,7 @@
 //! ([`crate::Window::simulate_popup_room`]); then it records what it is
 //! asked to show.
 
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 
 use crate::{Bounds, Pixels, Point, Scene, TestWindow, Window};
 

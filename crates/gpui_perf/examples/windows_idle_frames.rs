@@ -112,24 +112,23 @@ mod windows {
         gpui_platform::application().run(move |cx: &mut App| {
             let renders = Arc::new(AtomicUsize::new(0));
             let view_renders = renders.clone();
-            let handle = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                            point(px(100.), px(100.)),
-                            size(px(1280.), px(800.)),
-                        ))),
-                        ..Default::default()
-                    },
-                    |_, cx| {
-                        cx.new(|_| IdleView {
-                            renders: view_renders,
-                            lit: true,
-                        })
-                    },
-                )
-                .unwrap();
+            let opening = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(100.), px(100.)),
+                        size(px(1280.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                move |_, cx| {
+                    cx.new(|_| IdleView {
+                        renders: view_renders,
+                        lit: true,
+                    })
+                },
+            );
             cx.spawn(async move |cx| {
+                let handle = opening.await.unwrap();
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let before = counters();
                 let before_renders = renders.load(Ordering::Relaxed);
@@ -145,15 +144,17 @@ mod windows {
                 if verify {
                     let second_renders = Arc::new(AtomicUsize::new(0));
                     let other_renders = second_renders.clone();
-                    let second = cx.update(|cx| {
-                        cx.open_window(WindowOptions::default(), |_, cx| {
-                            cx.new(|_| IdleView {
-                                renders: other_renders,
-                                lit: true,
+                    let second = cx
+                        .update(|cx| {
+                            cx.open_window(WindowOptions::default(), move |_, cx| {
+                                cx.new(|_| IdleView {
+                                    renders: other_renders,
+                                    lit: true,
+                                })
                             })
                         })
-                        .unwrap()
-                    });
+                        .await
+                        .unwrap();
                     cx.background_executor().timer(Duration::from_secs(1)).await;
                     let old_renders =
                         renders.load(Ordering::Relaxed) + second_renders.load(Ordering::Relaxed);

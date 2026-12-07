@@ -183,7 +183,7 @@ fn main() {
             Some(origin) => Bounds::new(origin, window_size),
             None => Bounds::centered(None, window_size, cx),
         };
-        cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -193,15 +193,19 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| {
+            move |_, cx| {
                 cx.new(|_| WindowExit {
                     custom_titlebar,
                     hint_shown: false,
                 })
             },
-        )
-        .unwrap();
+        );
         cx.activate(true);
-        log("window open");
+        cx.spawn(async move |_| {
+            opening.await?;
+            log("window open");
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     });
 }

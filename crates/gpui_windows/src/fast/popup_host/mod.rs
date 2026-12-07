@@ -41,15 +41,14 @@
 
 mod panel;
 mod room;
-mod surface;
 mod uia;
 
 use std::{cell::RefCell, rc::Rc};
 
 use anyhow::{Context as _, Result};
-use collections::FxHashMap;
 use gpui::{Bounds, Pixels, PlatformPopupHost, Point, PopupFrame, Scene, point, px, size};
 use gpui_util::ResultExt;
+use gpui_util::collections::FxHashMap;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
@@ -66,7 +65,7 @@ use windows::Win32::{
 
 use crate::{WindowsWindow, WindowsWindowInner, window_from_hwnd};
 
-use surface::Surface;
+use gpui_d3d11::fast::popup_surface::{self as surface, Surface};
 
 /// The most hidden popups a GPUI window keeps for its next popups.
 const POOL_SIZE: usize = 4;
@@ -148,18 +147,18 @@ impl PlatformPopupHost for WindowsWindow {
     fn popup_room(&self, at: Point<Pixels>) -> Option<Bounds<Pixels>> {
         let hwnd = hwnd_of(self)?;
         let composes = self
-            .0
+            .inner
             .state
             .renderer
             .try_borrow()
-            .is_ok_and(|renderer| renderer.direct_composition.is_some());
+            .is_ok_and(|renderer| gpui_d3d11::fast::composes(&renderer));
         if !composes {
             return None;
         }
         HOSTS.with_borrow_mut(|hosts| {
-            hosts.entry(hwnd.0 as isize).or_default().inner = Rc::as_ptr(&self.0) as usize;
+            hosts.entry(hwnd.0 as isize).or_default().inner = Rc::as_ptr(&self.inner) as usize;
         });
-        room(hwnd, self.0.state.scale_factor.get(), at)
+        room(hwnd, self.inner.state.scale_factor.get(), at)
     }
 
     fn present_popup(&self, popup: &PopupFrame, scene: &Scene) {
@@ -203,7 +202,7 @@ impl PlatformPopupHost for WindowsWindow {
         drop(closed);
         // If the pointer was over it, it is over what was below it now; on a
         // later turn, as this runs while the window draws.
-        self.0
+        self.inner
             .executor
             .spawn(async move {
                 let mut at = POINT::default();
@@ -243,7 +242,7 @@ fn room(window: HWND, scale: f32, at: Point<Pixels>) -> Option<Bounds<Pixels>> {
 }
 
 fn present(window: &WindowsWindow, hwnd: HWND, popup: &PopupFrame, scene: &Scene) -> Result<()> {
-    let inner = &window.0;
+    let inner = &window.inner;
     let scale = inner.state.scale_factor.get();
     let (panel, owner) = HOSTS.with_borrow_mut(|hosts| {
         let host = hosts.entry(hwnd.0 as isize).or_default();

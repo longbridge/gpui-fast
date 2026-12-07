@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result};
 use gpui::{Rgba, Scene};
 use windows::Win32::Graphics::Direct3D11::{D3D11_VIEWPORT, ID3D11ShaderResourceView};
 
-use crate::DirectXRenderer;
+use crate::D3D11Renderer as DirectXRenderer;
 use crate::directx_renderer::DirectXRenderPipelines;
 use crate::fast::frame::{FrameState, Target, draw_scene, upload};
 use crate::fast::layers::composite;

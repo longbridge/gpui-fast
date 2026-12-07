@@ -24,7 +24,7 @@ use crate::{
     HitboxId, LayoutId, Pixels, PlatformInputHandler, Size, Style, TextStyle, View, ViewElement,
     Window,
 };
-use collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use refineable::Refineable;
 use smallvec::SmallVec;
 use std::{any::TypeId, cell::RefCell, mem, ops::Range, rc::Rc};
@@ -402,8 +402,10 @@ impl PartialEq for PaintIndex {
             accessed_element_states_index,
             tab_handle_index,
             line_layout_index,
+            painted_images_index,
         } = self;
         *fast == other.fast
+            && *painted_images_index == other.painted_images_index
             && *scene_index == other.scene_index
             && *mouse_listeners_index == other.mouse_listeners_index
             && *input_handlers_index == other.input_handlers_index
@@ -449,6 +451,8 @@ impl PaintIndex {
             line_layout_index: self
                 .line_layout_index
                 .shifted(&from.line_layout_index, &to.line_layout_index),
+            painted_images_index: self.painted_images_index - from.painted_images_index
+                + to.painted_images_index,
         }
     }
 }
@@ -531,10 +535,10 @@ impl RetainedSubtrees {
         // Two subtrees with one id can only both be drawn; neither can be
         // found to be drawn again.
         match self.by_id.entry(record.id.clone()) {
-            collections::hash_map::Entry::Vacant(entry) => {
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(index);
             }
-            collections::hash_map::Entry::Occupied(entry) => {
+            std::collections::hash_map::Entry::Occupied(entry) => {
                 let other = *entry.get();
                 self.records[other].paint = PaintStatus::Unpainted;
             }

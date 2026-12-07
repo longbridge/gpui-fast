@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 use gpui::{AtlasTextureId, AtlasTextureKind, AtlasTile};
 
-use crate::DirectXAtlas;
+use crate::directx_atlas::DirectXAtlas;
 
 /// The atlas's opaque polychrome tiles.
 #[derive(Default)]
@@ -81,7 +81,7 @@ mod tests {
         },
     };
 
-    use crate::DirectXAtlas;
+    use crate::directx_atlas::DirectXAtlas;
 
     fn atlas() -> Option<DirectXAtlas> {
         let mut device = None;

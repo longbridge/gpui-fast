@@ -15,7 +15,7 @@
 use std::{cell::RefCell, hash::Hash, rc::Rc, sync::Arc};
 
 use anyhow::Error;
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use lyon_path::Event;
 
 use crate::{Path, PathBuilder, PathCurve, PathStyle, PathTiles};

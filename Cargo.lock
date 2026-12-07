@@ -3016,7 +3016,6 @@ dependencies = [
  "backtrace",
  "bench_metrics",
  "bitflags 2.13.1",
- "collections",
  "criterion",
  "derive_more 2.1.1",
  "dioxus-cli-config",
@@ -3060,7 +3059,6 @@ dependencies = [
  "raw-window-handle",
  "refineable",
  "regex",
- "reqwest_client",
  "resvg 0.49.0",
  "scheduler",
  "schemars",
@@ -3075,14 +3073,13 @@ dependencies = [
  "strum",
  "subsecond",
  "sum_tree",
- "taffy 0.15.0",
+ "taffy 0.16.1",
  "thiserror 2.0.17",
  "tiny-skia-path 0.12.0",
  "ttf-parser",
  "unicode-segmentation",
  "url",
  "usvg 0.49.0",
- "util_macros",
  "uuid",
  "waker-fn",
  "wasm-bindgen",
@@ -3164,7 +3161,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-pre"
-version = "0.3.9"
+version = "0.3.16"
 dependencies = [
  "gpui",
 ]
@@ -3345,7 +3342,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-pre-macros"
-version = "0.3.9"
+version = "0.3.16"
 dependencies = [
  "gpui_macros",
 ]
@@ -3378,7 +3375,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-pre-platform"
-version = "0.3.9"
+version = "0.3.16"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -3395,7 +3392,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-pre-reqwest-client"
-version = "0.3.9"
+version = "0.3.16"
 dependencies = [
  "reqwest_client",
 ]
@@ -3443,7 +3440,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-pre-sum-tree"
-version = "0.3.9"
+version = "0.3.16"
 dependencies = [
  "sum_tree",
 ]
@@ -3501,7 +3498,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-pre-web"
-version = "0.3.9"
+version = "0.3.16"
 dependencies = [
  "gpui_web",
 ]
@@ -3600,7 +3597,6 @@ dependencies = [
  "async-task",
  "block2 0.6.2",
  "cbindgen",
- "collections",
  "core-foundation 0.10.0",
  "core-foundation-sys",
  "core-graphics 0.24.0",
@@ -3628,6 +3624,23 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.17",
  "zed-font-kit 0.14.1-zed (git+https://github.com/zed-industries/font-kit?rev=94b0f28166665e8fd2f53ff6d268a14955c82269)",
+]
+
+[[package]]
+name = "gpui_d3d11"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "etagere",
+ "find-msvc-tools",
+ "gpui",
+ "gpui_util",
+ "image",
+ "itertools 0.14.0",
+ "log",
+ "parking_lot",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -3664,7 +3677,6 @@ dependencies = [
  "bytemuck",
  "calloop",
  "calloop-wayland-source",
- "collections",
  "filedescriptor",
  "futures",
  "gpui",
@@ -3703,7 +3715,6 @@ dependencies = [
  "accesskit_macos",
  "anyhow",
  "block2 0.6.2",
- "collections",
  "core-foundation 0.10.0",
  "core-foundation-sys",
  "core-graphics 0.24.0",
@@ -3804,6 +3815,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "log",
+ "rustc-hash 2.1.1",
  "which",
 ]
 
@@ -3816,6 +3828,7 @@ dependencies = [
  "console_error_panic_hook",
  "futures",
  "gpui",
+ "gpui_util",
  "gpui_wgpu",
  "http_client",
  "js-sys",
@@ -3841,7 +3854,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
- "collections",
  "cosmic-text",
  "criterion",
  "etagere",
@@ -3851,7 +3863,7 @@ dependencies = [
  "itertools 0.14.0",
  "js-sys",
  "log",
- "naga 30.0.0",
+ "naga 30.0.0 (git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5)",
  "parking_lot",
  "profiling",
  "raw-window-handle",
@@ -3859,6 +3871,7 @@ dependencies = [
  "smallvec",
  "swash",
  "tiny-skia 0.12.0",
+ "ttf-parser",
  "unicode-bidi",
  "unicode-segmentation",
  "web-sys",
@@ -3873,11 +3886,10 @@ dependencies = [
  "accesskit",
  "accesskit_windows",
  "anyhow",
- "collections",
  "dunce",
- "etagere",
  "futures",
  "gpui",
+ "gpui_d3d11",
  "gpui_util",
  "image",
  "itertools 0.14.0",
@@ -5417,6 +5429,30 @@ dependencies = [
 [[package]]
 name = "naga"
 version = "30.0.0"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
+dependencies = [
+ "arrayvec",
+ "bit-set 0.11.1",
+ "bitflags 2.13.1",
+ "cfg-if",
+ "cfg_aliases",
+ "codespan-reporting",
+ "half",
+ "hashbrown 0.17.1",
+ "indexmap",
+ "libm",
+ "log",
+ "naga-types 30.0.0 (git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5)",
+ "num-traits",
+ "once_cell",
+ "rustc-hash 1.1.0",
+ "thiserror 2.0.17",
+ "unicode-ident",
+]
+
+[[package]]
+name = "naga"
+version = "30.0.0"
 source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
 dependencies = [
  "arrayvec",
@@ -5430,13 +5466,24 @@ dependencies = [
  "indexmap",
  "libm",
  "log",
- "naga-types",
+ "naga-types 30.0.0 (git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007)",
  "num-traits",
  "once_cell",
  "rustc-hash 1.1.0",
  "spirv",
  "thiserror 2.0.17",
  "unicode-ident",
+]
+
+[[package]]
+name = "naga-types"
+version = "30.0.0"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
+dependencies = [
+ "hashbrown 0.17.1",
+ "indexmap",
+ "rustc-hash 1.1.0",
+ "thiserror 2.0.17",
 ]
 
 [[package]]
@@ -7947,19 +7994,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_json_lenient"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e033097bf0d2b59a62b42c18ebbb797503839b26afdda2c4e1415cb6c813540"
-dependencies = [
- "indexmap",
- "itoa",
- "memchr",
- "ryu",
- "serde",
-]
-
-[[package]]
 name = "serde_repr"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8407,15 +8441,12 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "sum_tree"
 version = "0.1.0"
 dependencies = [
- "ctor",
+ "env_logger",
  "heapless",
  "log",
  "proptest",
  "rand 0.9.4",
  "rayon",
- "tracing",
- "zlog",
- "ztracing",
 ]
 
 [[package]]
@@ -8658,10 +8689,11 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.15.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c8480887e8803986d96a7173729565520d4bbb721ad6b7ad6941a22897207aa"
+checksum = "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b"
 dependencies = [
+ "rustc-hash 2.1.1",
  "serde",
  "slotmap",
  "smallvec",
@@ -9476,7 +9508,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "serde_json_lenient",
  "shlex 2.0.1",
  "smol",
  "tempfile",
@@ -10075,7 +10106,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "js-sys",
  "log",
- "naga 30.0.0",
+ "naga 30.0.0 (git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007)",
  "profiling",
  "raw-window-handle",
  "smallvec",
@@ -10138,8 +10169,8 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
  "log",
- "naga 30.0.0",
- "naga-types",
+ "naga 30.0.0 (git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007)",
+ "naga-types 30.0.0 (git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007)",
  "num-traits",
  "profiling",
  "raw-window-handle",
@@ -10311,8 +10342,8 @@ dependencies = [
  "libc",
  "libloading",
  "log",
- "naga 30.0.0",
- "naga-types",
+ "naga 30.0.0 (git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007)",
+ "naga-types 30.0.0 (git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007)",
  "ndk-sys",
  "objc2 0.6.3",
  "objc2-core-foundation",
@@ -10355,7 +10386,7 @@ name = "wgpu-naga-bridge"
 version = "30.0.0"
 source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
 dependencies = [
- "naga 30.0.0",
+ "naga 30.0.0 (git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007)",
  "wgpu-types 30.0.0",
 ]
 
@@ -10396,7 +10427,7 @@ dependencies = [
  "js-sys",
  "log",
  "macro_rules_attribute",
- "naga-types",
+ "naga-types 30.0.0 (git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007)",
  "raw-window-handle",
  "static_assertions",
  "web-sys",

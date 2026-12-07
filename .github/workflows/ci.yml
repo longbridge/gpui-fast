@@ -76,7 +76,7 @@ jobs:
 
       - name: Test scroll layers on Direct3D
         if: runner.os == 'Windows'
-        run: cargo test -p gpui_windows --features test-support fast::layers -- --nocapture
+        run: cargo test -p gpui_d3d11 --features test-support fast::layers -- --nocapture
 
       - name: Check gpui_perf
         run: cargo check -p gpui_perf --all-targets

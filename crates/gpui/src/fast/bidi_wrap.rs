@@ -172,7 +172,7 @@ fn rewrap(
                 previous_run = Some(glyph.run_ix);
                 runs.push(ShapedRun {
                     font_id: layout.runs[glyph.run_ix].font_id,
-                    glyphs: Vec::new(),
+                    glyphs: Default::default(),
                 });
             }
             let mut shaped = layout.runs[glyph.run_ix].glyphs[glyph.glyph_ix].clone();
@@ -221,7 +221,7 @@ mod tests {
             descent: px(4.),
             runs: vec![ShapedRun {
                 font_id: FontId(0),
-                glyphs,
+                glyphs: crate::ShapedGlyphs::from_vec(glyphs),
             }],
             len: text.len(),
         }

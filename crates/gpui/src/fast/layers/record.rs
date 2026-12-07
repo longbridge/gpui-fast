@@ -10,7 +10,7 @@ use crate::{
     },
     scene::Primitive,
 };
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use std::{ops::Range, rc::Rc};
 
 /// The content of a scroll container as it was last painted into its layer.

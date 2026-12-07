@@ -19,7 +19,7 @@ use crate::{
     scene::{PaintOperation, Primitive},
     size,
 };
-use collections::{FxHashMap, FxHasher};
+use gpui_util::collections::{FxHashMap, FxHasher};
 use std::hash::Hasher;
 
 /// The hash of every tile of `region` (content space, device pixels), empty

@@ -82,7 +82,7 @@ use windows::Win32::{
 };
 use windows_core::Interface;
 
-use crate::DirectXAtlas;
+use crate::directx_atlas::DirectXAtlas;
 use crate::directx_renderer::RENDER_TARGET_FORMAT;
 
 /// More damage than this share of the window: the frame is drawn whole.
@@ -1173,7 +1173,7 @@ impl Canvas {
 // --- The renderer ------------------------------------------------------------
 
 struct RendererDrawer<'a> {
-    renderer: &'a mut crate::DirectXRenderer,
+    renderer: &'a mut crate::D3D11Renderer,
     scene: &'a Scene,
     clear: [f32; 4],
     /// The window's own render target view, while a canvas's is in its place.
@@ -1232,7 +1232,7 @@ impl Drop for RendererDrawer<'_> {
 /// Draws `scene` into the window's buffer from the last frame, in place of
 /// `DirectXRenderer::render`; `false` when the frame is `render`'s to draw.
 pub(crate) fn draw(
-    renderer: &mut crate::DirectXRenderer,
+    renderer: &mut crate::D3D11Renderer,
     scene: &Scene,
     background: gpui::WindowBackgroundAppearance,
 ) -> Result<bool> {

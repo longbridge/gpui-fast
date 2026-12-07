@@ -16,7 +16,7 @@
 
 use std::{cell::RefCell, collections::hash_map::Entry, ops::Range, rc::Rc};
 
-use collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 
 use crate::fast::dependencies::{RenderDependencies, StateVersion};
 use crate::fast::layers::COMPILED;

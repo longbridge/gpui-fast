@@ -27,7 +27,7 @@ mod room;
 
 use std::{cell::RefCell, ptr, rc::Rc, sync::OnceLock};
 
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use gpui::{Bounds, DevicePixels, ForegroundExecutor, Pixels, Point, PopupFrame, Scene, Size};
 use objc2::{
     class, msg_send,

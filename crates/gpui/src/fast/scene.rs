@@ -500,7 +500,7 @@ mod tests {
 /// paint).
 pub fn painted_path_key(path: &PaintedPath) -> (DrawOrder, u64) {
     use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = collections::FxHasher::default();
+    let mut hasher = gpui_util::collections::FxHasher::default();
     (std::rc::Rc::as_ptr(&path.tiles) as usize).hash(&mut hasher);
     for value in [
         path.bounds.origin.x.0,

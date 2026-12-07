@@ -33,7 +33,7 @@ use crate::{
     AnyView, App, Bounds, ContentMask, ElementId, EntityId, FocusId, GlobalElementId, HitboxId,
     LayoutId, Pixels, Point, StyleRefinement, View, ViewElement, Window,
 };
-use collections::FxHashSet;
+use gpui_util::collections::FxHashSet;
 use smallvec::SmallVec;
 use std::{any::TypeId, mem, ops::Range, rc::Rc};
 

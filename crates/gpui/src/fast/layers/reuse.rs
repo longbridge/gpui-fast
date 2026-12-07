@@ -188,6 +188,9 @@ pub(crate) fn carry_paint_records(
             .iter()
             .cloned(),
     );
+    next.painted_images.extend_from_slice(
+        &rendered.painted_images[range.start.painted_images_index..range.end.painted_images_index],
+    );
     next.input_handlers.extend(
         rendered.input_handlers[range.start.input_handlers_index..range.end.input_handlers_index]
             .iter_mut()
@@ -307,6 +310,8 @@ pub(crate) fn follow_paint(window: &mut Window, from: &Range<PaintIndex>, to: &P
             && b.input_handlers_index <= d.input_handlers_index
             && a.cursor_styles_index >= c.cursor_styles_index
             && b.cursor_styles_index <= d.cursor_styles_index
+            && a.painted_images_index >= c.painted_images_index
+            && b.painted_images_index <= d.painted_images_index
             && a.accessed_element_states_index >= c.accessed_element_states_index
             && b.accessed_element_states_index <= d.accessed_element_states_index
             && a.tab_handle_index >= c.tab_handle_index

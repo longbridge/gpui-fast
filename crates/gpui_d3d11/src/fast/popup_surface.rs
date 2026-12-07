@@ -28,7 +28,7 @@ use windows::Win32::{
 };
 
 use crate::{
-    DirectXRenderer,
+    D3D11Renderer as DirectXRenderer,
     directx_renderer::{
         BUFFER_COUNT, RENDER_TARGET_FORMAT, create_depth_stencil_texture_and_view,
         create_render_target_and_its_view, create_swap_chain_for_composition,
@@ -37,7 +37,7 @@ use crate::{
 };
 
 /// A popup window's swap chain and what drawing into it takes.
-pub(super) struct Surface {
+pub struct Surface {
     /// The devices it was made on: once the renderer's differ (a lost
     /// device was replaced), it is made again.
     device: ID3D11Device,
@@ -60,7 +60,7 @@ pub(super) struct Surface {
 /// Draws `scene` into the surface of popup window `hwnd`, `width` by
 /// `height` device pixels, making or remaking it first if needed, and
 /// presents it. Returns whether it drew: not while the renderer cannot.
-pub(super) fn draw(
+pub fn draw(
     renderer: &mut DirectXRenderer,
     slot: &mut Option<Surface>,
     hwnd: HWND,

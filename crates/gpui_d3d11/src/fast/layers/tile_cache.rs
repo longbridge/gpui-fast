@@ -9,8 +9,9 @@
 //! generation of could have changed in it, so it is rasterized again.
 
 use anyhow::{Context as _, Result};
-use collections::{FxHashMap, FxHashSet, hash_map::Entry};
 use gpui::{LayerKey, SceneLayers, TileCoord};
+use gpui_util::collections::{FxHashMap, FxHashSet};
+use std::collections::hash_map::Entry;
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
@@ -23,7 +24,6 @@ use windows::Win32::Graphics::{
     Dxgi::Common::DXGI_SAMPLE_DESC,
 };
 
-use crate::DirectXRenderer;
 use crate::directx_renderer::{GlobalParams, RENDER_TARGET_FORMAT};
 
 /// How much tile texture memory a window keeps, by default (spec §5.6).
@@ -347,7 +347,7 @@ impl TileCache {
 /// The frame's global parameters for a target of `width` × `height`: the
 /// gamma and contrast `DirectXRenderer::pre_draw` writes, with that viewport.
 pub(crate) fn global_params(width: u32, height: u32) -> GlobalParams {
-    let font_info = DirectXRenderer::get_font_info();
+    let font_info = crate::fast::frame::font_params();
     GlobalParams {
         gamma_ratios: font_info.gamma_ratios,
         viewport_size: [width as f32, height as f32],

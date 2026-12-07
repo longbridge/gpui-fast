@@ -64,7 +64,7 @@ use crate::{
     scene::{PaintOperation, Primitive},
     size,
 };
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
 use std::{
     any::TypeId,
@@ -1428,7 +1428,7 @@ fn end_row(window: &mut Window, list: Option<usize>) {
         crate::fast::dependencies::write_generation_now(),
     ));
     // A row laid out more than once this frame used its states each time.
-    let mut seen = collections::FxHashSet::default();
+    let mut seen = gpui_util::collections::FxHashSet::default();
     let layout_states = frame
         .row_layouts
         .iter()

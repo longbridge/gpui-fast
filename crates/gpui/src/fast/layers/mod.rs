@@ -24,7 +24,7 @@ pub(crate) mod wheel;
 pub(crate) mod work;
 
 use crate::{App, GlobalElementId, Window};
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 
 /// Whether scroll layers are compiled in: Linux (wgpu), macOS (Metal) and
 /// Windows (Direct3D 11).

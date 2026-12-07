@@ -35,7 +35,7 @@ use crate::{
     scene::{PaintOperation, Primitive},
     size as size2,
 };
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use std::{mem, ops::Range, rc::Rc};
 
 /// The side of a tile, in device pixels.

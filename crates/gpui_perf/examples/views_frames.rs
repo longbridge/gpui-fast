@@ -215,7 +215,7 @@ fn run_example() {
                 inactive_frame_interval: None,
                 ..Default::default()
             },
-            |_, cx| {
+            move |_, cx| {
                 cx.new(|cx| {
                     let labels: Vec<SharedString> = (0..LABELS)
                         .map(|n| SharedString::from(format!("{n:02}")))
@@ -244,7 +244,7 @@ fn run_example() {
                 })
             },
         )
-        .unwrap();
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

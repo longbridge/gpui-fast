@@ -13,7 +13,7 @@
 
 use std::{cell::RefCell, fmt::Debug};
 
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 
 use crate::{FocusHandle, FocusId};
 

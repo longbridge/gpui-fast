@@ -27,8 +27,8 @@ use std::{
     hash::{BuildHasher, Hash},
 };
 
-use collections::FxBuildHasher;
 use gpui_util::TypeIdHashBuilder;
+use gpui_util::collections::FxBuildHasher;
 
 use crate::{App, EntityId, Subscription};
 

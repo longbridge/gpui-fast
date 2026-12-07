@@ -7,7 +7,7 @@ use crate::{
     taffy::{MeasureFn, NodeContext, TaffyLayoutEngine, ToTaffy as _},
     util::round_to_device_pixel,
 };
-use collections::{FxHashMap, FxHashSet, FxHasher};
+use gpui_util::collections::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::SmallVec;
 use std::{
     any::Any,

@@ -2,7 +2,7 @@
 //! directly in the colour shader. Each child appends its geometry and restores
 //! the enclosing stack afterward; no mask render targets or passes are needed.
 
-use std::{path::PathBuf, slice};
+use std::slice;
 
 use anyhow::{Context as _, Result};
 use gpui::{AtlasTextureId, LayerFrame, Scene};
@@ -17,17 +17,6 @@ use windows::{
 
 use crate::directx_renderer::DirectXRenderPipelines;
 use crate::fast::frame::{FrameState, Target, draw_scene_masked, upload};
-
-pub(crate) fn shader_path(original: PathBuf, out_dir: &str) -> PathBuf {
-    if original
-        .file_name()
-        .is_some_and(|name| name == "shaders.hlsl")
-    {
-        PathBuf::from(out_dir).join("rounded_clip_shaders.hlsl")
-    } else {
-        original
-    }
-}
 
 pub(crate) fn group(scene: &Scene, texture: AtlasTextureId) -> Option<&LayerFrame> {
     if texture.index < 0xF100_0000 {
