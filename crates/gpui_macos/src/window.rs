@@ -2257,16 +2257,16 @@ impl PlatformWindow for MacWindow {
     }
 
     fn draw(&self, scene: &gpui::Scene) {
-        if let Some(view_link) = &self.2 {
-            view_link.did_present();
-        }
         let mut this = self.0.lock();
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
         crate::fast::anchored_popup::drawn(&this);
-        this.renderer.draw(scene);
+        let presented = this.renderer.draw(scene);
         drop(this);
+        if let Some(view_link) = &self.2 {
+            view_link.presented(presented);
+        }
         native_views::apply_layout(&self.0, native_view_layout);
     }
 
@@ -3788,10 +3788,11 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         return;
     };
     drop(lock);
-    frames.begin_frame();
+    let require_presentation = frames.begin_frame();
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
+        require_presentation,
         ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);
