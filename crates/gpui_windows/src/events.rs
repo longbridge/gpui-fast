@@ -271,7 +271,7 @@ impl WindowsWindowInner {
 
         self.state.logical_size.set(new_logical_size);
         if should_resize_renderer {
-            self.state.renderer.borrow_mut().resize(device_size);
+            crate::fast::device_recovery::resize(self, device_size);
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
@@ -338,6 +338,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self) -> Option<isize> {
+        crate::fast::teardown::on_destroy(&self.state.fast_teardown, self.hwnd);
         self.destroyed.set(true);
         // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
@@ -892,7 +893,7 @@ impl WindowsWindowInner {
         let is_maximized = self.state.is_maximized();
         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         self.state.scale_factor.set(new_scale_factor);
-        crate::fast::layers::release_tiles(&mut self.state.renderer.borrow_mut());
+        gpui_d3d11::fast::release_tiles(&mut self.state.renderer.borrow_mut());
         self.state.border_offset.update(handle).log_err();
 
         self.state
@@ -1362,8 +1363,8 @@ impl WindowsWindowInner {
         let graphics = lparam.0 as *const GraphicsSession;
         // The sender keeps the graphics handle alive for the synchronous message.
         let graphics = unsafe { &*graphics };
-        if let Err(err) = graphics.recover_renderer(&mut self.state.renderer.borrow_mut()) {
-            panic!("Device lost: {err}");
+        if !crate::fast::device_recovery::recover(self, graphics) {
+            return Some(0);
         }
         // Make sure the first `draw_window` after recovery (whether it comes
         // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in

@@ -13,13 +13,12 @@ pub fn stage() {
     }
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let shader_path = root.join("src/shaders.hlsl");
-    let alpha_path = root.join("src/alpha_correction.hlsl");
     println!("cargo:rerun-if-changed={}", shader_path.display());
-    println!("cargo:rerun-if-changed={}", alpha_path.display());
-    let source = source(
-        &std::fs::read_to_string(shader_path).unwrap(),
-        &std::fs::read_to_string(alpha_path).unwrap(),
-    );
+    // zed#67885 inlined alpha_correction.hlsl into shaders.hlsl; the include
+    // replacement in `source` is kept for sources that still include it.
+    let alpha_path = root.join("src/alpha_correction.hlsl");
+    let alpha = std::fs::read_to_string(alpha_path).unwrap_or_default();
+    let source = source(&std::fs::read_to_string(shader_path).unwrap(), &alpha);
     std::fs::write(generated_path(std::env::var("OUT_DIR").unwrap()), source).unwrap();
 }
 

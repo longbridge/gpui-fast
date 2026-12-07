@@ -3,6 +3,7 @@
 mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
+pub mod fast;
 
 use std::sync::{
     Arc,
@@ -28,7 +29,7 @@ pub struct FontRenderingParams {
 /// Shared D3D11 devices for windows in one graphics session.
 #[derive(Clone)]
 pub struct D3D11Session {
-    devices: DirectXDevices,
+    pub(crate) devices: DirectXDevices,
     disable_direct_composition: bool,
     invalidate_devices: Arc<AtomicBool>,
 }
@@ -85,6 +86,7 @@ impl D3D11Session {
             let device_lost = unsafe { graphics.devices.device.GetDeviceRemovedReason() };
             if let Err(error) = device_lost {
                 log::error!("DirectX device lost detected: {error:?}");
+                fast::on_device_removed(error.code().0);
             } else if !graphics.invalidate_devices.swap(false, Ordering::Acquire) {
                 return Ok(());
             }

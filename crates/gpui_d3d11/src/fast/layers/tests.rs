@@ -38,7 +38,7 @@ use windows::Win32::{
     },
 };
 
-use crate::DirectXAtlas;
+use crate::directx_atlas::DirectXAtlas;
 use crate::directx_renderer::{
     DirectXGlobalElements, DirectXRenderPipelines, RENDER_TARGET_FORMAT,
     create_depth_stencil_texture_and_view,
@@ -1115,11 +1115,7 @@ fn composition_whole_scene_matches_replayed_surface_pixels(cx: &mut gpui::TestAp
             )
         }
     }
-    use gpui::AppContext as _;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| cx.new(|_| View))
-            .unwrap()
-    });
+    let window = cx.add_window(|_, _| View);
     let mut harness = Harness::new().expect("composition regression requires Direct3D or WARP");
     window
         .update(cx, |_, window, cx| {
@@ -2050,11 +2046,7 @@ fn opaque_quad_after_rounded_clip_hides_preceding_quads_in_same_batch(
                 .child(gpui::div().absolute().inset_0().bg(rgba(0x0000ffff)))
         }
     }
-    use gpui::AppContext as _;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| cx.new(|_| View))
-            .unwrap()
-    });
+    let window = cx.add_window(|_, _| View);
     let mut harness = Harness::new().expect("depth regression requires Direct3D or WARP");
     window
         .update(cx, |_, window, cx| {

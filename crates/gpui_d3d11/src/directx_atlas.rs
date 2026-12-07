@@ -33,7 +33,7 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
 }
 
-pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
+pub(crate) struct DirectXAtlas(pub(crate) Mutex<AtlasState<DirectXAtlasTextures>>);
 
 pub(crate) struct DirectXAtlasTextures {
     device: ID3D11Device,

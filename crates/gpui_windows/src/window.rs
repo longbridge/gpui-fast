@@ -34,7 +34,7 @@ use crate::*;
 use gpui::*;
 
 pub(crate) struct WindowsWindow {
-    inner: Rc<WindowsWindowInner>,
+    pub(crate) inner: Rc<WindowsWindowInner>,
 }
 
 impl std::ops::Deref for WindowsWindow {
@@ -96,7 +96,7 @@ pub struct WindowsWindowState {
 }
 
 pub(crate) struct WindowsWindowInner {
-    hwnd: HWND,
+    pub(crate) hwnd: HWND,
     platform: Weak<WindowsPlatformInner>,
     pub(crate) destroyed: Cell<bool>,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
@@ -723,7 +723,11 @@ impl PlatformWindow for WindowsWindow {
             GetCursorPos(&mut point)
                 .context("unable to get cursor position")
                 .log_err();
-            ScreenToClient(self.inner.hwnd, &mut point).ok().log_err();
+            crate::fast::teardown::to_client(
+                &self.inner.state.fast_teardown,
+                self.inner.hwnd,
+                &mut point,
+            );
             point
         };
         logical_point(point.x as f32, point.y as f32, scale_factor)
@@ -950,12 +954,14 @@ impl PlatformWindow for WindowsWindow {
         match background_appearance {
             WindowBackgroundAppearance::Opaque => {
                 set_window_composition_attribute(hwnd, build_number, None, 0);
+                crate::fast::backdrop::clear(hwnd);
             }
             WindowBackgroundAppearance::Transparent => {
                 set_window_composition_attribute(hwnd, build_number, None, 2);
+                crate::fast::backdrop::clear(hwnd);
             }
             WindowBackgroundAppearance::Blurred => {
-                set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4);
+                crate::fast::backdrop::blur(hwnd, build_number);
             }
             WindowBackgroundAppearance::MicaBackdrop => {
                 // DWMSBT_MAINWINDOW => MicaBase
@@ -1711,7 +1717,7 @@ fn hide_dwm_border(hwnd: HWND, windows_build_number: u32) {
     }
 }
 
-fn set_window_composition_attribute(
+pub(crate) fn set_window_composition_attribute(
     hwnd: HWND,
     windows_build_number: u32,
     color: Option<Color>,

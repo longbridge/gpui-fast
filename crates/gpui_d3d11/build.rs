@@ -1,5 +1,8 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
+#[path = "src/fast/rounded_clip_shader_build.rs"]
+mod fast_rounded_clip_shader;
+
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -39,6 +42,7 @@ fn main() {
     if !targets_windows {
         return;
     }
+    crate::fast_rounded_clip_shader::stage();
     let debug_assertions = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
@@ -98,8 +102,7 @@ mod shader_compilation {
     };
 
     pub fn compile_shaders(out_dir: &Path, debug_assertions: bool) {
-        let shader_path =
-            PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/shaders.hlsl");
+        let shader_path = crate::fast_rounded_clip_shader::generated_path(out_dir);
         let fxc_path = find_fxc_compiler();
 
         let optimization_flags: &[&str] = if debug_assertions {

@@ -68,7 +68,7 @@ pub struct WindowsPlatform {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
-    drop_target_helper: Option<IDropTargetHelper>,
+    drop_target_helper: Option<crate::fast::drop_target_helper::LazyDropTargetHelper>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -422,7 +422,12 @@ impl WindowsPlatform {
         let graphics = GraphicsSession::new(self.disable_direct_composition)?;
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);
+        let fast_device = crate::fast::frame_schedule::WatchedDevice::new(&graphics);
+        let fast_recovered = crate::fast::frame_schedule::WatchedDevice::clone(&fast_device);
         let device_monitor = graphics.device_monitor(move |recovered| {
+            crate::fast::frame_schedule::WatchedDevice::recovered(&fast_recovered, recovered);
+            #[cfg(test)]
+            crate::fast::native_tests::recovery_started();
             // The UI thread must finish installing this borrowed snapshot before the
             // monitor resumes. Posting the pointer instead would outlive the borrow.
             unsafe {
@@ -433,6 +438,8 @@ impl WindowsPlatform {
                     Some(LPARAM(std::ptr::from_ref(recovered) as isize)),
                 );
             }
+            #[cfg(test)]
+            crate::fast::native_tests::recovery_locked();
             std::thread::sleep(std::time::Duration::from_millis(200));
             unsafe {
                 SendMessageW(
@@ -442,9 +449,11 @@ impl WindowsPlatform {
                     None,
                 );
             }
+            #[cfg(test)]
+            crate::fast::native_tests::recovery_finished();
         });
         *self.inner.state.graphics.borrow_mut() = Some(graphics);
-        self.begin_vsync_thread(device_monitor);
+        self.begin_vsync_thread(device_monitor, fast_device);
         Ok(())
     }
 
@@ -456,11 +465,17 @@ impl WindowsPlatform {
         self.inner.state.graphics.borrow_mut().take();
     }
 
-    fn begin_vsync_thread(&self, mut device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
+    fn begin_vsync_thread(
+        &self,
+        mut device_monitor: impl FnMut() -> Result<()> + Send + 'static,
+        fast_device: crate::fast::frame_schedule::WatchedDevice,
+    ) {
         let stop = Arc::new(AtomicBool::new(false));
         *self.vsync_stop.borrow_mut() = Some(stop.clone());
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
+        let fast_frame_wake =
+            crate::fast::frame_schedule::frame_wake(&self.inner.state.draw_coordinator);
 
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
@@ -468,7 +483,7 @@ impl WindowsPlatform {
                 let vsync_provider = VSyncProvider::new();
                 let mut fast_worker = crate::fast::frame_schedule::Worker::new(
                     fast_frame_wake,
-                    &directx_device.device,
+                    &crate::fast::frame_schedule::WatchedDevice::device(&fast_device),
                 );
                 while crate::fast::frame_schedule::Worker::wait(&fast_worker, &stop) {
                     let signal_source = crate::fast::frame_schedule::next(&vsync_provider);
@@ -477,8 +492,12 @@ impl WindowsPlatform {
                         break;
                     }
                     if let Err(err) = device_monitor() {
-                        panic!("Device lost: {err}");
+                        crate::fast::device_recovery::recovery_failed(err);
                     }
+                    crate::fast::frame_schedule::Worker::watch_recovered(
+                        &mut fast_worker,
+                        &fast_device,
+                    );
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
@@ -1250,11 +1269,20 @@ impl WindowsPlatformInner {
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
-            | WM_GPUI_DISPLAYS_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
-            #[cfg(feature = "d3d11")]
-            WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
-                self.handle_gpui_events(msg, wparam, lparam)
+            | WM_GPUI_DISPLAYS_CHANGED => {
+                crate::fast::app_borrow::handle_event(self, msg, wparam, lparam)
             }
+            #[cfg(feature = "d3d11")]
+            WM_GPUI_FORCE_UPDATE_WINDOW => {
+                crate::fast::app_borrow::handle_event(self, msg, wparam, lparam)
+            }
+            // The device monitor sends a pointer to a session snapshot that only lives until
+            // `SendMessageW` returns, so this one is never deferred (see `app_borrow`).
+            #[cfg(feature = "d3d11")]
+            WM_GPUI_GPU_DEVICE_LOST => {
+                crate::fast::app_borrow::handle_now(self, msg, wparam, lparam)
+            }
+            WM_TIMER => crate::fast::app_borrow::handle_timer(self, wparam),
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(handle),
             WM_QUERYENDSESSION => Some(1),
@@ -1809,7 +1837,7 @@ fn is_window_station_visible() -> bool {
     result.is_ok() && flags.dwFlags & WSF_VISIBLE as u32 != 0
 }
 
-const PLATFORM_WINDOW_CLASS_NAME: PCWSTR = w!("Zed::PlatformWindow");
+const PLATFORM_WINDOW_CLASS_NAME: PCWSTR = crate::fast::class_names::PLATFORM_WINDOW;
 
 fn register_platform_window_class() {
     let wc = WNDCLASSW {

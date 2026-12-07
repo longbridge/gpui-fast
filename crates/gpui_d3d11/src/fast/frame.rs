@@ -28,7 +28,7 @@ use crate::directx_renderer::{
 };
 use crate::fast::draw_state::DrawState;
 use crate::fast::layers::{TileCache, composite};
-use crate::{DirectXAtlas, DirectXRenderer};
+use crate::{D3D11Renderer as DirectXRenderer, directx_atlas::DirectXAtlas};
 
 /// The renderer's gpui-fast state, kept from frame to frame.
 #[derive(Default)]
@@ -509,10 +509,32 @@ fn set_depth_range(
     unsafe { context.RSSetViewports(Some(slice::from_ref(&viewport))) };
 }
 
+/// The platform's text rendering preferences. zed#67885 made them a renderer
+/// field; the scenes this module draws outside a renderer's own `pre_draw`
+/// (rounded clip content, layer tiles) read the latest ones from here. They
+/// are the same for every window of a platform.
+static FONT_PARAMS: parking_lot::RwLock<crate::FontRenderingParams> =
+    parking_lot::RwLock::new(crate::FontRenderingParams {
+        gamma_ratios: [0.0; 4],
+        grayscale_enhanced_contrast: 0.0,
+        subpixel_enhanced_contrast: 0.0,
+        is_bgr: false,
+    });
+
+/// Records the text rendering preferences a renderer was created with.
+pub(crate) fn set_font_params(params: crate::FontRenderingParams) {
+    *FONT_PARAMS.write() = params;
+}
+
+/// The latest text rendering preferences, see [`FONT_PARAMS`].
+pub(crate) fn font_params() -> crate::FontRenderingParams {
+    *FONT_PARAMS.read()
+}
+
 /// The globals a scene's draws read: the frame's, with `depth_scale`, and
 /// whether its quad pass draws opaque rectangles (`global_pad.x`).
 pub(crate) fn scene_globals(viewport: &D3D11_VIEWPORT, draws_opaque: bool) -> GlobalParams {
-    let font_info = crate::DirectXRenderer::get_font_info();
+    let font_info = font_params();
     GlobalParams {
         gamma_ratios: font_info.gamma_ratios,
         viewport_size: [viewport.Width, viewport.Height],

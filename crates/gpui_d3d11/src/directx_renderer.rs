@@ -1,10 +1,7 @@
 use std::{
     ops::Range,
     slice,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use anyhow::{Context, Result};
@@ -53,8 +50,8 @@ use windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
                 IDXGISwapChain1,
             },
@@ -68,20 +65,20 @@ use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
-const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+pub(crate) const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 /// Renders GPUI scenes into a window using Direct3D 11.
 pub struct D3D11Renderer {
     hwnd: HWND,
-    atlas: Arc<DirectXAtlas>,
-    devices: Option<DirectXRendererDevices>,
-    resources: Option<DirectXResources>,
-    globals: DirectXGlobalElements,
-    pipelines: DirectXRenderPipelines,
-    direct_composition: Option<DirectComposition>,
-    font_rendering_params: FontRenderingParams,
-    invalidate_devices: Arc<AtomicBool>,
+    pub(crate) atlas: Arc<DirectXAtlas>,
+    pub(crate) devices: Option<DirectXRendererDevices>,
+    pub(crate) resources: Option<DirectXResources>,
+    pub(crate) globals: DirectXGlobalElements,
+    pub(crate) pipelines: DirectXRenderPipelines,
+    pub(crate) direct_composition: Option<DirectComposition>,
+    pub(crate) font_rendering_params: FontRenderingParams,
+    pub(crate) invalidate_devices: Arc<AtomicBool>,
 
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -209,6 +206,7 @@ impl D3D11Renderer {
             .context("Creating DirectX devices")?;
         let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
         crate::fast::dynamic_textures::init(&devices.device, &devices.device_context);
+        crate::fast::frame::set_font_params(font_rendering_params);
 
         let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
             .context("Creating DirectX resources")?;
@@ -268,7 +266,8 @@ impl D3D11Renderer {
             subpixel_enhanced_contrast,
             is_bgr,
         } = self.font_rendering_params;
-        update_buffer(
+        crate::fast::globals::write_globals(
+            &self.globals,
             device_context,
             &[GlobalParams {
                 gamma_ratios,
@@ -328,8 +327,7 @@ impl D3D11Renderer {
                 .swap_chain
                 .Present(0, DXGI_PRESENT(0))
         };
-        #[cfg(test)]
-        crate::fast::native_tests::present(self.hwnd, self.direct_composition.is_some(), result.0);
+        crate::fast::on_present(self.hwnd, self.direct_composition.is_some(), result.0);
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -647,14 +645,10 @@ impl D3D11Renderer {
 
     /// Resizes the render target, requesting device recovery if the resize fails.
     pub fn resize(&mut self, new_size: Size<DevicePixels>) {
-        if let Err(error) = self.try_resize(new_size) {
-            log::error!("Failed to resize renderer, invalidating devices: {error}");
-            // The vsync thread must recreate the devices because the window lost its render target.
-            self.invalidate_devices.store(true, Ordering::Release);
-        }
+        crate::fast::device_recovery::resize(self, new_size);
     }
 
-    fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
+    pub(crate) fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
         if self.width == width && self.height == height {
