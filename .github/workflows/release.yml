@@ -88,8 +88,29 @@ jobs:
         run: python3 script/check-upstream
 
       - uses: oven-sh/setup-bun@v2
+        if: runner.os != 'Windows' || runner.environment == 'github-hosted'
         with:
           bun-version: '1.4.2'
+
+      # setup-bun links bunx to bun.exe, which the self-hosted Windows
+      # runner's service account may not do (EPERM): unpack bun into the
+      # runner's tool cache instead.
+      - name: Install Bun (self-hosted Windows)
+        if: runner.os == 'Windows' && runner.environment == 'self-hosted'
+        env:
+          BUN_VERSION: '1.4.2'
+        run: |
+          dir="$RUNNER_TOOL_CACHE/bun/$BUN_VERSION"
+          if [[ ! -x "$dir/bun.exe" ]]; then
+            curl -fsSL -o "$RUNNER_TEMP/bun.zip" \
+              "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-windows-x64.zip"
+            rm -rf "$RUNNER_TEMP/bun-windows-x64"
+            unzip -q -o "$RUNNER_TEMP/bun.zip" -d "$RUNNER_TEMP"
+            mkdir -p "$dir"
+            mv "$RUNNER_TEMP/bun-windows-x64/bun.exe" "$dir/"
+          fi
+          "$dir/bun.exe" --version
+          cygpath -w "$dir" >> "$GITHUB_PATH"
 
       - name: Prepare release manifests
         shell: bash
