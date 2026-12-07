@@ -18,6 +18,7 @@ crates = [
     "gpui",
     "gpui_apple",
     "gpui_wgpu",
+    "gpui_d3d11",
     "gpui_macos",
     "gpui_linux",
     "gpui_windows",

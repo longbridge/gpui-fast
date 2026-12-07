@@ -1,8 +1,9 @@
 # Publishing gpui-fast
 
-The release workflow publishes nine crates to crates.io: `gpui-fast`,
-`gpui-fast-macros`, `gpui-fast-apple`, `gpui-fast-wgpu`, `gpui-fast-macos`,
-`gpui-fast-linux`, `gpui-fast-windows`, `gpui-fast-web` and `gpui-fast-platform`.
+The release workflow publishes ten crates to crates.io: `gpui-fast`,
+`gpui-fast-macros`, `gpui-fast-apple`, `gpui-fast-wgpu`, `gpui-fast-d3d11`,
+`gpui-fast-macos`, `gpui-fast-linux`, `gpui-fast-windows`, `gpui-fast-web` and
+`gpui-fast-platform`.
 The macro crate preserves upstream's generated `gpui::` paths, including when
 an application also depends on GPUI Kit. Unmodified support crates use the
 published `gpui-pre-*` snapshot pinned in `release.toml`.
@@ -14,7 +15,7 @@ neither upstream Cargo manifests nor `release.toml` store the release version.
 Tags must point to commits already merged into `main`.
 
 1. Configure the repository Actions secret `CARGO_REGISTRY_TOKEN` with a
-   crates.io token permitted to publish all nine package names. The first
+   crates.io token permitted to publish all ten package names. The first
    publication also needs permission to create those packages.
 2. Merge the release workflow and subsequent release changes through a PR.
 3. Create and push a tag on the desired commit:
@@ -34,9 +35,9 @@ using version `0.999.0` for rehearsal, above any published release so that
 sibling requirements resolve to the packages being rehearsed rather than to
 releases on crates.io; the publish job is disabled for PRs.
 Validation includes `cargo publish --workspace --dry-run`, which packages and
-builds all nine archives against Cargo's temporary registry without uploading
+builds all ten archives against Cargo's temporary registry without uploading
 anything. Packaging the entire workspace supports unpublished sibling packages.
-The `release-crates` Actions artifact contains the nine rehearsed `.crate`
+The `release-crates` Actions artifact contains the ten rehearsed `.crate`
 archives for inspection.
 
 After the workflow is merged into `main`, it can also be run manually against
