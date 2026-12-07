@@ -22,7 +22,7 @@ test("publication validates caret sibling requirements and rejects exact pins", 
       manifests[crate] = {
         package: { name: fastName(crate), license: "Apache-2.0", description: "Release fixture",
           version: "0.1.6", edition: "2021", publish: ["crates-io"],
-          repository: config.repository, homepage: config.homepage },
+          repository: config.repository },
       };
     }
     manifests.gpui_platform.dependencies = {
