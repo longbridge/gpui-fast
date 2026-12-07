@@ -1,8 +1,6 @@
 name: Release
 
 on:
-  push:
-    tags: ['v*']
   pull_request:
     paths:
       - '.github/workflows/release.yml'
@@ -13,16 +11,6 @@ on:
       - 'script/release.test.ts'
       - 'LICENSE'
       - 'docs/releasing.md'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Existing release tag (first release: v0.1.0)'
-        required: true
-        type: string
-      dry_run:
-        description: 'Validate without uploading to crates.io'
-        default: true
-        type: boolean
 
 permissions:
   contents: read
@@ -70,18 +58,8 @@ jobs:
     steps: &validate
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.ref }}
           fetch-depth: 0
-
-      - name: Require a tag on main
-        if: github.event_name != 'pull_request'
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          git check-ref-format "refs/tags/$RELEASE_TAG"
-          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
-          git merge-base --is-ancestor HEAD origin/main
 
       - name: Check upstream constraints
         if: runner.os == 'Linux'
@@ -115,7 +93,7 @@ jobs:
       - name: Prepare release manifests
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.tag || (github.event_name == 'push' && github.ref_name) || 'v0.999.0' }}
+          RELEASE_TAG: v0.999.0
         run: |
           bun script/prepare-release.ts --tag "$RELEASE_TAG"
 
@@ -199,74 +177,3 @@ jobs:
     name: Validate (macos-latest)
     runs-on: macos-latest
     steps: *validate
-
-  publish:
-    name: Publish to crates.io
-    needs: validate
-    if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-      (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
-    runs-on: ${{ vars.RELEASE_RUNNERS != 'github' && fromJSON('["public", "Linux", "X64"]') || 'ubuntu-latest' }}
-    concurrency:
-      group: crates-io-publish
-      cancel-in-progress: false
-    steps: &publish
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref_name }}
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.4.2'
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-workspace
-          path: target/release-workspace
-
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential pkg-config \
-            libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
-            libvulkan1 libwayland-dev libx11-xcb-dev libxcb1-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
-
-      - name: Install Rust
-        if: runner.environment == 'github-hosted'
-        run: rustup show
-
-      - name: Install Rust (self-hosted)
-        if: runner.environment == 'self-hosted'
-        shell: bash
-        run: |
-          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
-          export PATH="$bin:$PATH"
-          command -v rustup || curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
-          # The toolchain of rust-toolchain.toml, not the machine's default.
-          rustup toolchain install
-          echo "$bin" >> "$GITHUB_PATH"
-
-      - uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
-        with:
-          workspaces: target/release-workspace
-
-      - name: Publish in dependency order
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: bun script/publish-release.ts --publish
-
-  # Published again from GitHub's runner when the self-hosted one failed:
-  # crates already on crates.io with the same contents are skipped, so it
-  # finishes what is left.
-  publish-github:
-    name: Publish to crates.io (GitHub)
-    needs: publish
-    if: ${{ !cancelled() && needs.publish.result == 'failure' && vars.RELEASE_RUNNERS != 'github' }}
-    runs-on: ubuntu-latest
-    concurrency:
-      group: crates-io-publish
-      cancel-in-progress: false
-    steps: *publish
