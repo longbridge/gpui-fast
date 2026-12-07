@@ -30,6 +30,16 @@ backend on nightly (matching upstream's Web example), and then publishes in
 dependency order. Cargo verifies each unpacked package before uploading it
 and waits until its version is available in the registry index.
 
+The Linux and Windows validations and the publication run on the
+organization's self-hosted runners (`public` + `Linux`/`Windows` + `X64`), so
+a release does not wait in the queue for GitHub's runners. macOS is validated
+on GitHub's runner in a job the publication does not wait for. If the
+self-hosted runners are down, set the repository variable
+`RELEASE_RUNNERS=github` and re-run: every job then uses GitHub's runners. A
+publication that fails on the self-hosted runner is retried on GitHub's
+automatically. To release an existing tag with the workflow on `main`, run
+`gh workflow run release.yml -f tag=vX.Y.Z -f dry_run=false`.
+
 Changes to release configuration also run the validation jobs on pull requests,
 using version `0.999.0` for rehearsal, above any published release so that
 sibling requirements resolve to the packages being rehearsed rather than to
