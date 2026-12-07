@@ -72,3 +72,9 @@ pub(crate) fn on_device_removed(status: i32) {
         hook(status);
     }
 }
+
+/// Lets the dynamic texture backend drop its device when the platform goes
+/// headless (`fast::dynamic_textures::release_device`).
+pub fn release_dynamic_texture_device() {
+    dynamic_textures::release_device();
+}

@@ -463,6 +463,8 @@ impl WindowsPlatform {
             crate::fast::frame_schedule::stop_vsync(stop, &self.inner.state.draw_coordinator);
         }
         self.inner.state.graphics.borrow_mut().take();
+        #[cfg(feature = "d3d11")]
+        gpui_d3d11::fast::release_dynamic_texture_device();
     }
 
     fn begin_vsync_thread(
