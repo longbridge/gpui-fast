@@ -31,7 +31,7 @@ dependency order. Cargo verifies each unpacked package before uploading it
 and waits until its version is available in the registry index.
 
 Tagged releases run on GitHub-hosted runners in native-shell/publisher. The source
-workflow dispatches the release using `PUBLISHER_DISPATCH_TOKEN`. Linux and Windows
+workflow dispatches the release using `NATIVE_SHELL_DISPATCH_TOKEN`. Linux and Windows
 validation gate publication, and macOS validates alongside them. To retry, run
 `gh workflow run gpui-fast.yml -R native-shell/publisher -f tag=vX.Y.Z -f dry_run=false`.
 
