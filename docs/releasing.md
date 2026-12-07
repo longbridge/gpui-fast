@@ -59,7 +59,7 @@ local rehearsal to test before creating that tag.
 
 `bun script/prepare-release.ts --tag v0.1.0` generates `target/release-workspace`.
 Only these generated copies receive package names, compatible sibling versions,
-registry dependency substitutions, repository/homepage URLs, descriptions,
+registry dependency substitutions, repository URLs, descriptions,
 READMEs and license files. Original manifests and Rust source stay unchanged.
 Published metadata retains upstream authors and adds Longbridge;
 the bundled license retains Zed's copyright and credits Longbridge's contributions.

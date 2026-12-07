@@ -87,13 +87,16 @@ export function prepare(config: ReleaseConfig, version: string, dest = DEST): vo
     Object.assign(pkg, {
       name: fastName(name), version, publish: ["crates-io"],
       edition: workspace.package.edition, repository: config.repository,
-      homepage: config.homepage, readme: "README.md", license: "Apache-2.0",
+      readme: "README.md", license: "Apache-2.0",
       documentation: `https://docs.rs/${fastName(name)}/${version}/${name}/`,
       description: `${name}: GPUI with gpui-fast rendering and layout optimizations`,
       autoexamples: false, autobenches: false, autotests: false,
       authors: [...new Set([...(pkg.authors ?? []), "Longbridge"])],
       include: ["/src/**", "/resources/**", "/build.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE"],
     });
+    // The homepage would only repeat the repository URL, which Cargo warns
+    // about (`cargo::redundant_homepage`), and upstream's points at gpui.rs.
+    delete pkg.homepage;
     delete pkg.metadata;
     manifest.lib.name = name;
     for (const field of ["lints", "example", "bench", "test", "dev-dependencies"]) delete manifest[field];

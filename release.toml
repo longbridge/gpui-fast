@@ -1,7 +1,6 @@
 # Metadata applied only to target/release-workspace, never upstream manifests.
 snapshot_version = "0.3.16"
 repository = "https://github.com/longbridge/gpui-fast"
-homepage = "https://github.com/longbridge/gpui-fast"
 # zed-scap's Windows backend requires the five-argument capture settings API.
 windows_capture_version = "=1.4.2"
 # Upstream pins a wgpu git revision for its unreleased Vulkan surface-drop fix

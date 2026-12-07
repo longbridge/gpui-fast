@@ -8,7 +8,6 @@ export const DEST = resolve(ROOT, "target/release-workspace");
 export interface ReleaseConfig {
   snapshot_version: string;
   repository: string;
-  homepage: string;
   windows_capture_version: string;
   wgpu_version: string;
   crates: string[];
