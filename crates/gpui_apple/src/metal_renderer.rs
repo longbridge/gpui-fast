@@ -134,6 +134,7 @@ pub struct MetalRenderer {
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
     pub(crate) fast_layers: crate::fast::layers::TileCache,
+    pub(crate) fast_missed_present: crate::fast::missed_present::MissedPresent,
     pub(crate) command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -404,6 +405,7 @@ impl MetalRenderer {
             opaque,
             shows_native_views: false,
             fast_layers: Default::default(),
+            fast_missed_present: crate::fast::missed_present::MissedPresent::default(),
             command_queue,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -469,18 +471,14 @@ impl MetalRenderer {
         // nothing to do
     }
 
-    /// Draws `scene` into the layer's next drawable and presents it. Returns
-    /// `false` only when a layer with a non-empty drawable size got no
-    /// drawable in time, so the caller can present the latest frame again
-    /// once one is free; other failures would fail again and return `true`.
-    pub fn draw(&mut self, scene: &Scene) -> bool {
+    pub fn draw(&mut self, scene: &Scene) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
                 log::error!(
                     "draw() called on headless renderer - use render_scene_to_image() instead"
                 );
-                return true;
+                return;
             }
         };
         // Native views sit beneath the layer, so it can only be opaque, and
@@ -491,10 +489,14 @@ impl MetalRenderer {
             layer.setOpaque(self.opaque && !shows_native_views);
         }
         let Some(drawable) = layer.nextDrawable() else {
-            let drawable_size = layer.drawableSize();
-            log::error!("failed to retrieve next drawable, drawable size: {drawable_size:?}");
-            return drawable_size.width < 1. || drawable_size.height < 1.;
+            log::error!(
+                "failed to retrieve next drawable, drawable size: {:?}",
+                layer.drawableSize()
+            );
+            crate::fast::missed_present::no_drawable(&self.fast_missed_present, &layer);
+            return;
         };
+        crate::fast::missed_present::got_drawable(&self.fast_missed_present);
         // The drawable was sized when the layer handed it out, which can be
         // before a resize the layer has since taken.
         let texture = drawable.texture();
@@ -507,7 +509,7 @@ impl MetalRenderer {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
-                return true;
+                return;
             }
         };
 
@@ -519,7 +521,6 @@ impl MetalRenderer {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
         }
-        true
     }
 
     pub(crate) fn render_frame(

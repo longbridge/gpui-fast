@@ -171,9 +171,6 @@ struct FrameDemand {
     woken: Cell<bool>,
     /// Whether GPUI has presented since the previous tick began.
     presented: Cell<bool>,
-    /// Whether GPUI's last present got no drawable, so the next tick must
-    /// present the latest frame again even if nothing re-rendered.
-    present_missed: Cell<bool>,
 }
 
 impl FrameDemand {
@@ -191,21 +188,9 @@ impl FrameDemand {
         self.active.get() && !self.presented.get()
     }
 
-    fn begin_frame(&self) -> bool {
+    fn begin_frame(&self) {
         self.woken.set(false);
         self.presented.set(false);
-        self.present_missed.replace(false)
-    }
-
-    fn presented(&self, presented: bool) {
-        if presented {
-            self.presented.set(true);
-            self.present_missed.set(false);
-        } else {
-            self.present_missed.set(true);
-            // Keep ticking so the next tick retries.
-            self.woken.set(true);
-        }
     }
 
     fn should_pause_after_frame(&self) -> bool {
@@ -270,12 +255,8 @@ impl DisplayLinkFrames {
         self.demand.woken.set(false);
     }
 
-    /// Records the outcome of a present (see `MetalRenderer::draw`). A present
-    /// that got no drawable does not count: the link keeps ticking and the
-    /// next tick asks GPUI to present the latest frame again
-    /// ([`Self::begin_frame`]).
-    pub fn presented(&self, presented: bool) {
-        self.demand.presented(presented);
+    pub fn did_present(&self) {
+        self.demand.presented.set(true);
     }
 
     /// Whether an input-triggered draw can present immediately without
@@ -284,10 +265,8 @@ impl DisplayLinkFrames {
         self.demand.can_draw_early()
     }
 
-    /// Begins a tick. Returns whether the previous present got no drawable,
-    /// so this tick must present even if GPUI has nothing new to draw.
-    pub fn begin_frame(&self) -> bool {
-        self.demand.begin_frame()
+    pub fn begin_frame(&self) {
+        self.demand.begin_frame();
     }
 
     /// Ends a tick, pausing the link if GPUI neither presented nor asked for
@@ -386,42 +365,6 @@ mod tests {
         assert!(
             demand.can_draw_early(),
             "stopping resets the presented flag"
-        );
-    }
-
-    #[test]
-    fn a_present_without_a_drawable_is_retried_on_the_next_tick() {
-        let demand = FrameDemand::default();
-        demand.active.set(true);
-
-        assert!(!demand.begin_frame());
-        demand.presented(false);
-        assert!(
-            !demand.should_pause_after_frame(),
-            "a present that got no drawable keeps the link running"
-        );
-        assert!(
-            demand.can_draw_early(),
-            "a present that got no drawable does not count as presented"
-        );
-
-        demand.stop();
-        demand.active.set(true);
-        assert!(
-            demand.begin_frame(),
-            "the next tick, even after the window was hidden, presents again"
-        );
-        demand.presented(true);
-        assert!(
-            !demand.begin_frame(),
-            "a present that got a drawable clears the retry"
-        );
-
-        demand.presented(false);
-        demand.presented(true);
-        assert!(
-            !demand.begin_frame(),
-            "a present between ticks, like an input-driven frame, also clears it"
         );
     }
 }

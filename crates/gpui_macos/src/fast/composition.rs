@@ -820,23 +820,32 @@ pub(crate) fn draw_composed(window_state: &Rc<Mutex<MacWindowState>>, scene: Com
         FrameSource::View(view_frames) => Some(view_frames.clone()),
         FrameSource::DisplayLink(_) => None,
     };
-    let presented = draw_surfaces(window_state, scene);
-    if let Some(view_frames) = view_frames {
-        view_frames.presented(presented);
+    if let Some(view_frames) = &view_frames {
+        view_frames.did_present();
     }
+    draw_surfaces(window_state, scene);
+    crate::fast::missed_present::after_draw(&window_state.lock(), view_frames.as_ref());
     // After the overlays' input regions are written: a GPUI overlay opened
     // under a still pointer takes the cursor back from the view below.
     unsafe { follow_native_cursor_now(window_state) };
 }
 
-/// Returns `false` when a surface got no drawable; see `MetalRenderer::draw`.
-fn draw_surfaces(window_state: &Rc<Mutex<MacWindowState>>, scene: ComposedScene<'_>) -> bool {
+/// Whether a GPUI surface above the base one got no drawable in its last
+/// present (see `fast::missed_present`).
+pub(crate) fn surfaces_missed_present(composition: &MacComposition) -> bool {
+    composition
+        .gpui_surfaces
+        .values()
+        .any(|surface| surface.renderer.fast_missed_present())
+}
+
+fn draw_surfaces(window_state: &Rc<Mutex<MacWindowState>>, scene: ComposedScene<'_>) {
     let mut lock = window_state.lock();
     let state = &mut *lock;
     let Some(base_surface) = state.fast_composition.base_surface else {
-        return state.renderer.draw(scene.scene());
+        state.renderer.draw(scene.scene());
+        return;
     };
-    let mut presented = true;
     let whole_scene = whole_scene_layer(scene.scene(), scene.layers());
     for (layer_index, layer) in scene.layers().iter().enumerate() {
         let replayed_scene;
@@ -847,14 +856,14 @@ fn draw_surfaces(window_state: &Rc<Mutex<MacWindowState>>, scene: ComposedScene<
                     Ok(surface_scene) => surface_scene,
                     Err(error) => {
                         log::error!("replaying AppKit composition scene: {error:#}");
-                        return presented;
+                        return;
                     }
                 };
                 &replayed_scene
             }
         };
         if layer.surface == base_surface {
-            presented &= state.renderer.draw(surface_scene);
+            state.renderer.draw(surface_scene);
         } else if let Some(surface) = state.fast_composition.gpui_surfaces.get_mut(&layer.surface) {
             let moved = {
                 let hitboxes = scene.layer_hitboxes(layer);
@@ -868,7 +877,7 @@ fn draw_surfaces(window_state: &Rc<Mutex<MacWindowState>>, scene: ComposedScene<
                 regions.extend(hitboxes.iter().cloned());
                 moved
             };
-            presented &= surface.renderer.draw(surface_scene);
+            surface.renderer.draw(surface_scene);
             let composition = &mut state.fast_composition;
             composition.cursor_views_moved |= moved && !composition.cursor_views.is_empty();
         } else {
@@ -878,7 +887,6 @@ fn draw_surfaces(window_state: &Rc<Mutex<MacWindowState>>, scene: ComposedScene<
             );
         }
     }
-    presented
 }
 
 /// `present` supplies the current frame's scene after `Frame::finish`.
