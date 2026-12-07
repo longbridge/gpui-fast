@@ -27,6 +27,12 @@ on:
 permissions:
   contents: read
 
+# Bash on every runner, Windows included: the self-hosted Rust setup adds
+# cargo to PATH in bash's form, and a multi-line step fails on any command.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: release-validation-${{ github.ref }}
   cancel-in-progress: false
