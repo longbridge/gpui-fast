@@ -20,6 +20,7 @@ use core_foundation::{
 use core_text::font_descriptor::CTFontDescriptor;
 use font_kit::{family_name::FamilyName, font::Font as FontKitFont, sources::mem::MemSource};
 use gpui::{Font, FontFallbacks, FontId};
+use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
 use std::collections::HashMap;
 
@@ -76,8 +77,8 @@ impl AppFallbacks {
 /// They are loaded again with new font IDs on their next request; the old
 /// IDs stay valid for lines already laid out with them.
 pub(crate) fn forget_cascades(
-    font_selections: &mut HashMap<Font, FontId>,
-    font_ids_by_font_key: &mut HashMap<FontKey, SmallVec<[FontId; 4]>>,
+    font_selections: &mut FxHashMap<Font, FontId>,
+    font_ids_by_font_key: &mut FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
 ) {
     font_selections.retain(|font, _| font.fallbacks.is_none());
     font_ids_by_font_key.retain(|key, _| key.font_fallbacks.is_none());

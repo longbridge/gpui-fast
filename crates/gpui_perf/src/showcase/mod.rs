@@ -280,7 +280,10 @@ pub fn run(auto: bool, demo: bool) {
             KeyBinding::new("down", SelectNext, Some(KEY_CONTEXT)),
             KeyBinding::new("up", SelectPrevious, Some(KEY_CONTEXT)),
         ]);
-        cx.open_window(
+        // This repository's GPUI opens windows asynchronously; the `gpui-pre`
+        // snapshot the `upstream` feature builds against still returns the
+        // window directly.
+        let window = cx.open_window(
             WindowOptions {
                 focus: true,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -300,8 +303,13 @@ pub fn run(auto: bool, demo: bool) {
                 Theme::follow(window, cx);
                 cx.new(|cx| Showcase::new(auto, demo, window, cx))
             },
-        )
-        .detach_and_log_err(cx);
+        );
+        #[cfg(not(feature = "upstream"))]
+        window.detach_and_log_err(cx);
+        #[cfg(feature = "upstream")]
+        if let Err(error) = window {
+            eprintln!("could not open the showcase window: {error}");
+        }
         cx.activate(true);
     });
 }
