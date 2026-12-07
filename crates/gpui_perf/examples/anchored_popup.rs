@@ -277,13 +277,13 @@ impl Root {
                 list
             },
         );
-        log(format!(
-            "open_window({}) returned after {:.2} ms",
-            if grab { "menu, grab" } else { "combobox" },
-            ms(requested_at)
-        ));
         cx.spawn(async move |this, cx| match result.await {
             Ok(handle) => {
+                log(format!(
+                    "open_window({}) finished after {:.2} ms",
+                    if grab { "menu, grab" } else { "combobox" },
+                    ms(requested_at)
+                ));
                 this.update(cx, |this, _| this.list = Some((mode, handle)))
                     .ok();
             }
@@ -627,9 +627,9 @@ impl ListPopup {
                 submenu
             },
         );
-        log(format!("submenu opened after {:.2} ms", ms(requested_at)));
         cx.spawn(async move |this, cx| {
             let submenu = result.await.ok();
+            log(format!("submenu opened after {:.2} ms", ms(requested_at)));
             this.update(cx, |this, _| this.submenu = submenu).ok();
         })
         .detach();
