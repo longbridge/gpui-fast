@@ -7,16 +7,12 @@ use gpui::{DevicePixels, Size};
 use crate::WindowsWindowInner;
 use crate::graphics::GraphicsSession;
 
-/// Forwarded to by `WindowsWindowInner::handle_size_change`.
+/// Forwarded to by `WindowsWindowInner::handle_size_change`. Requests a frame either way: it
+/// retries a pending resize, or wakes the VSync worker to act on devices a failed resize
+/// invalidated.
 pub(crate) fn resize(window: &WindowsWindowInner, size: Size<DevicePixels>) {
-    let pending = {
-        let mut renderer = window.state.renderer.borrow_mut();
-        renderer.resize(size);
-        gpui_d3d11::fast::device_recovery::pending_resize(&renderer)
-    };
-    if pending {
-        crate::fast::frame_schedule::FrameRequest::request(&window.state.fast_frame_request);
-    }
+    window.state.renderer.borrow_mut().resize(size);
+    crate::fast::frame_schedule::FrameRequest::request(&window.state.fast_frame_request);
 }
 
 /// Forwarded to by `WindowsWindowInner::draw_window`: retries a resize that failed. Retrying
