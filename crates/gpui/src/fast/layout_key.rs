@@ -4,7 +4,7 @@ use crate::{
     AnyElement, App, AvailableSpace, ElementId, Pixels, SharedString, Size, Window,
     fast::stats::FramePhaseTimes,
 };
-use collections::FxHasher;
+use gpui_util::collections::FxHasher;
 use smallvec::SmallVec;
 use std::{
     hash::{Hash, Hasher},

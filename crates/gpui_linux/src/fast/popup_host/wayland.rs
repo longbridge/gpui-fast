@@ -19,7 +19,7 @@
 
 use std::cell::RefCell;
 
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use gpui::{
     Anchor, AnchoredPlacement, Bounds, DevicePixels, Pixels, PlatformPopupHost,
     PlatformWindow as _, PopupFrame, Scene, point, px, size,

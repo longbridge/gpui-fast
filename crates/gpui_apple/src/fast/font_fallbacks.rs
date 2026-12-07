@@ -13,7 +13,6 @@
 //! font loaded out of the memory source, in its declared place. Fallbacks
 //! naming system fonts are built as before.
 
-use collections::HashMap;
 use core_foundation::{
     array::{CFArrayAppendValue, CFMutableArrayRef},
     base::TCFType,
@@ -22,6 +21,7 @@ use core_text::font_descriptor::CTFontDescriptor;
 use font_kit::{family_name::FamilyName, font::Font as FontKitFont, sources::mem::MemSource};
 use gpui::{Font, FontFallbacks, FontId};
 use smallvec::SmallVec;
+use std::collections::HashMap;
 
 use crate::text_system::FontKey;
 

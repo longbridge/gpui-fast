@@ -11,9 +11,9 @@
 //! separate `FontId` keeps slanted glyphs apart in the atlas without a new
 //! field in `RenderGlyphParams`.
 
-use collections::HashMap;
 use cosmic_text::Style;
 use gpui::{FontId, RenderGlyphParams};
+use std::collections::HashMap;
 use swash::{
     scale::{Render, Source},
     zeno::Transform,
@@ -54,7 +54,7 @@ pub(crate) fn for_request(
         return font_id;
     }
     let base = &state.loaded_fonts[font_id.0];
-    if base.is_known_emoji_font {
+    if base.has_color_glyphs {
         return font_id;
     }
     match state.font_system.db().face(base.font.id()) {

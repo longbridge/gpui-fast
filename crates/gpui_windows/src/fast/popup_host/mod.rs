@@ -47,7 +47,7 @@ mod uia;
 use std::{cell::RefCell, rc::Rc};
 
 use anyhow::{Context as _, Result};
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use gpui::{Bounds, Pixels, PlatformPopupHost, Point, PopupFrame, Scene, point, px, size};
 use gpui_util::ResultExt;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};

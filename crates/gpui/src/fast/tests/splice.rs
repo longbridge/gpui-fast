@@ -7,7 +7,7 @@ use crate::{
     AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, TestAppContext, Window, div, px,
 };
-use collections::FxHashSet;
+use gpui_util::collections::FxHashSet;
 use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 
 /// What `kept_keys` has to give: every key that is no gap's, in order.

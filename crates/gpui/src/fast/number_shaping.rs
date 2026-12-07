@@ -19,10 +19,10 @@
 //! differ is left to the platform from then on.
 
 use crate::{
-    FontId, FontRun, GlyphId, LineLayout, Pixels, PlatformTextSystem, ShapedGlyph, ShapedRun,
-    point, px,
+    FontId, FontRun, GlyphId, LineLayout, Pixels, PlatformTextSystem, ShapedGlyph, ShapedGlyphs,
+    ShapedRun, point, px,
 };
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 
 /// The characters numbers are put together from. Letters other than the
 /// units `K`, `M`, `G`, `B` and `T`, and anything a font might shape in
@@ -195,7 +195,10 @@ fn put_together(
         width: px(x + last.advance),
         ascent: font.ascent,
         descent: font.descent,
-        runs: vec![ShapedRun { font_id, glyphs }],
+        runs: vec![ShapedRun {
+            font_id,
+            glyphs: ShapedGlyphs::from_vec(glyphs),
+        }],
         len: bytes.len(),
     })
 }
@@ -218,7 +221,7 @@ fn glyph(
         &[FontRun { len: 1, font_id }],
     );
     let glyph = match layout.runs.as_slice() {
-        [run] if run.font_id == font_id => match run.glyphs.as_slice() {
+        [run] if run.font_id == font_id => match &run.glyphs[..] {
             [shaped] if shaped.position == point(px(0.), px(0.)) && shaped.index == 0 => {
                 font.ascent = layout.ascent;
                 font.descent = layout.descent;
@@ -259,7 +262,7 @@ fn kerning(
         &[FontRun { len: 2, font_id }],
     );
     let kerning = match layout.runs.as_slice() {
-        [run] if run.font_id == font_id => match run.glyphs.as_slice() {
+        [run] if run.font_id == font_id => match &run.glyphs[..] {
             [first, second]
                 if first.id == left_glyph.id
                     && second.id == right_glyph.id

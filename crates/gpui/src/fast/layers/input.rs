@@ -14,7 +14,7 @@ use crate::{
     fast::layers::{COMPILED, Layer, policy::Decision},
     fast::splice::view_entity,
 };
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},

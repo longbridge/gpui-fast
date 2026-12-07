@@ -24,7 +24,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use gpui::{
     Bounds, ComposedScene, CompositionSurfaceId, DevicePixels, PlatformCompositionSurface,
     PlatformCompositionSurfaceContent, PlatformSurfaceAttachment, Point,

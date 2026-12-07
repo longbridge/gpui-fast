@@ -1,4 +1,3 @@
-use collections::{HashMap, HashSet};
 use core_foundation::base::TCFType;
 use core_graphics::geometry::CGAffineTransform;
 use core_text::{
@@ -8,6 +7,7 @@ use core_text::{
 use font_kit::{font::Font, properties::Style};
 use gpui::{FontId, FontStyle};
 use pathfinder_geometry::transform2d::Transform2F;
+use std::collections::{HashMap, HashSet};
 
 unsafe extern "C" {
     fn CTFontCreateCopyWithAttributes(

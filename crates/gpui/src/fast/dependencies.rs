@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
 };
 
-use collections::{FxHashMap, FxHashSet, TypeIdHashMap};
+use gpui_util::collections::{FxHashMap, FxHashSet, TypeIdHashMap};
 use smallvec::SmallVec;
 
 use crate::{App, Context, Entity, EntityId, EntityMap, ListOffset};

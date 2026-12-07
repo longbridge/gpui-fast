@@ -10,6 +10,7 @@ mod events;
 mod fast;
 mod keyboard;
 mod pasteboard;
+mod quick_look;
 mod system_notifications;
 
 #[cfg(feature = "screen-capture")]

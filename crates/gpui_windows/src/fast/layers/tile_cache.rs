@@ -9,7 +9,7 @@
 //! generation of could have changed in it, so it is rasterized again.
 
 use anyhow::{Context as _, Result};
-use collections::{FxHashMap, FxHashSet, hash_map::Entry};
+use gpui_util::collections::{FxHashMap, FxHashSet, hash_map::Entry};
 use gpui::{LayerKey, SceneLayers, TileCoord};
 use windows::Win32::Graphics::{
     Direct3D11::{

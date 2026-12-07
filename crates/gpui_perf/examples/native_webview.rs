@@ -1427,12 +1427,14 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                     }
                 },
             );
-            if let Err(error) = result {
-                eprintln!("failed to open native WebView example: {error:#}");
-                cx.quit();
-                return;
-            }
             cx.activate(true);
+            cx.spawn(async move |cx| {
+                if let Err(error) = result.await {
+                    eprintln!("failed to open native WebView example: {error:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
     }
 

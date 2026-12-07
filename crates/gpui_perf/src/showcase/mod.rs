@@ -296,12 +296,12 @@ pub fn run(auto: bool, demo: bool) {
                 inactive_frame_interval: None,
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 Theme::follow(window, cx);
                 cx.new(|cx| Showcase::new(auto, demo, window, cx))
             },
         )
-        .unwrap();
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use collections::FxHashSet;
+use gpui_util::collections::FxHashSet;
 
 use crate::{
     AnyWindowHandle, App, AppContext as _, Empty, Entity, EntityId, TestAppContext,

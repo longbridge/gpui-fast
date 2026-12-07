@@ -902,117 +902,124 @@ fn main() {
             })
             .flatten();
         let bounds = Bounds::centered(display, size(px(420.), px(180.)), cx);
-        let mut views = None;
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    display_id: display,
-                    titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("Beyond the window".into()),
-                        ..Default::default()
-                    }),
-                    // Not capped while unfocused, so that `--perf` does not
-                    // depend on focus.
-                    inactive_frame_interval: None,
+        let views = Rc::new(RefCell::new(None));
+        let views_in_window = views.clone();
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                display_id: display,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Beyond the window".into()),
                     ..Default::default()
-                },
-                |window, cx| {
-                    let menu = cx.new(|_| MenuButton {
-                        open: matches!(perf_case, Some(Case::Menu | Case::Scroll)),
-                        submenu_open: false,
-                        highlighted: None,
-                        sub_highlighted: None,
-                        selected: None,
-                        button_bounds: Rc::default(),
-                        more_bounds: Rc::default(),
-                        submenu_bounds: Rc::default(),
-                        rows: ScrollHandle::new(),
-                        renders: 0,
-                    });
-                    let hint = cx.new(|_| Hint {
-                        shown: false,
-                        pinned: perf_case == Some(Case::Hint),
-                        bounds: Rc::default(),
-                    });
-                    // Out of `--perf`'s frames: its caret blinks.
-                    let keyboard = perf_case
-                        .is_none()
-                        .then(|| cx.new(|cx| keyboard::Keyboard::new(window, cx)));
-                    let clock = cx.new(|cx| {
-                        if perf_case.is_none() {
-                            cx.spawn(async move |clock: gpui::WeakEntity<Clock>, cx| {
-                                loop {
-                                    wait(cx, 250).await;
-                                    let ticked = clock.update(cx, |clock, cx| {
-                                        clock.ticks += 1;
-                                        cx.notify();
-                                    });
-                                    if ticked.is_err() {
-                                        break;
-                                    }
+                }),
+                // Not capped while unfocused, so that `--perf` does not
+                // depend on focus.
+                inactive_frame_interval: None,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let menu = cx.new(|_| MenuButton {
+                    open: matches!(perf_case, Some(Case::Menu | Case::Scroll)),
+                    submenu_open: false,
+                    highlighted: None,
+                    sub_highlighted: None,
+                    selected: None,
+                    button_bounds: Rc::default(),
+                    more_bounds: Rc::default(),
+                    submenu_bounds: Rc::default(),
+                    rows: ScrollHandle::new(),
+                    renders: 0,
+                });
+                let hint = cx.new(|_| Hint {
+                    shown: false,
+                    pinned: perf_case == Some(Case::Hint),
+                    bounds: Rc::default(),
+                });
+                // Out of `--perf`'s frames: its caret blinks.
+                let keyboard = perf_case
+                    .is_none()
+                    .then(|| cx.new(|cx| keyboard::Keyboard::new(window, cx)));
+                let clock = cx.new(|cx| {
+                    if perf_case.is_none() {
+                        cx.spawn(async move |clock: gpui::WeakEntity<Clock>, cx| {
+                            loop {
+                                wait(cx, 250).await;
+                                let ticked = clock.update(cx, |clock, cx| {
+                                    clock.ticks += 1;
+                                    cx.notify();
+                                });
+                                if ticked.is_err() {
+                                    break;
                                 }
-                            })
-                            .detach();
-                        }
-                        Clock { ticks: 0 }
-                    });
-                    let card = cx.new(|_| Card {
-                        open: false,
-                        bounds: Rc::default(),
-                    });
-                    views = Some((menu.clone(), clock.clone()));
-                    cx.new(|_| Root {
-                        menu,
-                        hint,
-                        card,
-                        clock,
-                        keyboard,
-                    })
-                },
-            )
-            .unwrap();
-        cx.activate(true);
-        let (menu, clock) = views.unwrap();
-        let window: gpui::AnyWindowHandle = window.into();
-        if let Some(case) = perf_case {
-            let perf = Rc::new(RefCell::new(Perf {
-                case,
-                frames: 0,
-                last: None,
-                cpu: Vec::with_capacity(MEASURED_FRAMES),
-                wall: Vec::with_capacity(MEASURED_FRAMES),
-            }));
-            window
-                .update(cx, |_, window, _| {
-                    window
-                        .on_next_frame(move |window, cx| perf_frame(perf, menu, clock, window, cx));
+                            }
+                        })
+                        .detach();
+                    }
+                    Clock { ticks: 0 }
+                });
+                let card = cx.new(|_| Card {
+                    open: false,
+                    bounds: Rc::default(),
+                });
+                *views_in_window.borrow_mut() = Some((menu.clone(), clock.clone()));
+                cx.new(|_| Root {
+                    menu,
+                    hint,
+                    card,
+                    clock,
+                    keyboard,
                 })
-                .ok();
-            return;
-        }
-        if stats {
-            let menu = menu.clone();
-            cx.spawn(async move |cx| {
-                loop {
-                    wait(cx, 1000).await;
-                    let Ok((renders, stats)) = window.update(cx, |_, window, cx| {
-                        (menu.read(cx).renders, window.layout_stats())
-                    }) else {
-                        break;
-                    };
-                    log(format!(
-                        "menu rendered {renders} times; scroll layer frames composited {}, \
-                         repainted {}",
-                        stats.layer_frames_composited, stats.layer_frames_repainted
-                    ));
+            },
+        );
+        cx.activate(true);
+        cx.spawn(async move |cx| {
+            let window = opening.await?;
+            cx.update(|cx| {
+                let (menu, clock) = views.borrow_mut().take().expect("root views built");
+                let window: gpui::AnyWindowHandle = window.into();
+                if let Some(case) = perf_case {
+                    let perf = Rc::new(RefCell::new(Perf {
+                        case,
+                        frames: 0,
+                        last: None,
+                        cpu: Vec::with_capacity(MEASURED_FRAMES),
+                        wall: Vec::with_capacity(MEASURED_FRAMES),
+                    }));
+                    window
+                        .update(cx, |_, window, _| {
+                            window.on_next_frame(move |window, cx| {
+                                perf_frame(perf, menu, clock, window, cx)
+                            });
+                        })
+                        .ok();
+                    return Ok(());
                 }
+                if stats {
+                    let menu = menu.clone();
+                    cx.spawn(async move |cx| {
+                        loop {
+                            wait(cx, 1000).await;
+                            let Ok((renders, stats)) = window.update(cx, |_, window, cx| {
+                                (menu.read(cx).renders, window.layout_stats())
+                            }) else {
+                                break;
+                            };
+                            log(format!(
+                                "menu rendered {renders} times; scroll layer frames composited {}, \
+                         repainted {}",
+                                stats.layer_frames_composited, stats.layer_frames_repainted
+                            ));
+                        }
+                    })
+                    .detach();
+                }
+                if run_bench {
+                    bench(menu, cx);
+                }
+                anyhow::Ok(())
             })
-            .detach();
-        }
-        if run_bench {
-            bench(menu, cx);
-        }
+        })
+        .detach_and_log_err(cx);
     });
 }
 

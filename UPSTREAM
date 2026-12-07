@@ -3,11 +3,11 @@
 
 # The repository and commit the upstream directories below were imported from.
 zed_repository = "https://github.com/zed-industries/zed"
-zed_commit = "a36d4850f3c087bfef8a3552e2e15d72d97efdf4"
+zed_commit = "344bcda06a42124147911e689684d48a8853ef6b"
 
 # Our commit holding that import unchanged: `git show <import_commit>:<path>`
 # is upstream's version of <path> without needing a zed checkout.
-import_commit = "d8c534216509adcc2c99ba2498531ed3eb81f8d1"
+import_commit = "f0f83e0fd54b2c3c9b3ba65ae765128a78ee8016"
 
 # Directories that are copies of zed's directories at the same paths. Every
 # other directory (crates/gpui_perf, docs, script) is gpui-fast's own.
@@ -16,6 +16,7 @@ tracked = [
     "crates/collections",
     "crates/gpui",
     "crates/gpui_apple",
+    "crates/gpui_d3d11",
     "crates/gpui_ios",
     "crates/gpui_linux",
     "crates/gpui_macos",
