@@ -64,7 +64,11 @@ export function validate(config: ReleaseConfig, dest = DEST): string {
   return [...versions][0];
 }
 
-export async function publish(config: ReleaseConfig, version: string): Promise<void> {
+// `verify: false` skips Cargo's build of each unpacked archive. Only for the
+// release workflow in native-shell/publisher, whose validation jobs built the
+// same prepared workspace with `cargo publish --workspace --dry-run` in the
+// same run.
+export async function publish(config: ReleaseConfig, version: string, verify = true): Promise<void> {
   // Check every existing version before uploading anything. Matching archive
   // checksums permit resuming a partial release without accepting different code.
   const existing = new Set<string>();
@@ -85,19 +89,22 @@ export async function publish(config: ReleaseConfig, version: string): Promise<v
       console.log(`Already published with identical contents: ${crate}@${version}`);
       continue;
     }
-    // Cargo verifies the unpacked archive and waits for index availability.
-    cargo("publish", crate, "--registry", "crates-io");
+    // Cargo verifies the unpacked archive (unless told not to) and waits for
+    // index availability.
+    cargo("publish", crate, "--registry", "crates-io", ...(verify ? [] : ["--no-verify"]));
   }
 }
 
 if (import.meta.main) {
   try {
     const { values } = parseArgs({ args: Bun.argv.slice(2), options: {
-      publish: { type: "boolean" }, "dry-run": { type: "boolean" }, help: { type: "boolean" },
+      publish: { type: "boolean" }, "dry-run": { type: "boolean" }, "no-verify": { type: "boolean" },
+      help: { type: "boolean" },
     } });
-    if (values.help) console.log("Usage: bun script/publish-release.ts [--dry-run | --publish]");
+    if (values.help) console.log("Usage: bun script/publish-release.ts [--dry-run | --publish [--no-verify]]");
     else {
       if (values.publish && values["dry-run"]) throw new Error("--publish and --dry-run are mutually exclusive");
+      if (values["no-verify"] && !values.publish) throw new Error("--no-verify only applies to --publish");
       const config = readConfig();
       const version = validate(config);
       // Workspace packaging needs a complete lockfile to resolve unpublished
@@ -105,7 +112,7 @@ if (import.meta.main) {
       if ((values.publish || values["dry-run"]) && !existsSync(resolve(DEST, "Cargo.lock"))) {
         run(["cargo", "generate-lockfile", "--manifest-path", resolve(DEST, "Cargo.toml")]);
       }
-      if (values.publish) await publish(config, version);
+      if (values.publish) await publish(config, version, !values["no-verify"]);
       else if (values["dry-run"]) run([
         "cargo", "publish", "--manifest-path", resolve(DEST, "Cargo.toml"),
         "--workspace", "--dry-run", "--allow-dirty", "--registry", "crates-io",

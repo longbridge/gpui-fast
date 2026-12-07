@@ -27,8 +27,12 @@ Tags must point to commits already merged into `main`.
 
 Pushing `v*` runs validation on Linux, macOS and Windows, checks the Web
 backend on nightly (matching upstream's Web example), and then publishes in
-dependency order. Cargo verifies each unpacked package before uploading it
-and waits until its version is available in the registry index.
+dependency order, waiting until each version is available in the registry
+index. The publication passes `--no-verify`: the validation jobs of the same
+run already built every prepared package with `cargo publish --workspace
+--dry-run`, so Cargo does not build them a second time before uploading.
+Without `--no-verify` (the default, for publishing from a machine that did not
+rehearse first), Cargo builds each unpacked package before uploading it.
 
 Tagged releases run on GitHub-hosted runners in native-shell/publisher. The source
 workflow dispatches the release using `NATIVE_SHELL_DISPATCH_TOKEN`. Linux and Windows
