@@ -14,6 +14,10 @@ use std::{
 /// before building the grid costs less than going on without it.
 const REPLAY_SEARCH_BUDGET: usize = 1 << 15;
 
+/// How far ahead in `previous` a replay looks to resynchronise after bounds
+/// are inserted, removed, or replaced in place.
+const RESYNC_LOOKAHEAD: usize = 64;
+
 /// The side of a grid cell, in the units of the bounds. A frame's bounds are
 /// mostly a few dozen scaled pixels across, so each takes a cell or a few.
 const CELL_SIZE: f64 = 64.;
@@ -24,6 +28,47 @@ const MAX_CELLS_PER_AXIS: usize = 256;
 
 /// No entry: the end of a cell's list.
 const NONE: u32 = u32::MAX;
+
+/// Precomputed axis-aligned edges (`min`, `max`) of a [`Bounds`], avoiding
+/// repeated `origin + size` additions during grid queries and inserts.
+#[derive(Clone, Debug)]
+struct Rect<U> {
+    min_x: U,
+    min_y: U,
+    max_x: U,
+    max_y: U,
+}
+
+impl<U> Rect<U>
+where
+    U: Clone + Debug + Default + PartialOrd + Add<U, Output = U>,
+{
+    #[inline]
+    fn from_bounds(bounds: &Bounds<U>) -> Self {
+        Rect {
+            min_x: bounds.origin.x.clone(),
+            min_y: bounds.origin.y.clone(),
+            max_x: bounds.origin.x.clone() + bounds.size.width.clone(),
+            max_y: bounds.origin.y.clone() + bounds.size.height.clone(),
+        }
+    }
+
+    /// Whether this rectangle spans a non-empty open area after adding its
+    /// extent to its origin, which is what it takes to be kept in cells or
+    /// searched for through them.
+    #[inline]
+    fn has_area(&self) -> bool {
+        self.max_x > self.min_x && self.max_y > self.min_y
+    }
+
+    #[inline]
+    fn intersects(&self, other: &Self) -> bool {
+        self.min_x < other.max_x
+            && self.max_x > other.min_x
+            && self.min_y < other.max_y
+            && self.max_y > other.min_y
+    }
+}
 
 /// Hands out orderings for bounds inserted one after another, each one
 /// greater than that of every bounds inserted before it that it intersects,
@@ -44,20 +89,25 @@ where
     grid: Grid<U>,
     /// The bounds with the greatest ordering so far, and that ordering: a
     /// search that meets it has its answer at once.
-    max: Option<(Bounds<U>, u32)>,
+    max: Option<(Rect<U>, u32)>,
     /// The bounds inserted since the tree was last cleared, in order, each
     /// with the ordering it was given.
     recorded: Vec<(Bounds<U>, u32)>,
     /// What `recorded` held when the tree was cleared.
     previous: Vec<(Bounds<U>, u32)>,
+    /// The next position in `previous` expected while replaying. Advancing it
+    /// independently of `recorded.len()` lets replay resynchronise across
+    /// insertions and deletions without falling back to the grid.
+    previous_cursor: usize,
     /// Whether the tree is still being replayed rather than built: every
     /// ordering since it was cleared has been found without it, and it is
     /// built from `recorded` once that stops paying.
     replaying: bool,
-    /// While replaying, every bounds whose entry differs from the one in the
-    /// same position in `previous` — in its bounds or in its ordering — in
-    /// both its old and its new form. An insert that matches `previous` and
-    /// meets none of them has the ordering it had then.
+    /// While replaying, every bounds in `previous[..previous_cursor]` or
+    /// `recorded` not paired 1-to-1 with an identical `(bounds, order)` entry
+    /// in the other. An insert matching `previous[match_ix]` that meets none
+    /// of them (nor anything skipped before `match_ix`) has the ordering it
+    /// had then.
     changed: ChangedBounds<U>,
     /// How many more bounds replaying may compare against, over every search
     /// it makes, before the tree is built instead.
@@ -81,7 +131,11 @@ where
     entries: Vec<Entry<U>>,
     /// Bounds without a positive width and height. Such bounds may still
     /// meet others, `intersects` being what it is, but have no cells.
-    degenerate: Vec<(Bounds<U>, u32)>,
+    degenerate: Vec<(Rect<U>, u32)>,
+    /// Whether anything has been added to `cells`, `entries`, or `degenerate`
+    /// since the grid was last cleared. Kept false on fully replayed frames so
+    /// [`Grid::clear`] does not zero `cells` again.
+    dirty: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -107,7 +161,7 @@ struct Entry<U>
 where
     U: Clone + Debug + Default + PartialEq,
 {
-    bounds: Bounds<U>,
+    rect: Rect<U>,
     order: u32,
     /// The greatest ordering of this entry and every one after it in its
     /// list, so a search stops as soon as the rest can't raise its result.
@@ -125,22 +179,34 @@ struct Span {
 }
 
 impl Span {
+    #[inline]
     fn new(start: f64, end: f64, cells: usize) -> Self {
+        let first_cell = cell_at(start, cells);
+        let mut last_cell = cell_at(end, cells);
+        // A non-degenerate span ending exactly on a cell's left edge never
+        // enters that cell, and any bounds intersecting it must start strictly
+        // before that edge (so in `..last_cell`). Trimming it keeps cell-aligned
+        // quads out of the neighbouring column or row.
+        if last_cell > first_cell && start < end && end == cell_start(last_cell) {
+            last_cell -= 1;
+        }
         Span {
             start,
             end,
-            first_cell: cell_at(start, cells),
-            last_cell: cell_at(end, cells),
+            first_cell,
+            last_cell,
         }
     }
 
     /// Whether this span reaches into the interior of `cell`, of `cells`,
     /// rather than stopping at one of its edges.
+    #[inline]
     fn enters(&self, cell: usize, cells: usize) -> bool {
         self.start < cell_end(cell, cells) && self.end > cell_start(cell)
     }
 
     /// Whether this span covers all of `cell`, of `cells`.
+    #[inline]
     fn covers(&self, cell: usize, cells: usize) -> bool {
         self.start <= cell_start(cell) && self.end >= cell_end(cell, cells)
     }
@@ -208,6 +274,9 @@ where
         + Into<f64>,
 {
     fn clear(&mut self) {
+        if self.bounds.is_empty() {
+            return;
+        }
         self.bounds.clear();
         self.rows = [0; CHANGED_CELLS];
         self.unmarked = false;
@@ -281,46 +350,60 @@ where
         + Into<f64>,
 {
     fn clear(&mut self) {
+        if !self.dirty {
+            return;
+        }
         self.cells.fill(Cell::EMPTY);
         self.entries.clear();
         self.degenerate.clear();
+        self.dirty = false;
     }
 
-    /// Whether `bounds` has a positive width and height, and an origin that
-    /// is a number, which is what it takes to be kept in cells or searched
-    /// for through them.
-    #[allow(clippy::eq_op)]
-    fn has_area(bounds: &Bounds<U>) -> bool {
-        bounds.size.width > U::default()
-            && bounds.size.height > U::default()
-            && bounds.origin.x == bounds.origin.x
-            && bounds.origin.y == bounds.origin.y
-    }
-
-    /// Where `bounds` lies along each axis.
-    fn spans(&self, bounds: &Bounds<U>) -> (Span, Span) {
-        let right = bounds.origin.x.clone() + bounds.size.width.clone();
-        let bottom = bounds.origin.y.clone() + bounds.size.height.clone();
+    #[inline]
+    fn spans(&self, rect: &Rect<U>) -> (Span, Span) {
         (
-            Span::new(bounds.origin.x.clone().into(), right.into(), self.columns),
-            Span::new(bounds.origin.y.clone().into(), bottom.into(), self.rows),
+            Span::new(
+                rect.min_x.clone().into(),
+                rect.max_x.clone().into(),
+                self.columns,
+            ),
+            Span::new(
+                rect.min_y.clone().into(),
+                rect.max_y.clone().into(),
+                self.rows,
+            ),
         )
     }
 
-    /// How many columns and rows a grid needs to hold `bounds` without
-    /// keeping it in its last column or row, if more than it has.
-    fn needs(&self, bounds: &Bounds<U>) -> Option<(usize, usize)> {
-        let right: f64 = (bounds.origin.x.clone() + bounds.size.width.clone()).into();
-        let bottom: f64 = (bounds.origin.y.clone() + bounds.size.height.clone()).into();
+    /// How many columns and rows a grid should grow to in order to hold a
+    /// bounds reaching `(right, bottom)` without keeping it in its last column
+    /// or row, if more than it has. Growing from `1` jumps straight to the
+    /// needed extent (so an initial full-window bounds sizes the grid exactly);
+    /// further growth steps to the next power of two (up to
+    /// [`MAX_CELLS_PER_AXIS`]) so incremental painting resizes logarithmically
+    /// rather than rebuilding the grid every [`CELL_SIZE`].
+    #[inline]
+    fn needs_edges(&self, right: f64, bottom: f64) -> Option<(usize, usize)> {
         if right <= self.columns as f64 * CELL_SIZE && bottom <= self.rows as f64 * CELL_SIZE {
             return None;
         }
         let needed = |end: f64| {
             ((end / CELL_SIZE).ceil() as isize).clamp(1, MAX_CELLS_PER_AXIS as isize) as usize
         };
+        let grow = |needed: usize, current: usize| {
+            if needed <= current {
+                current
+            } else if current == 1 {
+                needed
+            } else {
+                needed
+                    .max((current + 1).next_power_of_two())
+                    .min(MAX_CELLS_PER_AXIS)
+            }
+        };
         let (columns, rows) = (
-            needed(right).max(self.columns),
-            needed(bottom).max(self.rows),
+            grow(needed(right), self.columns),
+            grow(needed(bottom), self.rows),
         );
         (columns > self.columns || rows > self.rows).then_some((columns, rows))
     }
@@ -333,18 +416,31 @@ where
         self.cells.resize(columns * rows, Cell::EMPTY);
         self.entries.clear();
         self.degenerate.clear();
+        self.dirty = false;
     }
 
-    fn add(&mut self, bounds: &Bounds<U>, order: u32) {
-        if !Self::has_area(bounds) {
-            self.degenerate.push((bounds.clone(), order));
-            return;
+    fn add_bounds(&mut self, bounds: &Bounds<U>, order: u32) {
+        let rect = Rect::from_bounds(bounds);
+        if rect.has_area() {
+            let spans = self.spans(&rect);
+            self.add_area(&rect, spans, order);
+        } else {
+            self.add_degenerate(rect, order);
         }
-        let (x, y) = self.spans(bounds);
+    }
+
+    fn add_degenerate(&mut self, rect: Rect<U>, order: u32) {
+        self.dirty = true;
+        self.degenerate.push((rect, order));
+    }
+
+    fn add_area(&mut self, rect: &Rect<U>, (x, y): (Span, Span), order: u32) {
+        self.dirty = true;
         for row in y.first_cell..=y.last_cell {
             let covers_row = y.covers(row, self.rows);
+            let row_offset = row * self.columns;
             for column in x.first_cell..=x.last_cell {
-                let cell = &mut self.cells[row * self.columns + column];
+                let cell = &mut self.cells[row_offset + column];
                 cell.max = cell.max.max(order);
                 if covers_row && x.covers(column, self.columns) {
                     cell.cover = cell.cover.max(order);
@@ -355,7 +451,7 @@ where
                     };
                     let entry = self.entries.len() as u32;
                     self.entries.push(Entry {
-                        bounds: bounds.clone(),
+                        rect: rect.clone(),
                         order,
                         rest_max,
                         next: cell.head,
@@ -374,31 +470,33 @@ where
     /// the query reaches into its interior. A bounds that covers a cell whole
     /// meets every query that reaches into its interior, so the cell's cover
     /// counts there without looking at the bounds.
-    fn max_intersecting(&self, query: &Bounds<U>) -> u32 {
-        let mut max = self
-            .degenerate
-            .iter()
-            .filter(|(bounds, _)| bounds.intersects(query))
-            .map(|(_, order)| *order)
-            .max()
-            .unwrap_or(0);
-        let (x, y) = self.spans(query);
+    fn max_intersecting(&self, query: &Rect<U>, (x, y): (Span, Span)) -> u32 {
+        let mut max = 0;
+        for (rect, order) in &self.degenerate {
+            if *order > max && rect.intersects(query) {
+                max = *order;
+            }
+        }
         for row in y.first_cell..=y.last_cell {
             let enters_row = y.enters(row, self.rows);
+            let row_offset = row * self.columns;
             for column in x.first_cell..=x.last_cell {
-                let cell = &self.cells[row * self.columns + column];
+                let cell = &self.cells[row_offset + column];
                 if cell.max <= max {
                     continue;
                 }
                 if cell.cover > max && enters_row && x.enters(column, self.columns) {
                     max = cell.cover;
+                    if cell.max <= max {
+                        continue;
+                    }
                 }
                 let mut entry_ix = cell.head;
                 while let Some(entry) = self.entries.get(entry_ix as usize) {
                     if entry.rest_max <= max {
                         break;
                     }
-                    if entry.order > max && entry.bounds.intersects(query) {
+                    if entry.order > max && entry.rect.intersects(query) {
                         max = entry.order;
                     }
                     entry_ix = entry.next;
@@ -432,7 +530,8 @@ where
         self.max = None;
         std::mem::swap(&mut self.previous, &mut self.recorded);
         self.recorded.clear();
-        self.replaying = true;
+        self.previous_cursor = 0;
+        self.replaying = !self.previous.is_empty();
         self.changed.clear();
         self.replay_search_budget = REPLAY_SEARCH_BUDGET;
     }
@@ -460,8 +559,43 @@ where
             self.build_from_recorded();
         }
 
-        let ordering = self.find_max_ordering(&new_bounds) + 1;
-        self.add(&new_bounds, ordering);
+        let rect = Rect::from_bounds(&new_bounds);
+        let ordering = if rect.has_area() {
+            let mut spans = self.grid.spans(&rect);
+            let max_order = if let Some((max_rect, max)) = &self.max
+                && rect.intersects(max_rect)
+            {
+                *max
+            } else {
+                self.grid.max_intersecting(&rect, spans)
+            };
+            let ordering = max_order + 1;
+            if let Some((columns, rows)) = self.grid.needs_edges(spans.0.end, spans.1.end) {
+                self.grid.resize(columns, rows);
+                for (recorded, recorded_ordering) in &self.recorded {
+                    self.grid.add_bounds(recorded, *recorded_ordering);
+                }
+                spans = self.grid.spans(&rect);
+            }
+            self.grid.add_area(&rect, spans, ordering);
+            ordering
+        } else {
+            let max_order = if let Some((max_rect, max)) = &self.max
+                && rect.intersects(max_rect)
+            {
+                *max
+            } else {
+                // Without an area of its own the query may miss the interior of
+                // every cell it touches, so the covers can't answer for it.
+                self.max_intersecting_recorded(&rect)
+            };
+            let ordering = max_order + 1;
+            self.grid.add_degenerate(rect.clone(), ordering);
+            ordering
+        };
+        if self.max.as_ref().is_none_or(|(_, max)| *max < ordering) {
+            self.max = Some((rect, ordering));
+        }
         self.recorded.push((new_bounds, ordering));
         ordering
     }
@@ -470,70 +604,97 @@ where
     /// `None` once finding it without the tree would cost more than building
     /// the tree.
     ///
-    /// An ordering is one more than the greatest among the bounds inserted
-    /// before it that it meets. If `bounds` is what was inserted at this
-    /// position last time, and meets nothing that was, or is now, different
-    /// from last time before it, then everything it meets and every ordering
-    /// among them is as it was, and so is its own. Otherwise its ordering is
-    /// worked out from what has been inserted so far, and if that differs
-    /// from last time, the bounds join the ones that changed.
+    /// An ordering depends only on the multiset of intersecting bounds
+    /// inserted before it, not on their positions. While replaying, every
+    /// entry in `previous[..previous_cursor]` and `recorded` not paired
+    /// 1-to-1 with an identical `(bounds, order)` in the other is recorded in
+    /// `changed`. If `bounds` matches `previous[match_ix]` (at `previous_cursor`
+    /// or within a bounded lookahead window) and meets nothing in `changed`
+    /// or `previous[previous_cursor..match_ix]`, its ordering is the same as
+    /// last frame's. Otherwise its ordering is worked out from `recorded`,
+    /// leaving `previous_cursor` in place on a miss so insertions and
+    /// in-place edits resynchronise on the next bounds.
     fn replay(&mut self, bounds: &Bounds<U>) -> Option<u32> {
-        let previous = self.previous.get(self.recorded.len());
-        if let Some((previous_bounds, ordering)) = previous
+        let cursor = self.previous_cursor;
+        if let Some((previous_bounds, ordering)) = self.previous.get(cursor)
             && previous_bounds == bounds
         {
-            let meets_changed = self.changed.might_meet(bounds) && {
-                self.replay_search_budget = self
-                    .replay_search_budget
-                    .checked_sub(self.changed.bounds.len())?;
-                self.changed
-                    .bounds
-                    .iter()
-                    .any(|changed| changed.intersects(bounds))
-            };
-            if !meets_changed {
+            self.previous_cursor = cursor + 1;
+            if self.changed.bounds.is_empty() {
                 return Some(*ordering);
+            }
+            return self.replay_matched(bounds, *ordering);
+        }
+
+        if cursor < self.previous.len() {
+            let search_start = cursor + 1;
+            let search_end = (search_start + RESYNC_LOOKAHEAD).min(self.previous.len());
+            let window = &self.previous[search_start..search_end];
+            let found = window
+                .iter()
+                .position(|(previous_bounds, _)| previous_bounds == bounds);
+            let checked = match found {
+                Some(offset) => offset + 1,
+                None => window.len(),
+            };
+            self.replay_search_budget = self.replay_search_budget.checked_sub(checked)?;
+            if let Some(offset) = found {
+                let match_ix = search_start + offset;
+                let previous_ordering = self.previous[match_ix].1;
+                for (skipped_bounds, _) in &self.previous[cursor..match_ix] {
+                    self.changed.push(skipped_bounds);
+                }
+                self.previous_cursor = match_ix + 1;
+                return self.replay_matched(bounds, previous_ordering);
             }
         }
 
         self.replay_search_budget = self.replay_search_budget.checked_sub(self.recorded.len())?;
-        let ordering = self
-            .recorded
-            .iter()
-            .filter(|(other, _)| other.intersects(bounds))
-            .map(|(_, ordering)| *ordering)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        match previous {
-            Some((previous_bounds, previous_ordering)) => {
-                if previous_bounds != bounds {
-                    self.changed.push(previous_bounds);
-                    self.changed.push(bounds);
-                } else if *previous_ordering != ordering {
-                    self.changed.push(bounds);
-                }
-            }
-            None => self.changed.push(bounds),
+        let rect = Rect::from_bounds(bounds);
+        let ordering = self.max_intersecting_recorded(&rect) + 1;
+        self.changed.push(bounds);
+        Some(ordering)
+    }
+
+    /// Resolves a replay step whose `bounds` matched an entry in `previous`
+    /// with `previous_ordering`, once any skipped entries have been added to
+    /// `changed`.
+    fn replay_matched(&mut self, bounds: &Bounds<U>, previous_ordering: u32) -> Option<u32> {
+        let meets_changed = self.changed.might_meet(bounds) && {
+            self.replay_search_budget = self
+                .replay_search_budget
+                .checked_sub(self.changed.bounds.len())?;
+            self.changed
+                .bounds
+                .iter()
+                .any(|changed| changed.intersects(bounds))
+        };
+        if !meets_changed {
+            return Some(previous_ordering);
+        }
+        self.replay_search_budget = self.replay_search_budget.checked_sub(self.recorded.len())?;
+        let rect = Rect::from_bounds(bounds);
+        let ordering = self.max_intersecting_recorded(&rect) + 1;
+        if previous_ordering != ordering {
+            self.changed.push(bounds);
         }
         Some(ordering)
     }
 
-    /// Adds `bounds` with `ordering` to the grid, growing it first if the
-    /// bounds reach past it.
-    fn add(&mut self, bounds: &Bounds<U>, ordering: u32) {
-        if Grid::has_area(bounds)
-            && let Some((columns, rows)) = self.grid.needs(bounds)
-        {
-            self.grid.resize(columns, rows);
-            for (recorded, recorded_ordering) in &self.recorded {
-                self.grid.add(recorded, *recorded_ordering);
+    /// The greatest ordering among `self.recorded` intersecting `query`, or 0.
+    fn max_intersecting_recorded(&self, query: &Rect<U>) -> u32 {
+        let mut max = 0;
+        for (other, ordering) in &self.recorded {
+            if *ordering > max
+                && other.origin.x < query.max_x
+                && (other.origin.x.clone() + other.size.width.clone()) > query.min_x
+                && other.origin.y < query.max_y
+                && (other.origin.y.clone() + other.size.height.clone()) > query.min_y
+            {
+                max = *ordering;
             }
         }
-        self.grid.add(bounds, ordering);
-        if self.max.as_ref().is_none_or(|(_, max)| *max < ordering) {
-            self.max = Some((bounds.clone(), ordering));
-        }
+        max
     }
 
     /// Builds the grid from what has been inserted since it was cleared,
@@ -542,8 +703,10 @@ where
     fn build_from_recorded(&mut self) {
         let mut size = (self.grid.columns, self.grid.rows);
         for (bounds, _) in &self.recorded {
-            if Grid::has_area(bounds)
-                && let Some((columns, rows)) = self.grid.needs(bounds)
+            let rect = Rect::from_bounds(bounds);
+            if rect.has_area()
+                && let Some((columns, rows)) =
+                    self.grid.needs_edges(rect.max_x.into(), rect.max_y.into())
             {
                 size = (size.0.max(columns), size.1.max(rows));
             }
@@ -552,31 +715,16 @@ where
             self.grid.resize(size.0, size.1);
         }
         for (bounds, ordering) in &self.recorded {
-            self.grid.add(bounds, *ordering);
-            if self.max.as_ref().is_none_or(|(_, max)| max < ordering) {
-                self.max = Some((bounds.clone(), *ordering));
+            let rect = Rect::from_bounds(bounds);
+            if rect.has_area() {
+                let spans = self.grid.spans(&rect);
+                self.grid.add_area(&rect, spans, *ordering);
+            } else {
+                self.grid.add_degenerate(rect.clone(), *ordering);
             }
-        }
-    }
-
-    /// Finds the maximum ordering among all bounds that intersect with the query.
-    fn find_max_ordering(&self, query: &Bounds<U>) -> u32 {
-        if let Some((max_bounds, max)) = &self.max
-            && query.intersects(max_bounds)
-        {
-            return *max;
-        }
-        if Grid::has_area(query) {
-            self.grid.max_intersecting(query)
-        } else {
-            // Without an area of its own the query may miss the interior of
-            // every cell it touches, so the covers can't answer for it.
-            self.recorded
-                .iter()
-                .filter(|(bounds, _)| bounds.intersects(query))
-                .map(|(_, ordering)| *ordering)
-                .max()
-                .unwrap_or(0)
+            if self.max.as_ref().is_none_or(|(_, max)| max < ordering) {
+                self.max = Some((rect, *ordering));
+            }
         }
     }
 }
@@ -593,10 +741,12 @@ where
                 cells: vec![Cell::EMPTY],
                 entries: Vec::new(),
                 degenerate: Vec::new(),
+                dirty: false,
             },
             max: None,
             recorded: Vec::new(),
             previous: Vec::new(),
+            previous_cursor: 0,
             replaying: false,
             changed: ChangedBounds {
                 bounds: Vec::new(),
@@ -932,5 +1082,296 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clear_without_previous_does_not_replay() {
+        let mut tree = BoundsTree::<f32>::default();
+        tree.clear();
+        assert!(!tree.replaying);
+        assert!(!tree.grid.dirty);
+
+        let frame = [Bounds {
+            origin: Point { x: 0.0, y: 0.0 },
+            size: Size {
+                width: 100.0,
+                height: 100.0,
+            },
+        }];
+        fill(&mut tree, &frame);
+        assert!(!tree.replaying);
+        assert!(tree.grid.dirty);
+
+        // An empty frame clears `recorded`; the following frame has no previous
+        // bounds to replay against and goes straight to the grid.
+        tree.clear();
+        assert!(tree.replaying);
+        assert!(!tree.grid.dirty);
+        tree.clear();
+        assert!(!tree.replaying);
+        assert!(!tree.grid.dirty);
+    }
+
+    #[test]
+    fn unchanged_replay_leaves_grid_clean() {
+        let frame: Vec<_> = (0..200)
+            .map(|i| Bounds {
+                origin: Point {
+                    x: (i % 10) as f32 * 80.0,
+                    y: (i / 10) as f32 * 40.0,
+                },
+                size: Size {
+                    width: 60.0,
+                    height: 30.0,
+                },
+            })
+            .collect();
+        let mut tree = BoundsTree::default();
+        fill(&mut tree, &frame);
+        assert!(tree.grid.dirty);
+
+        fill(&mut tree, &frame);
+        assert!(tree.replaying);
+        assert!(!tree.grid.dirty);
+
+        fill(&mut tree, &frame);
+        assert!(tree.replaying);
+        assert!(!tree.grid.dirty);
+    }
+
+    #[test]
+    fn replay_resynchronises_across_insertions_deletions_and_replacements() {
+        let base: Vec<_> = (0..1200)
+            .map(|i| Bounds {
+                origin: Point {
+                    x: (i % 20) as f32 * 60.0,
+                    y: (i / 20) as f32 * 24.0,
+                },
+                size: Size {
+                    width: 48.0,
+                    height: 18.0,
+                },
+            })
+            .collect();
+        let mut tree = BoundsTree::default();
+        fill(&mut tree, &base);
+
+        // Single insertion early in the frame (e.g., blinking caret or extra digit).
+        let mut inserted = base.clone();
+        inserted.insert(
+            40,
+            Bounds {
+                origin: Point { x: 12.0, y: 50.0 },
+                size: Size {
+                    width: 2.0,
+                    height: 16.0,
+                },
+            },
+        );
+        fill(&mut tree, &inserted);
+        assert!(tree.replaying);
+
+        // Single deletion returning to the original frame.
+        fill(&mut tree, &base);
+        assert!(tree.replaying);
+
+        // Multi-primitive deletion (a whole row removed).
+        let mut deleted = base.clone();
+        deleted.drain(100..120);
+        fill(&mut tree, &deleted);
+        assert!(tree.replaying);
+
+        // Multi-primitive replacement of different length.
+        fill(&mut tree, &base);
+        let mut replaced = base.clone();
+        let replacement: Vec<_> = (0..24)
+            .map(|i| Bounds {
+                origin: Point {
+                    x: (i as f32) * 20.0,
+                    y: 250.0,
+                },
+                size: Size {
+                    width: 14.0,
+                    height: 14.0,
+                },
+            })
+            .collect();
+        replaced.splice(200..220, replacement);
+        fill(&mut tree, &replaced);
+        assert!(tree.replaying);
+
+        // Duplicate stacked bounds across deletion and insertion.
+        let r = Bounds {
+            origin: Point { x: 10.0, y: 10.0 },
+            size: Size {
+                width: 40.0,
+                height: 20.0,
+            },
+        };
+        let s = Bounds {
+            origin: Point { x: 20.0, y: 15.0 },
+            size: Size {
+                width: 40.0,
+                height: 20.0,
+            },
+        };
+        let x = Bounds {
+            origin: Point { x: 0.0, y: 0.0 },
+            size: Size {
+                width: 15.0,
+                height: 15.0,
+            },
+        };
+        let mut dup_tree = BoundsTree::default();
+        fill(&mut dup_tree, &[r, r, s]);
+        fill(&mut dup_tree, &[r, s]);
+        assert!(dup_tree.replaying);
+        fill(&mut dup_tree, &[r, r, s]);
+        assert!(dup_tree.replaying);
+        fill(&mut dup_tree, &[x, r, r, s]);
+        assert!(dup_tree.replaying);
+    }
+
+    #[test]
+    fn replaying_past_awkward_shifts_gives_what_inserting_it_would() {
+        let edge = CELL_SIZE as f32;
+        let coordinate = |rng: &mut rand::rngs::StdRng| match rng.random_range(0..16) {
+            0 => f32::INFINITY,
+            1 => f32::NEG_INFINITY,
+            2 => f32::NAN,
+            3 => 1e9,
+            4 => rng.random_range(-4..(CHANGED_CELLS as i32 + 4)) as f32 * edge,
+            5..9 => rng.random_range(-3..8) as f32 * edge,
+            9 => rng.random_range(0.0..(CHANGED_CELLS as f32 + 8.) * edge),
+            _ => rng.random_range(-2.0 * edge..6.0 * edge),
+        };
+        let length = |rng: &mut rand::rngs::StdRng| match rng.random_range(0..14) {
+            0 => 0.,
+            1 => -rng.random_range(0.0..edge),
+            2 => f32::INFINITY,
+            3 => f32::NAN,
+            4 => 1e-30,
+            5..8 => rng.random_range(0..4) as f32 * edge,
+            _ => rng.random_range(0.0..3.0 * edge),
+        };
+        let awkward = |rng: &mut rand::rngs::StdRng| Bounds {
+            origin: Point {
+                x: coordinate(rng),
+                y: coordinate(rng),
+            },
+            size: Size {
+                width: length(rng),
+                height: length(rng),
+            },
+        };
+        for seed in 1..=300 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let mut tree = BoundsTree::default();
+            let mut frame: Vec<_> = (0..rng.random_range(1..200))
+                .map(|_| awkward(&mut rng))
+                .collect();
+            fill(&mut tree, &frame);
+            for _ in 0..6 {
+                for _ in 0..rng.random_range(0..6) {
+                    let at = rng.random_range(0..frame.len().max(1));
+                    match rng.random_range(0..5) {
+                        0 if !frame.is_empty() => {
+                            let end = (at + rng.random_range(1..=12)).min(frame.len());
+                            frame.drain(at..end);
+                        }
+                        1 => {
+                            let count = rng.random_range(1..=8);
+                            let extra: Vec<_> = (0..count).map(|_| awkward(&mut rng)).collect();
+                            let pos = at.min(frame.len());
+                            frame.splice(pos..pos, extra);
+                        }
+                        2 if !frame.is_empty() => {
+                            // Duplicate an existing bounds elsewhere.
+                            let copy = frame[rng.random_range(0..frame.len())];
+                            frame.insert(at.min(frame.len()), copy);
+                        }
+                        _ if !frame.is_empty() => {
+                            frame[at] = awkward(&mut rng);
+                        }
+                        _ => {}
+                    }
+                }
+                fill(&mut tree, &frame);
+            }
+        }
+    }
+
+    #[test]
+    fn grid_cell_boundary_and_collapsed_spans_match_oracle() {
+        let edge = CELL_SIZE as f32;
+        let frame = vec![
+            // Exact cell-boundary-aligned rectangles.
+            Bounds {
+                origin: Point { x: 0.0, y: 0.0 },
+                size: Size {
+                    width: edge,
+                    height: edge,
+                },
+            },
+            Bounds {
+                origin: Point { x: edge, y: 0.0 },
+                size: Size {
+                    width: edge,
+                    height: edge,
+                },
+            },
+            Bounds {
+                origin: Point { x: 0.0, y: edge },
+                size: Size {
+                    width: 2.0 * edge,
+                    height: edge,
+                },
+            },
+            Bounds {
+                origin: Point { x: 0.0, y: 0.0 },
+                size: Size {
+                    width: 3.0 * edge,
+                    height: 3.0 * edge,
+                },
+            },
+            // Positive width that rounds away when added to origin in f32.
+            Bounds {
+                origin: Point { x: edge, y: edge },
+                size: Size {
+                    width: 1e-30,
+                    height: 1e-30,
+                },
+            },
+            Bounds {
+                origin: Point {
+                    x: edge - 1e-4,
+                    y: edge - 1e-4,
+                },
+                size: Size {
+                    width: 1e-30,
+                    height: 1e-30,
+                },
+            },
+            Bounds {
+                origin: Point { x: 0.0, y: 0.0 },
+                size: Size {
+                    width: 2e9,
+                    height: 2e9,
+                },
+            },
+            Bounds {
+                origin: Point { x: 1e9, y: 1e9 },
+                size: Size {
+                    width: 1.0,
+                    height: 1.0,
+                },
+            },
+        ];
+        let mut tree = BoundsTree::default();
+        fill(&mut tree, &frame);
+        fill(&mut tree, &frame);
+        let mut shifted = frame.clone();
+        shifted.remove(1);
+        fill(&mut tree, &shifted);
     }
 }
