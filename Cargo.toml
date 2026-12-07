@@ -73,7 +73,7 @@ gpui_util = { path = "crates/gpui_util" }
 gpui_web = { path = "crates/gpui_web", default-features = false }
 gpui_wgpu = { path = "crates/gpui_wgpu" }
 gpui_d3d11 = { path = "crates/gpui_d3d11" }
-gpui_windows = { path = "crates/gpui_windows", default-features = false }
+gpui_windows = { path = "crates/gpui_windows", default-features = false, features = ["d3d11"] }
 http_client = { path = "crates/http_client" }
 http_client_tls = { path = "crates/http_client_tls" }
 path = { path = "crates/path" }
