@@ -41,6 +41,7 @@ pub(crate) mod number_shaping;
 pub(crate) mod observers;
 pub(crate) mod path_cache;
 pub(crate) mod pointer;
+pub(crate) mod press;
 pub(crate) mod retained;
 pub(crate) mod rounded_clip;
 pub(crate) mod rounded_clip_scene;

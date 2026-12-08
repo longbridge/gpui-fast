@@ -22,6 +22,7 @@ mod number_shaping;
 mod observers;
 mod oracle;
 mod pointer;
+mod press;
 mod retained;
 mod retained_bench;
 mod scene_order;
