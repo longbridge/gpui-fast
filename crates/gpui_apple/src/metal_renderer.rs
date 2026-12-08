@@ -134,6 +134,7 @@ pub struct MetalRenderer {
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
     pub(crate) fast_layers: crate::fast::layers::TileCache,
+    pub(crate) fast_missed_present: crate::fast::missed_present::MissedPresent,
     pub(crate) command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -404,6 +405,7 @@ impl MetalRenderer {
             opaque,
             shows_native_views: false,
             fast_layers: Default::default(),
+            fast_missed_present: crate::fast::missed_present::MissedPresent::default(),
             command_queue,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -491,8 +493,10 @@ impl MetalRenderer {
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
             );
+            crate::fast::missed_present::no_drawable(&self.fast_missed_present, &layer);
             return;
         };
+        crate::fast::missed_present::got_drawable(&self.fast_missed_present);
         // The drawable was sized when the layer handed it out, which can be
         // before a resize the layer has since taken.
         let texture = drawable.texture();

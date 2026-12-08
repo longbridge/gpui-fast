@@ -2266,6 +2266,7 @@ impl PlatformWindow for MacWindow {
         native_views::scene_drawn(&mut this, scene);
         crate::fast::anchored_popup::drawn(&this);
         this.renderer.draw(scene);
+        crate::fast::missed_present::after_draw(&this, self.2.as_ref());
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }
@@ -3787,11 +3788,13 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    let fast_require_presentation = crate::fast::missed_present::require_presentation(&lock);
     drop(lock);
     frames.begin_frame();
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
+        require_presentation: fast_require_presentation,
         ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);
