@@ -6,6 +6,7 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "Task executors and the deterministic test scheduler used by GPUI"
 repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true

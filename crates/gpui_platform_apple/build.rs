@@ -1,8 +1,25 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
 fn main() {
+    // docs.rs builds Apple targets on a Linux host, which has no Metal compiler.
+    // Rustdoc only needs the files that `metal_renderer` includes to exist.
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
+    if std::env::var_os("DOCS_RS").is_some() {
+        write_placeholder_shaders();
+        return;
+    }
+
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     apple_build::run();
+}
+
+fn write_placeholder_shaders() {
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
+    for name in ["shaders.metallib", "stitched_shaders.metal"] {
+        let path = out_dir.join(name);
+        std::fs::write(&path, [])
+            .unwrap_or_else(|error| panic!("failed to write {}: {error}", path.display()));
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]

@@ -6,6 +6,7 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "Metal rendering, task dispatch and system services shared by GPUI's Apple backends"
 repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true
@@ -85,3 +86,6 @@ serde_json.workspace = true
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 objc2-core-video = { workspace = true, features = ["CVBase"] }
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin", "aarch64-apple-ios"]

@@ -10,6 +10,8 @@ homepage = "https://gpui.rs"
 readme = "README.md"
 keywords = ["desktop", "gui", "immediate"]
 categories = ["gui"]
+# The examples load this at runtime; it is most of the packaged size.
+exclude = ["examples/image/black-cat-typing.gif"]
 
 
 [lints]

@@ -6,6 +6,7 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "Selects the GPUI platform backend for the current target"
 repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true

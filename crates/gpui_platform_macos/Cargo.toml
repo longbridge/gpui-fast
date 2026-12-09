@@ -6,6 +6,7 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "The macOS platform backend for GPUI"
 repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true
@@ -66,3 +67,6 @@ uuid.workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform_apple = { workspace = true, features = ["test-support"] }
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin"]

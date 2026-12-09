@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 license = "Apache-2.0"
 repository.workspace = true
+readme = "README.md"
 description = "A macro for creating 'refinement' types that can be used to partially initialize or mutate a complex struct"
 
 [lints]

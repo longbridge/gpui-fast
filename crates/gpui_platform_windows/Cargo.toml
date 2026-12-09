@@ -6,6 +6,7 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "The Windows platform backend for GPUI"
 repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true
@@ -73,3 +74,6 @@ optional = true
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-pc-windows-msvc"]

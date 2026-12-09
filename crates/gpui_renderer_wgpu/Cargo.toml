@@ -6,6 +6,7 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "A wgpu renderer for GPUI"
 repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true

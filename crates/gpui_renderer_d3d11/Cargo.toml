@@ -6,6 +6,7 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "A Direct3D 11 renderer for GPUI"
 repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true
@@ -35,3 +36,6 @@ windows = { workspace = true, features = [
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 find-msvc-tools.workspace = true
+
+[package.metadata.docs.rs]
+targets = ["x86_64-pc-windows-msvc"]
