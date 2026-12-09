@@ -584,9 +584,6 @@ impl WindowsWindowInner {
                 .wheel_scroll_lines
                 .get(),
         };
-
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -594,16 +591,11 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(match modifiers.shift {
-                true => Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                },
-                false => Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                },
-            }),
+            delta: crate::fast::page_wheel::scroll_delta(
+                wparam.signed_hiword(),
+                wheel_scroll_amount,
+                modifiers.shift,
+            ),
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,

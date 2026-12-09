@@ -577,6 +577,8 @@ pub enum ScrollDelta {
     Pixels(Point<Pixels>),
     /// An inexact scroll delta in lines.
     Lines(Point<f32>),
+    /// A gpui-fast scroll delta in viewport widths and heights.
+    Pages(Point<f32>),
 }
 
 impl Default for ScrollDelta {
@@ -625,17 +627,16 @@ impl Deref for PinchEvent {
 impl ScrollDelta {
     /// Returns true if this is a precise scroll delta in pixels.
     pub fn precise(&self) -> bool {
-        match self {
-            ScrollDelta::Pixels(_) => true,
-            ScrollDelta::Lines(_) => false,
-        }
+        crate::fast::page_wheel::is_precise(*self)
     }
 
-    /// Converts this scroll event into exact pixels.
+    /// Converts to pixels without a viewport. gpui-fast page steps count as lines.
     pub fn pixel_delta(&self, line_height: Pixels) -> Point<Pixels> {
         match self {
             ScrollDelta::Pixels(delta) => *delta,
-            ScrollDelta::Lines(delta) => point(line_height * delta.x, line_height * delta.y),
+            ScrollDelta::Lines(delta) | ScrollDelta::Pages(delta) => {
+                crate::fast::page_wheel::pixel_step(*delta, line_height)
+            }
         }
     }
 
@@ -662,19 +663,10 @@ impl ScrollDelta {
             }
 
             (ScrollDelta::Lines(a), ScrollDelta::Lines(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
-                    a.x + b.x
-                } else {
-                    b.x
-                };
-
-                let y = if a.y.signum() == b.y.signum() {
-                    a.y + b.y
-                } else {
-                    b.y
-                };
-
-                ScrollDelta::Lines(point(x, y))
+                ScrollDelta::Lines(crate::fast::page_wheel::coalesce_steps(a, b))
+            }
+            (ScrollDelta::Pages(a), ScrollDelta::Pages(b)) => {
+                ScrollDelta::Pages(crate::fast::page_wheel::coalesce_steps(a, b))
             }
 
             _ => other,

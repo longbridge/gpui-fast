@@ -19,6 +19,7 @@ pub(crate) mod frame_schedule;
 pub(crate) mod initial_placement;
 #[cfg(test)]
 pub(crate) mod native_tests;
+pub(crate) mod page_wheel;
 pub(crate) mod pointer_exit;
 pub(crate) mod popup_host;
 pub(crate) mod synthetic_italic;
