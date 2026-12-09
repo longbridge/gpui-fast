@@ -16,6 +16,7 @@ path = "src/gpui_renderer_d3d11.rs"
 doctest = false
 
 [features]
+bench-support = ["gpui/bench-support", "dep:image"]
 test-support = ["gpui/test-support", "dep:image"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -36,6 +37,10 @@ windows = { workspace = true, features = [
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 find-msvc-tools.workspace = true
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+image.workspace = true
 
 [package.metadata.docs.rs]
 targets = ["x86_64-pc-windows-msvc"]
