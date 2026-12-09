@@ -1,6 +1,6 @@
 # GPUI Examples
 
-Examples can be run from the Zed repository root:
+Examples can be run from the GPUI repository root:
 
 ```sh
 cargo run -p gpui --example hello_world
@@ -93,6 +93,8 @@ clipboard.
 - `uniform_list` shows how to render a simple virtualized list.
 - `testing` demonstrates `#[gpui::test]`, `TestAppContext`, actions, focus, and
   window-based tests.
+- `view_example` composes a text input and a text area from an editor entity,
+  showing how to split a component into reusable views.
 
 ## Layout and styling
 
@@ -106,6 +108,8 @@ clipboard.
 
 ## Interaction
 
+- `a11y` attaches accessibility information to elements so assistive
+  technology can read and operate the UI.
 - `anchor` demonstrates anchored positioning.
 - `data_table` combines virtualized list rendering with table-style rows and a
   custom scrollbar.
@@ -134,6 +138,8 @@ clipboard.
 - `set_menus` shows application menu setup.
 - `system_notifications` demonstrates posting, replacing, dismissing, and responding to operating-system notifications.
 - `window` demonstrates creating normal, dialog, popup, and floating windows.
+- `window_movable` compares movable and fixed windows with native and custom
+  title bars.
 - `window_positioning` demonstrates window bounds and placement.
 - `window_shadow` demonstrates window shadow styling.
 
@@ -152,6 +158,10 @@ best starting point for new applications:
   `close` closes the window and returns to headless mode.
 - `layer_shell` demonstrates Linux layer-shell windows.
 - `list_example` demonstrates bottom-aligned list state and scrollbar behavior.
+- `native_view` composites a live `WKWebView` into a GPUI window on macOS and
+  exercises focus, keyboard and mouse routing between it and GPUI content.
+- `native_view_appkit_field` checks that an AppKit text field outside GPUI
+  keeps keyboard input next to a native view on macOS.
 - `ownership_post` supports the ownership and data-flow documentation.
 - `paths_bench` is a path rendering benchmark.
 - `tree` renders a deep tree of nested elements.
