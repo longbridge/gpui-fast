@@ -60,7 +60,9 @@ impl ActiveRedraw {
 /// Tells a hover listener on release whether the pointer is over its element.
 ///
 /// Must be registered after the element's click listeners, whose capture
-/// handler clears the pending press first.
+/// handler clears the pending press first. Like the mouse-move listener, it
+/// says nothing while a wheel holds hover still; the freeze tells the
+/// listeners when it ends.
 pub(crate) fn resync_hover_on_release(
     window: &mut Window,
     pending_mouse_down: &Rc<RefCell<Option<MouseDownEvent>>>,
@@ -71,7 +73,10 @@ pub(crate) fn resync_hover_on_release(
     let pending_mouse_down = pending_mouse_down.clone();
     let hitbox = hitbox.clone();
     window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
-        if phase == DispatchPhase::Capture && pending_mouse_down.borrow().is_none() {
+        if phase == DispatchPhase::Capture
+            && pending_mouse_down.borrow().is_none()
+            && !crate::fast::layers::hover_freeze::frozen(window)
+        {
             let is_hovered = !cx.has_active_drag() && mode.is_hovered(&hitbox, window);
             update_hover(is_hovered, window, cx);
         }

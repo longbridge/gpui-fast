@@ -8,8 +8,9 @@ use std::{
 
 use crate::{
     AnyView, AppContext as _, Context, InteractiveElement as _, IntoElement, Modifiers,
-    MouseButton, ParentElement as _, Pixels, Point, Render, StatefulInteractiveElement as _,
-    Styled as _, TestAppContext, VisualTestContext, Window, black, div, point, px, white,
+    MouseButton, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent,
+    StatefulInteractiveElement as _, Styled as _, TestAppContext, TouchPhase, VisualTestContext,
+    Window, black, div, point, px, white,
 };
 
 /// The root view: an element that listens for clicks around the child view.
@@ -182,4 +183,37 @@ fn a_release_tells_a_hover_listener_the_pointer_is_over_it_again(cx: &mut TestAp
     fixture.release(nudged);
     assert_eq!(*fixture.hovered.borrow(), [true, false, true]);
     assert_eq!(fixture.clicks.get(), 1);
+}
+
+/// While a wheel holds hover still, the release says nothing either; the
+/// freeze tells the listener when it ends.
+#[crate::test]
+fn a_release_while_a_wheel_holds_hover_still_waits_for_the_freeze(cx: &mut TestAppContext) {
+    let mut fixture = Fixture::open(false, cx);
+    fixture.cx.update(|window, _| window.set_hover_freeze(true));
+
+    fixture.press(fixture.at);
+    let nudged = point(fixture.at.x + px(1.), fixture.at.y);
+    fixture
+        .cx
+        .simulate_mouse_move(nudged, Some(MouseButton::Left), Modifiers::default());
+    fixture.cx.simulate_event(ScrollEvent {
+        position: nudged,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-10.))),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    });
+    fixture.release(nudged);
+    assert_eq!(
+        *fixture.hovered.borrow(),
+        [true, false],
+        "held still by the wheel"
+    );
+
+    fixture.cx.update(|window, _| {
+        window.fast_layers.hover_freeze.end_for_test();
+        window.refresh();
+    });
+    fixture.cx.run_until_parked();
+    assert_eq!(*fixture.hovered.borrow(), [true, false, true]);
 }
