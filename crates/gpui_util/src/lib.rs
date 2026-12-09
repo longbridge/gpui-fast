@@ -207,14 +207,20 @@ pub fn measure<R>(label: &str, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// Not public API: re-exports for this crate's exported macros.
+#[doc(hidden)]
+pub mod private {
+    pub use log;
+}
+
 #[macro_export]
 macro_rules! debug_panic {
     ( $($fmt_arg:tt)* ) => {
         if cfg!(debug_assertions) {
             panic!( $($fmt_arg)* );
         } else {
-            let backtrace = std::backtrace::Backtrace::capture();
-            log::error!("{}\n{:?}", format_args!($($fmt_arg)*), backtrace);
+            let backtrace = ::std::backtrace::Backtrace::capture();
+            $crate::private::log::error!("{}\n{:?}", format_args!($($fmt_arg)*), backtrace);
         }
     };
 }

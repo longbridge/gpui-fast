@@ -215,9 +215,12 @@ pub fn test(args: TokenStream, function: TokenStream) -> TokenStream {
 /// }
 /// ```
 ///
-/// The benchmark crate must add `criterion` and `gpui_platform` (with its
-/// `test-support` feature) to its dev-dependencies and enable gpui's `bench`
-/// feature, since the generated code references all three.
+/// The benchmark crate must enable gpui's `bench-support` feature and depend on
+/// `gpui_platform` with its `bench-support` feature, which supplies the headless
+/// renderer and text system. `gpui_platform` depends on `gpui`, so `gpui` cannot
+/// re-export it and the generated code names `gpui_platform` directly. Criterion
+/// is reached through gpui, so the crate needs its own `criterion` dependency only
+/// to name Criterion types itself, such as in a `bench_group!` `config`.
 #[proc_macro_attribute]
 pub fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
     bench::bench(args, function)

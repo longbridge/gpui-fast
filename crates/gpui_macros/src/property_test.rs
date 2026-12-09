@@ -56,7 +56,7 @@ pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
             result
         },
         Some(_) => quote! {
-            let foreground_executor = gpui::ForegroundExecutor::new(std::sync::Arc::new(dispatcher.clone()));
+            let foreground_executor = ::gpui::ForegroundExecutor::new(std::sync::Arc::new(dispatcher.clone()));
             #cx_vars
             let result = foreground_executor.block_test(#inner_fn_name(#inner_args));
             #cx_teardowns
@@ -179,7 +179,7 @@ fn remove_cxs(parsed: &mut ParsedArgs, args: &mut Vec<FnArg>, test_name: &Ident)
         ix += 1;
 
         parsed.cx_vars.extend(quote!(
-            let mut #cx_varname = gpui::TestAppContext::build(
+            let mut #cx_varname = ::gpui::TestAppContext::build(
                 dispatcher.clone(),
                 Some(stringify!(#test_name)),
             );
@@ -221,9 +221,9 @@ fn remove_background_executor(parsed: &mut ParsedArgs, args: &mut Vec<FnArg>) {
         parsed.inner_fn_decl_args.extend(quote!(#arg,));
         parsed
             .inner_fn_args
-            .extend(quote!(gpui::BackgroundExecutor::new(std::sync::Arc::new(
-                dispatcher.clone()
-            )),));
+            .extend(quote!(::gpui::BackgroundExecutor::new(
+                std::sync::Arc::new(dispatcher.clone())
+            ),));
 
         false
     });

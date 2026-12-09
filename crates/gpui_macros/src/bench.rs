@@ -85,8 +85,8 @@ pub fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
     // The frame budget math lives in `BenchReport` so `bench_context` is the
     // single source of truth; `default()` supplies the default frame rate.
     let report_expr = match fps {
-        Some(fps) => quote! { gpui::BenchReport::with_fps(#fps) },
-        None => quote! { gpui::BenchReport::default() },
+        Some(fps) => quote! { ::gpui::BenchReport::with_fps(#fps) },
+        None => quote! { ::gpui::BenchReport::default() },
     };
 
     let mut inner_fn = match syn::parse::<ItemFn>(function) {
@@ -171,11 +171,11 @@ pub fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
     // Criterion calls the routine several times (warm-up, then each sample), so the
     // context and the RNG are rebuilt on every call: each one measures the same seed.
     let rng = takes_rng
-        .then(|| quote! { let rng = gpui::private::rand::SeedableRng::seed_from_u64(seed); });
+        .then(|| quote! { let rng = ::gpui::private::rand::SeedableRng::seed_from_u64(seed); });
     let routine = quote! {
         #rng
-        let mut cx = gpui::BenchAppContext::new_with_platform_and_report(
-            gpui::bench_platform(
+        let mut cx = ::gpui::BenchAppContext::new_with_platform_and_report(
+            ::gpui::bench_platform(
                 Some(Box::new(|| {
                     gpui_platform::current_headless_renderer()
                 })),
@@ -195,7 +195,7 @@ pub fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
             let iterations = iterations.unwrap_or(1);
             let explicit_seeds = explicit_seeds.clone().unwrap_or_default();
             quote! {
-                for seed in gpui::calculate_seeds(#iterations, &[#(#explicit_seeds),*]).0 {
+                for seed in ::gpui::calculate_seeds(#iterations, &[#(#explicit_seeds),*]).0 {
                     #run
                 }
             }
@@ -226,7 +226,7 @@ pub fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
             let report = #report_expr;
             let parameter = #parameter;
             let report_name = format!("{}/{}/{}", #group_name, #input_name, parameter);
-            group.bench_with_input(criterion::BenchmarkId::new(#input_name, &parameter), &input, {
+            group.bench_with_input(::gpui::private::criterion::BenchmarkId::new(#input_name, &parameter), &input, {
                 let report = report.clone();
                 move |bencher, input| {
                     #routine
@@ -282,7 +282,7 @@ pub fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
     TokenStream::from(quote! {
         #inner_fn
 
-        fn #outer_fn_name(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+        fn #outer_fn_name(criterion: &mut ::gpui::private::criterion::Criterion<::gpui::BenchMeasurement>) {
             #benchmark
         }
 
