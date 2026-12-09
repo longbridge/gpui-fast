@@ -33,6 +33,7 @@ use crate::interactive::TouchEvent;
 use anyhow::{Context as _, Result, anyhow};
 use derive_more::{Deref, DerefMut};
 use futures::channel::oneshot;
+use gpui_scheduler::Instant;
 use gpui_util::{
     ResultExt,
     collections::{FxHashMap, FxHashSet},
@@ -47,7 +48,6 @@ use objc2_core_video::CVPixelBuffer;
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
 use refineable::Refineable;
-use scheduler::Instant;
 use slotmap::SlotMap;
 use smallvec::SmallVec;
 use std::{
@@ -9041,7 +9041,7 @@ mod tests {
         use crate::profiler::journal::{
             self, ForegroundJournalEntry, FrameSkipReason, IntervalBoundary,
         };
-        use scheduler::Instant;
+        use gpui_scheduler::Instant;
 
         cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let window = cx.add_window(|_, _| EmptyView);
@@ -9096,7 +9096,7 @@ mod tests {
         use crate::profiler::journal::{
             self, ForegroundJournalEntry, FrameSkipReason, IntervalBoundary,
         };
-        use scheduler::Instant;
+        use gpui_scheduler::Instant;
 
         // Test mode draws during effect flushing, bypassing platform frame throttling.
         cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;

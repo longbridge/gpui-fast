@@ -1,10 +1,10 @@
 //! Profiling utilities for task, frame, and thread performance tracking.
 
+use gpui_scheduler::{Instant, SpawnTime};
 use gpui_util::collections::FxHashMap;
 #[cfg(feature = "profiler")]
 use hdrhistogram::Histogram;
 use itertools::Itertools;
-use scheduler::{Instant, SpawnTime};
 #[cfg(feature = "profiler")]
 use smallvec::SmallVec;
 use std::{

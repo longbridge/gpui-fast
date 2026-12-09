@@ -1,4 +1,4 @@
-use scheduler::Instant;
+use gpui_scheduler::Instant;
 use std::{
     any::{TypeId, type_name},
     cell::{Cell, Ref, RefCell, RefMut},

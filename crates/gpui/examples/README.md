@@ -11,7 +11,7 @@ cargo run -p gpui --example hello_world
 A selection of these examples is also served by the standalone web gallery:
 
 ```sh
-cd crates/gpui_web/examples/hello_web
+cd crates/gpui_platform_web/examples/hello_web
 trunk serve
 ```
 
@@ -74,7 +74,7 @@ With the gallery server running, a browser smoke test checks native-font
 preservation, whole-grapheme rendering, emoji atlas reuse, and input/deletion:
 
 ```sh
-node crates/gpui_web/examples/hello_web/test_canvas_fallback.mjs
+node crates/gpui_platform_web/examples/hello_web/test_canvas_fallback.mjs
 ```
 
 This requires Node.js 22 or newer and Chrome/Chromium. On macOS it uses the

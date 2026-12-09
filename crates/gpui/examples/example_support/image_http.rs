@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 #[cfg(target_family = "wasm")]
 pub fn with_client(app: Application) -> Application {
-    let client = gpui_web::FetchHttpClient::new(app.foreground_executor().to_send());
+    let client = gpui_platform_web::FetchHttpClient::new(app.foreground_executor().to_send());
     app.with_http_client(Arc::new(client))
 }
 

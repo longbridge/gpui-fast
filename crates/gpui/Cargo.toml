@@ -89,7 +89,7 @@ rand = { workspace = true, features = ["small_rng", "thread_rng"] }
 raw-window-handle.workspace = true
 regex = { workspace = true, default-features = true }
 refineable.workspace = true
-scheduler.workspace = true
+gpui_scheduler.workspace = true
 resvg.workspace = true
 usvg.workspace = true
 ttf-parser = "0.25"
@@ -182,7 +182,7 @@ gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
 gpui_util.workspace = true
 lyon_extra = "1.1.0"
 rand = { workspace = true, default-features = true }
-scheduler = { workspace = true, features = ["test-support"] }
+gpui_scheduler = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 http_client = { workspace = true, features = ["test-support"] }
@@ -192,7 +192,7 @@ proptest.workspace = true
 objc2.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
-gpui_web.workspace = true
+gpui_platform_web.workspace = true
 wasm-bindgen.workspace = true
 web-sys.workspace = true
 

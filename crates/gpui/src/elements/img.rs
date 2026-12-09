@@ -8,13 +8,13 @@ use crate::{
 use anyhow::{Result, anyhow};
 
 use futures::{AsyncReadExt as _, Future};
+use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
 use http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request,
     http::header::CONTENT_LENGTH,
 };
 use image::{ImageError, ImageFormat};
-use scheduler::Instant;
 use std::{
     fs,
     io::{self, Read as _},
