@@ -102,7 +102,36 @@ mod apple_build {
     /// build-script runtime against this crate's manifest dir, so no checkout
     /// path is baked into a compiled artifact (which corgi rejects).
     fn find_gpui_crate_dir() -> PathBuf {
-        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../gpui")
+        let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+        let sibling = manifest_dir.join("../gpui");
+        if sibling.join("src/gpui.rs").is_file() {
+            return sibling;
+        }
+
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let output = std::process::Command::new(cargo)
+            .args(["metadata", "--format-version", "1"])
+            .current_dir(&manifest_dir)
+            .output()
+            .expect("failed to run cargo metadata to locate gpui");
+        assert!(
+            output.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("failed to parse cargo metadata");
+        let manifest_path = metadata["packages"]
+            .as_array()
+            .expect("missing packages in cargo metadata")
+            .iter()
+            .find(|package| package["name"].as_str() == Some("gpui"))
+            .and_then(|package| package["manifest_path"].as_str())
+            .expect("failed to find gpui package in cargo metadata");
+        Path::new(manifest_path)
+            .parent()
+            .expect("gpui manifest_path has no parent directory")
+            .to_path_buf()
     }
 
     /// To enable runtime compilation, we need to "stitch" the shaders file with the generated header
