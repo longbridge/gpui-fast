@@ -1,6 +1,6 @@
 [package]
 name = "gpui"
-version = "0.2.2"
+version.workspace = true
 edition.workspace = true
 description = "Zed's GPU-accelerated UI framework"
 repository.workspace = true

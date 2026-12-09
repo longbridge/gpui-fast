@@ -53,7 +53,7 @@ gpui = { path = "../../../gpui" }
 gpui_platform = { path = "../../../gpui_platform" }
 gpui_util = { path = "../../../gpui_util" }
 gpui_platform_web = { path = "../.." }
-http_client = { path = "../../../http_client" }
+http_client = { path = "../../../http_client", package = "gpui_http_client" }
 log = "0.4"
 unicode-segmentation = "1"
 wasm-bindgen = "0.2"

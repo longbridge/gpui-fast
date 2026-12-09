@@ -969,15 +969,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "derive_refineable"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1572,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "gpui"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -1585,12 +1576,14 @@ dependencies = [
  "etagere",
  "futures",
  "getrandom 0.3.4",
- "gpui_macros",
+ "gpui-macros",
+ "gpui_http_client",
+ "gpui_refineable",
  "gpui_scheduler",
  "gpui_shared_string",
+ "gpui_sum_tree",
  "gpui_util",
  "heapless",
- "http_client",
  "icu_segmenter",
  "image",
  "inventory",
@@ -1609,7 +1602,6 @@ dependencies = [
  "profiling",
  "rand 0.9.5",
  "raw-window-handle",
- "refineable",
  "regex",
  "resvg",
  "schemars",
@@ -1620,7 +1612,6 @@ dependencies = [
  "smallvec",
  "spin 0.10.1",
  "strum",
- "sum_tree",
  "taffy",
  "thiserror",
  "tiny-skia-path",
@@ -1635,8 +1626,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui_macros"
-version = "0.1.0"
+name = "gpui-macros"
+version = "0.3.0"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -1645,8 +1636,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_derive_refineable"
+version = "0.3.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "gpui_http_client"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "http",
+ "http-body",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "url",
+]
+
+[[package]]
 name = "gpui_platform"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -1660,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_platform_apple"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-task",
@@ -1698,7 +1714,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_platform_ios"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -1718,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_platform_linux"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -1726,8 +1742,8 @@ dependencies = [
  "calloop",
  "futures",
  "gpui",
+ "gpui_http_client",
  "gpui_util",
- "http_client",
  "libc",
  "log",
  "notify-rust",
@@ -1743,7 +1759,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_platform_macos"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -1781,17 +1797,17 @@ dependencies = [
 
 [[package]]
 name = "gpui_platform_web"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
  "console_error_panic_hook",
  "futures",
  "gpui",
+ "gpui_http_client",
  "gpui_renderer_wgpu",
  "gpui_scheduler",
  "gpui_util",
- "http_client",
  "js-sys",
  "log",
  "parking_lot",
@@ -1810,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_platform_windows"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -1836,8 +1852,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_refineable"
+version = "0.3.0"
+dependencies = [
+ "gpui_derive_refineable",
+]
+
+[[package]]
 name = "gpui_renderer_d3d11"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "etagere",
@@ -1852,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_renderer_wgpu"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1877,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_scheduler"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-task",
  "backtrace",
@@ -1891,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_shared_string"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1899,8 +1922,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_sum_tree"
+version = "0.3.0"
+dependencies = [
+ "heapless",
+ "rayon",
+]
+
+[[package]]
 name = "gpui_util"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "log",
@@ -2003,10 +2034,10 @@ dependencies = [
  "anyhow",
  "futures",
  "gpui",
+ "gpui_http_client",
  "gpui_platform",
  "gpui_platform_web",
  "gpui_util",
- "http_client",
  "log",
  "unicode-segmentation",
  "wasm-bindgen",
@@ -2064,22 +2095,6 @@ checksum = "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c"
 dependencies = [
  "bytes",
  "http",
-]
-
-[[package]]
-name = "http_client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "futures",
- "http",
- "http-body",
- "parking_lot",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "url",
 ]
 
 [[package]]
@@ -3857,13 +3872,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "refineable"
-version = "0.1.0"
-dependencies = [
- "derive_refineable",
-]
-
-[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4373,14 +4381,6 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
-
-[[package]]
-name = "sum_tree"
-version = "0.1.0"
-dependencies = [
- "heapless",
- "rayon",
-]
 
 [[package]]
 name = "svg_fmt"

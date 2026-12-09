@@ -1,6 +1,6 @@
 [package]
-name = "http_client"
-version = "0.1.0"
+name = "gpui_http_client"
+version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license = "Apache-2.0"
