@@ -1,6 +1,8 @@
 //! Accessibility support, provided by [AccessKit][accesskit].
 //!
-//! There are user-facing guide-level docs [here](crate::_accessibility).
+//! For a guide to making your app accessible, see the
+//! [Accessibility chapter](https://gpui.rs/docs/app/accessibility/) of the GPUI
+//! documentation.
 //!
 //! ## Architecture
 //!

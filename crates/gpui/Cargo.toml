@@ -207,7 +207,7 @@ ignored = [
     "objc2-metal",
     "windows-capture",
 ]
-ignored-paths = ["src/_ownership_and_data_flow.rs", "benches/focus_cleanup.rs"]
+ignored-paths = ["benches/focus_cleanup.rs"]
 
 [[example]]
 name = "native_view"
