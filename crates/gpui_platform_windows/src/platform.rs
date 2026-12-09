@@ -85,6 +85,7 @@ pub(crate) struct WindowsPlatformInner {
     validation_number: usize,
     main_receiver: PriorityQueueReceiver<RunnableVariant>,
     dispatcher: Arc<WindowsDispatcher>,
+    foreground_executor: ForegroundExecutor,
 }
 
 pub(crate) struct WindowsPlatformState {
@@ -254,8 +255,8 @@ impl WindowsPlatform {
 
         let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
             .is_ok_and(|value| value == "true" || value == "1");
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let background_executor = BackgroundExecutor::new(dispatcher);
+        let foreground_executor = inner.foreground_executor.clone();
         let system_notifications = SystemNotificationState::new(&foreground_executor);
 
         let drop_target_helper: Option<IDropTargetHelper> = if !headless {
@@ -1183,14 +1184,16 @@ impl Platform for WindowsPlatform {
 impl WindowsPlatformInner {
     fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
         let state = WindowsPlatformState::new();
+        let dispatcher = context
+            .dispatcher
+            .as_ref()
+            .context("missing dispatcher")?
+            .clone();
         Ok(Rc::new(Self {
             state,
             raw_window_handles: context.raw_window_handles.clone(),
-            dispatcher: context
-                .dispatcher
-                .as_ref()
-                .context("missing dispatcher")?
-                .clone(),
+            foreground_executor: ForegroundExecutor::new(dispatcher.clone()),
+            dispatcher,
             validation_number: context.validation_number,
             main_receiver: context
                 .main_receiver
@@ -1240,14 +1243,13 @@ impl WindowsPlatformInner {
         let handled = match msg {
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
-            | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
-            | WM_GPUI_DISPLAYS_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
+            | WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
             WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
                 self.handle_gpui_events(msg, wparam, lparam)
             }
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
-            WM_DISPLAYCHANGE => self.handle_display_change(handle),
+            WM_DISPLAYCHANGE => self.handle_display_change(),
             WM_QUERYENDSESSION => Some(1),
             WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
             _ => None,
@@ -1273,33 +1275,24 @@ impl WindowsPlatformInner {
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
-            WM_GPUI_DISPLAYS_CHANGED => self.handle_displays_changed(),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
         }
     }
 
-    fn handle_display_change(&self, handle: HWND) -> Option<isize> {
+    fn handle_display_change(self: &Rc<Self>) -> Option<isize> {
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
-        // COM call, so report the change from the message loop instead.
-        unsafe {
-            PostMessageW(
-                Some(handle),
-                WM_GPUI_DISPLAYS_CHANGED,
-                WPARAM(self.validation_number),
-                LPARAM(0),
-            )
-            .log_err();
-        }
-        Some(0)
-    }
-
-    fn handle_displays_changed(&self) -> Option<isize> {
-        self.with_callback(
-            |callbacks| &callbacks.displays_changed,
-            |callback| callback(),
-        );
+        // COM call, so run the callback from a foreground task instead.
+        let this = self.clone();
+        self.foreground_executor
+            .spawn(async move {
+                this.with_callback(
+                    |callbacks| &callbacks.displays_changed,
+                    |callback| callback(),
+                )
+            })
+            .detach();
         Some(0)
     }
 
@@ -1421,26 +1414,28 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
-    fn handle_power_broadcast(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        match wparam.0 as u32 {
-            PBT_APMSUSPEND => {
-                self.with_callback(|callbacks| &callbacks.system_sleep, |callback| callback());
-            }
-            PBT_APMRESUMEAUTOMATIC => {
-                self.with_callback(|callbacks| &callbacks.system_wake, |callback| callback());
-            }
-            PBT_POWERSETTINGCHANGE => {
-                if let Some(enabled) = unsafe { power_saving_status(lparam) } {
-                    if self.state.low_power_mode_enabled.replace(enabled) != enabled {
-                        self.with_callback(
-                            |callbacks| &callbacks.low_power_mode_change,
-                            |callback| callback(),
-                        );
-                    }
+    fn handle_power_broadcast(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        let event = wparam.0 as u32;
+        let project: fn(&PlatformCallbacks) -> &Cell<Option<Box<dyn FnMut()>>> = match event {
+            PBT_APMSUSPEND => |callbacks| &callbacks.system_sleep,
+            PBT_APMRESUMEAUTOMATIC => |callbacks| &callbacks.system_wake,
+            // The setting behind `lparam` is only valid during this broadcast,
+            // so it is read now and only the callback runs later.
+            PBT_POWERSETTINGCHANGE => match unsafe { power_saving_status(lparam) } {
+                Some(enabled) if self.state.low_power_mode_enabled.replace(enabled) != enabled => {
+                    |callbacks| &callbacks.low_power_mode_change
                 }
-            }
-            _ => {}
-        }
+                _ => return Some(1),
+            },
+            _ => return Some(1),
+        };
+        // Broadcasts can be delivered while the app is mid-update, e.g. inside a
+        // COM call, so run the callback from a foreground task instead. As on
+        // macOS, this means the system no longer waits for the sleep callback.
+        let this = self.clone();
+        self.foreground_executor
+            .spawn(async move { this.with_callback(project, |callback| callback()) })
+            .detach();
         Some(1)
     }
 
@@ -2027,6 +2022,101 @@ mod tests {
         unsafe { CredFree(credentials as *const _ as _) };
         unsafe { CredDeleteW(target_name, CRED_TYPE_GENERIC, None) }.unwrap();
         result.unwrap()
+    }
+
+    #[test]
+    fn test_broadcasts_run_callbacks_from_message_loop() {
+        use super::WindowsPlatform;
+        use gpui::{Platform as _, PowerMode};
+        use std::{cell::RefCell, rc::Rc};
+        use windows::{
+            Win32::{
+                Foundation::{LPARAM, WPARAM},
+                System::SystemServices::GUID_POWER_SAVING_STATUS,
+                UI::WindowsAndMessaging::{
+                    DispatchMessageW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
+                    PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, SendMessageW,
+                    WM_DISPLAYCHANGE, WM_POWERBROADCAST,
+                },
+            },
+            core::GUID,
+        };
+
+        // `POWERBROADCAST_SETTING` with room for the 4-byte power saving status.
+        #[repr(C)]
+        struct PowerSavingStatus {
+            power_setting: GUID,
+            data_length: u32,
+            data: u32,
+        }
+        let power_saving_status = |enabled: bool| PowerSavingStatus {
+            power_setting: GUID_POWER_SAVING_STATUS,
+            data_length: 4,
+            data: enabled as u32,
+        };
+
+        let platform = WindowsPlatform::new(true).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        // Set directly rather than through `Platform`, so no real power
+        // notifications are registered while the test runs.
+        let callbacks = &platform.inner.state.callbacks;
+        for (callback, name) in [
+            (&callbacks.system_sleep, "sleep"),
+            (&callbacks.system_wake, "wake"),
+            (&callbacks.low_power_mode_change, "power mode"),
+            (&callbacks.displays_changed, "displays"),
+        ] {
+            let events = events.clone();
+            callback.set(Some(Box::new(move || events.borrow_mut().push(name))));
+        }
+
+        let send = |message: u32, wparam: usize, lparam: isize| unsafe {
+            SendMessageW(
+                platform.handle,
+                message,
+                Some(WPARAM(wparam)),
+                Some(LPARAM(lparam)),
+            )
+            .0
+        };
+        let broadcast = |event: u32, lparam: isize| send(WM_POWERBROADCAST, event as usize, lparam);
+        let initially_low_power = platform.power_mode() == PowerMode::LowPower;
+        assert_eq!(broadcast(PBT_APMSUSPEND, 0), 1);
+        assert_eq!(broadcast(PBT_APMRESUMEAUTOMATIC, 0), 1);
+        let mut status = power_saving_status(!initially_low_power);
+        assert_eq!(
+            broadcast(PBT_POWERSETTINGCHANGE, &raw const status as isize),
+            1
+        );
+        // The setting is only valid during the broadcast, so a later read
+        // would see this instead.
+        std::hint::black_box(&mut status).data = u32::MAX;
+        let unchanged = power_saving_status(!initially_low_power);
+        assert_eq!(
+            broadcast(PBT_POWERSETTINGCHANGE, &raw const unchanged as isize),
+            1
+        );
+
+        assert_eq!(send(WM_DISPLAYCHANGE, 32, 0), 0);
+
+        assert!(events.borrow().is_empty());
+        assert_eq!(
+            platform.power_mode() == PowerMode::LowPower,
+            !initially_low_power
+        );
+
+        let mut message = MSG::default();
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe { DispatchMessageW(&message) };
+        }
+        assert_eq!(
+            *events.borrow(),
+            ["sleep", "wake", "power mode", "displays"]
+        );
+        assert_eq!(
+            platform.power_mode() == PowerMode::LowPower,
+            !initially_low_power
+        );
     }
 
     #[test]

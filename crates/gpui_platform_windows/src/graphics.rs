@@ -14,7 +14,7 @@ mod unavailable {
     use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
     use windows::Win32::Foundation::HWND;
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     pub(crate) enum GraphicsSession {}
 
     impl GraphicsSession {
