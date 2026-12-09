@@ -89,9 +89,13 @@ pub(super) async fn monitor_power_mode(
 mod tests {
     use super::*;
     use anyhow::Context as _;
-    use futures::channel::mpsc;
+    use futures::{
+        channel::mpsc,
+        future::{self, Either},
+    };
     use std::{
         io::{BufRead as _, BufReader},
+        pin::pin,
         process::{Child, Stdio},
         sync::Arc,
         time::Duration,
@@ -168,10 +172,10 @@ mod tests {
         reason = "real D-Bus I/O requires a wall-clock timeout, not a GPUI scheduler timer"
     )]
     fn monitors_profiles_and_service_restarts() -> anyhow::Result<()> {
-        smol::block_on(futures::future::select(
+        async_io::block_on(futures::future::select(
             Box::pin(check_service_lifecycle()),
             Box::pin(async {
-                smol::Timer::after(Duration::from_secs(15)).await;
+                async_io::Timer::after(Duration::from_secs(15)).await;
                 anyhow::bail!("timed out monitoring mock power profiles")
             }),
         ))
@@ -198,67 +202,70 @@ mod tests {
             .build()
             .await?;
         let (sender, mut receiver) = mpsc::unbounded();
-        let monitor = smol::spawn({
-            let connection = connection.clone();
-            async move {
-                monitor_power_mode(&connection, |mode| {
-                    sender.unbounded_send(mode)?;
-                    Ok(())
-                })
-                .await
-            }
-        });
-        assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
+        let monitor = pin!(monitor_power_mode(&connection, |mode| {
+            sender.unbounded_send(mode)?;
+            Ok(())
+        }));
+        let assertions = pin!(async {
+            assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
 
-        for ((service, path), active_profile) in POWER_PROFILES_SERVICES
-            .into_iter()
-            .zip([&modern_profile, &legacy_profile])
-        {
-            server.request_name(service).await?;
-            assert_eq!(receiver.next().await, Some(PowerMode::Balanced));
-            for (profile, expected) in [
-                ("power-saver", PowerMode::LowPower),
-                ("performance", PowerMode::HighPower),
-                ("custom", PowerMode::Unknown),
-                ("balanced", PowerMode::Balanced),
-            ] {
-                *active_profile.lock() = profile.to_owned();
-                server
-                    .emit_signal(
-                        None::<&str>,
-                        path,
-                        "org.freedesktop.DBus.Properties",
-                        "PropertiesChanged",
-                        &(
-                            service,
-                            gpui_util::collections::FxHashMap::from_iter([(
-                                "ActiveProfile",
-                                ashpd::zbus::zvariant::Value::from(profile),
-                            )]),
-                            Vec::<&str>::new(),
-                        ),
-                    )
-                    .await?;
-                assert_eq!(receiver.next().await, Some(expected));
+            for ((service, path), active_profile) in POWER_PROFILES_SERVICES
+                .into_iter()
+                .zip([&modern_profile, &legacy_profile])
+            {
+                server.request_name(service).await?;
+                assert_eq!(receiver.next().await, Some(PowerMode::Balanced));
+                for (profile, expected) in [
+                    ("power-saver", PowerMode::LowPower),
+                    ("performance", PowerMode::HighPower),
+                    ("custom", PowerMode::Unknown),
+                    ("balanced", PowerMode::Balanced),
+                ] {
+                    *active_profile.lock() = profile.to_owned();
+                    server
+                        .emit_signal(
+                            None::<&str>,
+                            path,
+                            "org.freedesktop.DBus.Properties",
+                            "PropertiesChanged",
+                            &(
+                                service,
+                                gpui_util::collections::FxHashMap::from_iter([(
+                                    "ActiveProfile",
+                                    ashpd::zbus::zvariant::Value::from(profile),
+                                )]),
+                                Vec::<&str>::new(),
+                            ),
+                        )
+                        .await?;
+                    assert_eq!(receiver.next().await, Some(expected));
+                }
+                server.release_name(service).await?;
+                assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
+                server.request_name(service).await?;
+                assert_eq!(receiver.next().await, Some(PowerMode::Balanced));
+                server.release_name(service).await?;
+                assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
             }
-            server.release_name(service).await?;
+            *legacy_profile.lock() = "power-saver".to_owned();
+            *modern_profile.lock() = "performance".to_owned();
+            server.request_name(POWER_PROFILES_SERVICES[1].0).await?;
+            assert_eq!(receiver.next().await, Some(PowerMode::LowPower));
+            server.request_name(POWER_PROFILES_SERVICES[0].0).await?;
+            assert_eq!(receiver.next().await, Some(PowerMode::HighPower));
+            server.release_name(POWER_PROFILES_SERVICES[0].0).await?;
+            assert_eq!(receiver.next().await, Some(PowerMode::LowPower));
+            server.release_name(POWER_PROFILES_SERVICES[1].0).await?;
             assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
-            server.request_name(service).await?;
-            assert_eq!(receiver.next().await, Some(PowerMode::Balanced));
-            server.release_name(service).await?;
-            assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
+            anyhow::Ok(())
+        });
+        // The monitor only returns on error, so dropping it once the assertions finish stops it.
+        match future::select(monitor, assertions).await {
+            Either::Left((result, _)) => {
+                result?;
+                anyhow::bail!("power mode monitor stopped early")
+            }
+            Either::Right((result, _)) => result,
         }
-        *legacy_profile.lock() = "power-saver".to_owned();
-        *modern_profile.lock() = "performance".to_owned();
-        server.request_name(POWER_PROFILES_SERVICES[1].0).await?;
-        assert_eq!(receiver.next().await, Some(PowerMode::LowPower));
-        server.request_name(POWER_PROFILES_SERVICES[0].0).await?;
-        assert_eq!(receiver.next().await, Some(PowerMode::HighPower));
-        server.release_name(POWER_PROFILES_SERVICES[0].0).await?;
-        assert_eq!(receiver.next().await, Some(PowerMode::LowPower));
-        server.release_name(POWER_PROFILES_SERVICES[1].0).await?;
-        assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
-        drop(monitor);
-        Ok(())
     }
 }

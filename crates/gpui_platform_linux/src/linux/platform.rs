@@ -102,7 +102,9 @@ pub(crate) struct LinuxCommon {
         allow(dead_code)
     )]
     power_sender: Sender<SystemPowerEvent>,
-    power_listener_started: bool,
+    /// Listens for logind's sleep and wake signals once a sleep or wake callback is registered.
+    #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+    power_event_listener: Option<Task<()>>,
     power_mode: PowerMode,
     #[cfg(any(feature = "wayland", feature = "x11"))]
     power_mode_listener: Option<Task<()>>,
@@ -150,7 +152,8 @@ impl LinuxCommon {
             system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
             ),
             power_sender,
-            power_listener_started: false,
+            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+            power_event_listener: None,
             power_mode: PowerMode::Unknown,
             #[cfg(any(feature = "wayland", feature = "x11"))]
             power_mode_listener: None,
@@ -161,19 +164,14 @@ impl LinuxCommon {
     }
 
     pub(crate) fn start_power_listener(&mut self) {
-        if !self.power_listener_started {
-            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
-            smol::spawn({
-                let power_sender = self.power_sender.clone();
-                async move {
-                    if let Err(error) = listen_for_system_power_events(power_sender).await {
-                        log::debug!("failed to listen for system sleep/wake events: {error:?}");
-                    }
+        #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+        if self.power_event_listener.is_none() {
+            let power_sender = self.power_sender.clone();
+            self.power_event_listener = Some(self.background_executor.spawn(async move {
+                if let Err(error) = listen_for_system_power_events(power_sender).await {
+                    log::debug!("failed to listen for system sleep/wake events: {error:?}");
                 }
-            })
-            .detach();
-
-            self.power_listener_started = true;
+            }));
         }
     }
 
@@ -1198,7 +1196,7 @@ async fn run_open_commands(
             command.env("XDG_ACTIVATION_TOKEN", token);
         }
         let program = format!("{:?}", command.get_program());
-        match smol::process::Command::from(command).spawn() {
+        match async_process::Command::from(command).spawn() {
             Ok(mut child) => match child.status().await {
                 Ok(status) if status.success() => return true,
                 Ok(status) => log::error!("Command {} exited with status: {}", program, status),
