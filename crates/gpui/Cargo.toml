@@ -10,7 +10,6 @@ homepage = "https://gpui.rs"
 readme = "README.md"
 keywords = ["desktop", "gui", "immediate"]
 categories = ["gui"]
-autobenches = false
 
 
 [lints]
@@ -207,7 +206,6 @@ ignored = [
     "objc2-metal",
     "windows-capture",
 ]
-ignored-paths = ["benches/focus_cleanup.rs"]
 
 [[example]]
 name = "native_view"
