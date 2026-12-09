@@ -460,9 +460,21 @@ impl WgpuContext {
         } else {
             wgpu::Limits::downlevel_defaults()
         };
-        let required_limits = base_limits
+        let mut required_limits = base_limits
             .using_resolution(adapter.limits())
             .using_alignment(adapter.limits());
+        // A GL adapter can sit below even the WebGL2 defaults (the Tegra 3 allows 16 color
+        // attachment bytes per sample, the defaults ask for 32), and `request_device` then fails
+        // and the adapter is skipped. Ask for the limits it really has instead.
+        if adapter.get_info().backend == wgpu::Backend::Gl
+            && !required_limits.check_limits(&adapter.limits())
+        {
+            log::info!(
+                "GL adapter {:?} is below the baseline limits; requesting its own limits",
+                adapter.get_info().name
+            );
+            required_limits = adapter.limits();
+        }
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
