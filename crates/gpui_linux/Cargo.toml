@@ -42,7 +42,6 @@ x11 = [
     "x11rb",
     "xkbcommon/x11",
     "xim",
-    "filedescriptor",
     "open",
     "scap?/x11",
 ]
@@ -82,7 +81,6 @@ raw-window-handle.workspace = true
 
 # Used in both windowing options
 ashpd = { workspace = true, optional = true }
-filedescriptor = { version = "0.8.2", optional = true }
 open = { version = "5.2.0", optional = true }
 xkbcommon = { workspace = true, optional = true }
 
@@ -91,6 +89,7 @@ scap = { workspace = true, optional = true }
 
 # Wayland
 calloop-wayland-source = { version = "0.4.1", optional = true }
+filedescriptor = { version = "0.8.2", optional = true }
 wayland-backend = { version = "0.3.15", features = [
     "client_system",
     "dlopen",

@@ -477,7 +477,7 @@ impl TraceScope {
     fn start(journal_collector: ForegroundJournalCollector) -> Self {
         let trace_guard = profiler::trace_scope();
         Self {
-            collector: FrameTimingCollector::new(),
+            collector: FrameTimingCollector::for_current_thread(),
             journal_collector,
             _trace_guard: trace_guard,
         }

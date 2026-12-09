@@ -3,8 +3,8 @@ use std::cell::RefCell;
 
 use gpui::prelude::*;
 use gpui::{
-    App, ApplicationHandle, Bounds, Context, ElementId, SharedString, Task, TaskExt as _, Window,
-    WindowBounds, WindowOptions, div, px, rgb, size,
+    App, ApplicationHandle, Bounds, Context, ElementId, SharedString, Task, Window, WindowBounds,
+    WindowOptions, div, px, rgb, size,
 };
 
 // ---------------------------------------------------------------------------

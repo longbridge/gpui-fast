@@ -7,6 +7,10 @@
 //! status bar. Docks and panes are `.cached()` views, as in Zed. Text uses the fonts
 //! Zed ships and icons are Zed's SVGs loaded by path through an asset source.
 //!
+//! Expected failure in the standalone repository: the Zed icon fixtures are not
+//! distributed here. Keep this target buildable, but do not measure iconless
+//! frames. Restore it to `script/gpui-bench-compare` once fixtures are available.
+//!
 //! Shape targets, from Zed frames: most divs are plain layout wrappers, roughly one
 //! in six is interactive, most primitives are glyphs, icons are monochrome sprites,
 //! vector paths are rare, and overlays are a popover with a shadow.
@@ -25,7 +29,7 @@
 //! The randomized element tree benchmarks remain the place for adversarial shapes;
 //! this one trades coverage for fidelity.
 
-use std::{borrow::Cow, fmt, ops::Range, time::Duration};
+use std::{borrow::Cow, fmt, ops::Range, path::Path, sync::LazyLock, time::Duration};
 
 use anyhow::Result;
 use gpui::{
@@ -51,13 +55,7 @@ const PROJECT_ENTRY_COUNT: usize = 600;
 const CHAT_MESSAGE_COUNT: usize = 24;
 const TABS_PER_PANE: usize = 7;
 
-macro_rules! icons {
-    ($($name:literal),* $(,)?) => {
-        &[$((concat!("icons/", $name, ".svg"), include_bytes!(concat!("../../../assets/icons/", $name, ".svg")))),*]
-    };
-}
-
-static ICONS: &[(&str, &[u8])] = icons![
+const ICON_NAMES: &[&str] = &[
     "file_rust",
     "file_code",
     "folder",
@@ -82,21 +80,35 @@ static ICONS: &[(&str, &[u8])] = icons![
     "debug",
 ];
 
+static ICONS: LazyLock<Vec<(String, Vec<u8>)>> = LazyLock::new(|| {
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    ICON_NAMES
+        .iter()
+        .map(|name| {
+            let path = format!("icons/{name}.svg");
+            let bytes = std::fs::read(assets.join(&path)).unwrap_or_else(|error| {
+                panic!("realistic_ui requires Zed's icon fixtures ({path}: {error})")
+            });
+            (path, bytes)
+        })
+        .collect()
+});
+
 struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         Ok(ICONS
             .iter()
-            .find(|(icon_path, _)| *icon_path == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+            .find(|(icon_path, _)| icon_path == path)
+            .map(|(_, bytes)| Cow::Borrowed(bytes.as_slice())))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         Ok(ICONS
             .iter()
             .filter(|(icon_path, _)| icon_path.starts_with(path))
-            .map(|(icon_path, _)| SharedString::from(*icon_path))
+            .map(|(icon_path, _)| SharedString::from(icon_path.as_str()))
             .collect())
     }
 }
@@ -1708,7 +1720,11 @@ fn hover_position(step: usize) -> gpui::Point<gpui::Pixels> {
 
 #[gpui::bench(inputs = scenarios(), input_name = "frame", group = "RealisticUi", fps = 120)]
 fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
-    assert!(!cfg!(debug_assertions), "use --profile release-fast");
+    LazyLock::force(&ICONS);
+    assert!(
+        !cfg!(debug_assertions),
+        "run this benchmark with cargo bench"
+    );
     let scenario = *scenario;
 
     cx.set_asset_source(Assets);
