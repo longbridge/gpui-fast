@@ -487,6 +487,8 @@ impl LinuxPlatform {
         } else {
             match mode {
                 WindowingRequest::Headless => {
+                    #[cfg(any(feature = "wayland", feature = "x11"))]
+                    gpui_wgpu::release_gpu_context();
                     self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
                     Ok(())
                 }
