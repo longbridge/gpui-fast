@@ -1819,7 +1819,14 @@ fn get_name(string: IDWriteLocalizedStrings, locale: &HSTRING) -> Result<String>
                 &mut exists as _,
             )?
         };
-        anyhow::ensure!(exists.as_bool(), "No localised string for {locale}");
+        if !exists.as_bool() {
+            // Some fonts are named only in the language they were made for, such as a Chinese
+            // font with just a Traditional Chinese name. Take the first name they have.
+            // SAFETY: `string` is a valid `IDWriteLocalizedStrings` owned by this function.
+            let count = unsafe { string.GetCount() };
+            anyhow::ensure!(count > 0, "No localised string for {locale}");
+            locale_name_index = 0;
+        }
     }
 
     let name_length = unsafe { string.GetStringLength(locale_name_index) }? as usize;
@@ -2495,5 +2502,98 @@ mod tests {
         converter.reset("é");
         assert_eq!(converter.utf8_ix_for_utf16_ix(1), 2);
         assert_eq!(converter.utf16_to_utf8.capacity(), capacity);
+    }
+
+    #[test]
+    fn font_names_fall_back_to_the_first_name() -> Result<()> {
+        use windows::{
+            Win32::{
+                Foundation::{E_INVALIDARG, ERROR_INSUFFICIENT_BUFFER},
+                Graphics::DirectWrite::{IDWriteLocalizedStrings, IDWriteLocalizedStrings_Impl},
+            },
+            core::{BOOL, HSTRING, PCWSTR, PWSTR, implement},
+        };
+
+        /// Family names by locale, as DirectWrite hands them out.
+        #[implement(IDWriteLocalizedStrings)]
+        struct LocalizedNames(Vec<(&'static str, &'static str)>);
+
+        impl LocalizedNames {
+            fn entry(&self, index: u32) -> windows::core::Result<(&'static str, &'static str)> {
+                self.0
+                    .get(index as usize)
+                    .copied()
+                    .ok_or_else(|| E_INVALIDARG.into())
+            }
+        }
+
+        fn write_wide(text: &str, buffer: PWSTR, size: u32) -> windows::core::Result<()> {
+            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            if wide.len() > size as usize {
+                return Err(ERROR_INSUFFICIENT_BUFFER.to_hresult().into());
+            }
+            // SAFETY: the caller's buffer holds `size` UTF-16 units, at least `wide.len()`.
+            unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer.0, wide.len()) };
+            Ok(())
+        }
+
+        impl IDWriteLocalizedStrings_Impl for LocalizedNames_Impl {
+            fn GetCount(&self) -> u32 {
+                self.0.len() as u32
+            }
+
+            fn FindLocaleName(
+                &self,
+                locale_name: &PCWSTR,
+                index: *mut u32,
+                exists: *mut BOOL,
+            ) -> windows::core::Result<()> {
+                // SAFETY: the caller passes a NUL-terminated locale name.
+                let locale_name = unsafe { locale_name.to_string() }?;
+                let found = self
+                    .0
+                    .iter()
+                    .position(|(locale, _)| locale.eq_ignore_ascii_case(&locale_name));
+                // SAFETY: the caller passes valid pointers for both results. Like DirectWrite,
+                // a locale that isn't there answers `UINT_MAX`.
+                unsafe {
+                    *index = found.map_or(u32::MAX, |found| found as u32);
+                    *exists = found.is_some().into();
+                }
+                Ok(())
+            }
+
+            fn GetLocaleNameLength(&self, index: u32) -> windows::core::Result<u32> {
+                Ok(self.entry(index)?.0.encode_utf16().count() as u32)
+            }
+
+            fn GetLocaleName(
+                &self,
+                index: u32,
+                locale_name: PWSTR,
+                size: u32,
+            ) -> windows::core::Result<()> {
+                write_wide(self.entry(index)?.0, locale_name, size)
+            }
+
+            fn GetStringLength(&self, index: u32) -> windows::core::Result<u32> {
+                Ok(self.entry(index)?.1.encode_utf16().count() as u32)
+            }
+
+            fn GetString(&self, index: u32, buffer: PWSTR, size: u32) -> windows::core::Result<()> {
+                write_wide(self.entry(index)?.1, buffer, size)
+            }
+        }
+
+        let simplified_chinese = HSTRING::from("zh-CN");
+        let names: IDWriteLocalizedStrings =
+            LocalizedNames(vec![("zh-tw", "測試字型"), ("en-us", "Test Font")]).into();
+        assert_eq!(super::get_name(names, &simplified_chinese)?, "Test Font");
+        // Some fonts are named only in the language they were made for.
+        let names: IDWriteLocalizedStrings = LocalizedNames(vec![("zh-tw", "測試字型")]).into();
+        assert_eq!(super::get_name(names, &simplified_chinese)?, "測試字型");
+        let names: IDWriteLocalizedStrings = LocalizedNames(Vec::new()).into();
+        assert!(super::get_name(names, &simplified_chinese).is_err());
+        Ok(())
     }
 }
