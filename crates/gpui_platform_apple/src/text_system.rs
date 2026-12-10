@@ -59,6 +59,43 @@ use crate::open_type::apply_features_and_fallbacks;
 #[allow(non_upper_case_globals)]
 const kCGImageAlphaOnly: u32 = 7;
 
+/// Loads each font in `bytes` as its own handle: the named instances of a
+/// variable font (Regular, Bold, ...), the fonts of a collection, or the one
+/// font of any other font file.
+///
+/// Loading the data as a single font would offer only a variable font's
+/// default instance and a collection's first font.
+fn fonts_in_data(bytes: Cow<'static, [u8]>) -> Result<Vec<Handle>> {
+    unsafe extern "C" {
+        fn CTFontManagerCreateFontDescriptorsFromData(
+            data: core_foundation::data::CFDataRef,
+        ) -> CFArrayRef;
+    }
+    let data = core_foundation::data::CFData::from_arc(Arc::new(bytes));
+    // SAFETY: `data` is a valid CFData. The function follows the Create Rule,
+    // so the returned array is owned here and wrapped exactly once.
+    let descriptors = unsafe {
+        let array_ref = CTFontManagerCreateFontDescriptorsFromData(data.as_concrete_TypeRef());
+        if array_ref.is_null() {
+            return Err(anyhow!("Could not load font data."));
+        }
+        CFArray::<CTFontDescriptor>::wrap_under_create_rule(array_ref)
+    };
+    if descriptors.is_empty() {
+        return Err(anyhow!("Font data contains no fonts."));
+    }
+    Ok(descriptors
+        .iter()
+        .map(|descriptor| {
+            let font = core_text::font::new_from_descriptor(&descriptor, 16.0);
+            // SAFETY: `font` is a valid Core Text font that keeps its own
+            // reference to the font data.
+            let font = unsafe { font_kit::loaders::core_text::Font::from_native_font(&font) };
+            Handle::from_native(&font)
+        })
+        .collect())
+}
+
 /// Apple text system using CoreText for font shaping.
 pub struct AppleTextSystem(RwLock<AppleTextSystemState>);
 
@@ -278,22 +315,11 @@ fn font_smoothing_allowed_by_user() -> bool {
 
 impl AppleTextSystemState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        let fonts = fonts
-            .into_iter()
-            .map(|bytes| match bytes {
-                Cow::Borrowed(embedded_font) => {
-                    let data_provider = unsafe {
-                        core_graphics::data_provider::CGDataProvider::from_slice(embedded_font)
-                    };
-                    let font = core_graphics::font::CGFont::from_data_provider(data_provider)
-                        .map_err(|()| anyhow!("Could not load an embedded font."))?;
-                    let font = font_kit::loaders::core_text::Font::from_core_graphics_font(font);
-                    Ok(Handle::from_native(&font))
-                }
-                Cow::Owned(bytes) => Ok(Handle::from_memory(Arc::new(bytes), 0)),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.memory_source.add_fonts(fonts.into_iter())?;
+        let mut handles = Vec::new();
+        for bytes in fonts {
+            handles.extend(fonts_in_data(bytes)?);
+        }
+        self.memory_source.add_fonts(handles.into_iter())?;
         Ok(())
     }
 
@@ -872,7 +898,8 @@ mod tests {
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use gpui::{
-        FontFallbacks, FontFeatures, FontId, FontRun, GlyphId, PlatformTextSystem, font, px,
+        FontFallbacks, FontFeatures, FontId, FontRun, FontWeight, GlyphId, PlatformTextSystem,
+        RenderGlyphParams, font, px,
     };
     use std::sync::Arc;
 
@@ -895,6 +922,68 @@ mod tests {
         let state = fonts.0.read();
         assert!(!state.is_emoji(monochrome_id));
         assert!(state.is_emoji(color_id));
+    }
+
+    #[test]
+    fn test_variable_font_draws_bold_with_its_bold_instance() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestVariable.ttf"
+            ))])
+            .unwrap();
+        let family = "GpuiTestVariable";
+        let regular = fonts.font_id(&font(family)).unwrap();
+        let bold = fonts
+            .font_id(&gpui::Font {
+                weight: FontWeight::BOLD,
+                ..font(family)
+            })
+            .unwrap();
+        assert_ne!(regular, bold);
+
+        let ink_width = |font_id: FontId| {
+            let glyph_id = fonts.glyph_for_char(font_id, 'l').unwrap();
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(64.),
+                subpixel_variant: Default::default(),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            fonts.glyph_raster_bounds(&params).unwrap().size.width.0
+        };
+        assert!(
+            ink_width(bold) > ink_width(regular),
+            "bold stem {} should be wider than regular stem {}",
+            ink_width(bold),
+            ink_width(regular)
+        );
+
+        let layout = fonts.layout_line(
+            "thin bold",
+            px(16.),
+            &[
+                FontRun {
+                    font_id: regular,
+                    len: 5,
+                },
+                FontRun {
+                    font_id: bold,
+                    len: 4,
+                },
+            ],
+        );
+        let font_ids = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|_| run.font_id))
+            .collect::<Vec<_>>();
+        assert_eq!(font_ids[..5], [regular; 5]);
+        assert_eq!(font_ids[5..], [bold; 4]);
     }
 
     #[test]

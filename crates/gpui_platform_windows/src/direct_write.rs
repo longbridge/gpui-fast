@@ -423,16 +423,24 @@ impl DirectWriteState {
         };
         let fontset = unsafe { collection.GetFontSet().log_err()? };
         let font_family_h = HSTRING::from(family.as_str());
-        let font = unsafe {
+        let matching_fonts = |family: &HSTRING| unsafe {
             fontset
                 .GetMatchingFonts(
-                    &font_family_h,
+                    family,
                     font_weight_to_dwrite(weight),
                     DWRITE_FONT_STRETCH_NORMAL,
                     font_style_to_dwrite(style),
                 )
-                .log_err()?
+                .log_err()
         };
+        let mut font = matching_fonts(&font_family_h)?;
+        let mut font_family_h = font_family_h;
+        if unsafe { font.GetFontCount() } == 0
+            && let Some(wws_family) = wws_family_for_typographic_family(&fontset, &font_family_h)
+        {
+            font = matching_fonts(&wws_family)?;
+            font_family_h = wws_family;
+        }
         let total_number = unsafe { font.GetFontCount() };
         for index in 0..total_number {
             let res = maybe!({
@@ -1731,6 +1739,44 @@ fn get_font_names_from_collection(
     }
 }
 
+/// Returns the weight-stretch-style family name of the fonts in `fontset` whose
+/// typographic family name is `typographic_family`.
+///
+/// `IDWriteFontSet::GetMatchingFonts` and text formats only match the
+/// weight-stretch-style family name. A font with axes other than weight,
+/// stretch and style, such as a variable font with a `MONO` axis, puts those
+/// axes' instance names in that name ("Google Sans Code Monospace"), so its
+/// typographic family name ("Google Sans Code") alone matches nothing.
+fn wws_family_for_typographic_family(
+    fontset: &IDWriteFontSet,
+    typographic_family: &HSTRING,
+) -> Option<HSTRING> {
+    let property = DWRITE_FONT_PROPERTY {
+        propertyId: DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME,
+        propertyValue: PCWSTR(typographic_family.as_ptr()),
+        localeName: PCWSTR::null(),
+    };
+    // SAFETY: `property` borrows `typographic_family`, which outlives the call.
+    let fonts = unsafe { fontset.GetMatchingFonts2(&[property]).log_err()? };
+    // SAFETY: `fonts` is a valid font set returned by DirectWrite.
+    let families = unsafe {
+        fonts
+            .GetPropertyValues(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME)
+            .log_err()?
+    };
+    // SAFETY: `families` is a valid string list, and `name` has room for the
+    // string and its null terminator.
+    unsafe {
+        if families.GetCount() == 0 {
+            return None;
+        }
+        let len = families.GetStringLength(0).log_err()?;
+        let mut name = vec![0u16; len as usize + 1];
+        families.GetString(0, &mut name).log_err()?;
+        Some(HSTRING::from_wide(&name[..len as usize]))
+    }
+}
+
 fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<Font> {
     let localized_family_name = unsafe { font_face.GetFamilyNames().log_err() }?;
     let family_name = get_name(localized_family_name, locale).log_err()?;
@@ -2594,6 +2640,65 @@ mod tests {
         assert_eq!(super::get_name(names, &simplified_chinese)?, "測試字型");
         let names: IDWriteLocalizedStrings = LocalizedNames(Vec::new()).into();
         assert!(super::get_name(names, &simplified_chinese).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+            "../../gpui/test_fonts/GpuiTestVariable.ttf"
+        ))])?;
+        let family = "GpuiTestVariable";
+        let regular = fonts.font_id(&gpui::font(family))?;
+        let bold = fonts.font_id(&Font {
+            weight: FontWeight::BOLD,
+            ..gpui::font(family)
+        })?;
+        assert_ne!(regular, bold);
+
+        let ink_width = |font_id: gpui::FontId| {
+            let glyph_id = fonts.glyph_for_char(font_id, 'l').unwrap();
+            let params = gpui::RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(64.),
+                subpixel_variant: Default::default(),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            fonts.glyph_raster_bounds(&params).unwrap().size.width.0
+        };
+        assert!(
+            ink_width(bold) > ink_width(regular),
+            "bold stem {} should be wider than regular stem {}",
+            ink_width(bold),
+            ink_width(regular)
+        );
+
+        let layout = fonts.layout_line(
+            "thin bold",
+            px(16.),
+            &[
+                FontRun {
+                    font_id: regular,
+                    len: 5,
+                },
+                FontRun {
+                    font_id: bold,
+                    len: 4,
+                },
+            ],
+        );
+        let font_ids = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|_| run.font_id))
+            .collect::<Vec<_>>();
+        assert_eq!(font_ids[..5], [regular; 5]);
+        assert_eq!(font_ids[5..], [bold; 4]);
         Ok(())
     }
 }
