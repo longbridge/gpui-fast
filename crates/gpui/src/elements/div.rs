@@ -1629,6 +1629,16 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Bind the given callback to raw touches that start over this element, opting it out of
+    /// touch-to-mouse emulation. The fluent API equivalent to [`Interactivity::on_touch`].
+    fn on_touch(
+        mut self,
+        listener: impl Fn(&crate::TouchEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        crate::fast::touch_route::on_touch(self.interactivity(), listener);
+        self
+    }
+
     /// Bind the given callback to click events of this element.
     /// The fluent API equivalent to [`Interactivity::on_click`].
     ///
@@ -2282,6 +2292,8 @@ pub struct Interactivity {
     pub(crate) scroll_listeners: crate::fast::interactivity::LazyVec<ScrollListener>,
     pub(crate) pinch_listeners: crate::fast::interactivity::LazyVec<PinchListener>,
     pub(crate) back_gesture_listeners: crate::fast::interactivity::LazyVec<BackGestureListener>,
+    pub(crate) fast_touch_listeners:
+        crate::fast::interactivity::LazyVec<crate::fast::touch_route::TouchListener>,
     pub(crate) key_down_listeners: crate::fast::interactivity::LazyVec<KeyDownListener>,
     pub(crate) key_up_listeners: crate::fast::interactivity::LazyVec<KeyUpListener>,
     pub(crate) modifiers_changed_listeners:
@@ -2557,6 +2569,7 @@ impl Interactivity {
             || !self.scroll_listeners.is_empty()
             || self.has_pinch_listeners()
             || !self.back_gesture_listeners.is_empty()
+            || crate::fast::touch_route::has_listeners(self)
             || self.drag_listener.is_some()
             || !self.drop_listeners.is_empty()
             || !self.drag_over_styles.is_empty()
@@ -2727,6 +2740,9 @@ impl Interactivity {
                                                 );
                                             }
 
+                                            crate::fast::touch_route::paint_listeners(
+                                                self, global_id, hitbox, window,
+                                            );
                                             self.paint_mouse_listeners(
                                                 hitbox,
                                                 element_state.as_mut(),

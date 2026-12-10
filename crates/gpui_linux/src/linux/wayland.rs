@@ -3,7 +3,7 @@ mod clipboard;
 mod cursor;
 mod display;
 mod popup;
-mod serial;
+pub(crate) mod serial;
 pub(crate) mod window;
 
 /// Contains Types for configuring layer_shell surfaces.

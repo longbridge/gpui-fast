@@ -234,7 +234,7 @@ pub(crate) struct WgpuRendererCore {
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
 /// device that owns `core`, so it cannot outlive it: there is no surface-only state.
-enum RendererState {
+pub(crate) enum RendererState {
     /// Frames can be drawn.
     Ready {
         surface: wgpu::Surface<'static>,
@@ -249,24 +249,25 @@ enum RendererState {
 }
 
 pub struct WgpuRenderer {
+    pub(crate) fast_gles2: Option<crate::fast::gles2::Renderer>,
     /// Shared GPU context for device recovery coordination (unused on WASM).
     #[allow(dead_code)]
     pub(crate) context: Option<GpuContext>,
     /// Compositor GPU hint for adapter selection (unused on WASM).
     #[allow(dead_code)]
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
-    state: RendererState,
-    surface_config: wgpu::SurfaceConfiguration,
+    pub(crate) state: RendererState,
+    pub(crate) surface_config: wgpu::SurfaceConfiguration,
     pub(crate) atlas: Arc<WgpuAtlas>,
-    transparent_alpha_mode: wgpu::CompositeAlphaMode,
-    opaque_alpha_mode: wgpu::CompositeAlphaMode,
-    max_texture_size: u32,
+    pub(crate) transparent_alpha_mode: wgpu::CompositeAlphaMode,
+    pub(crate) opaque_alpha_mode: wgpu::CompositeAlphaMode,
+    pub(crate) max_texture_size: u32,
     pub(crate) is_bgr: bool,
-    failed_frame_count: u32,
-    device_errors: Arc<DeviceErrorState>,
-    observed_error_generation: u64,
-    last_surface_error: Option<String>,
-    needs_redraw: bool,
+    pub(crate) failed_frame_count: u32,
+    pub(crate) device_errors: Arc<DeviceErrorState>,
+    pub(crate) observed_error_generation: u64,
+    pub(crate) last_surface_error: Option<String>,
+    pub(crate) needs_redraw: bool,
 }
 
 impl WgpuRenderer {
@@ -495,6 +496,17 @@ impl WgpuRenderer {
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Arc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
+        if crate::fast::gles2::atlas::is_sm2(&context.adapter) {
+            return Self::new_gles2(
+                gpu_context,
+                context,
+                surface,
+                config,
+                surface_configured,
+                compositor_gpu,
+                atlas,
+            );
+        }
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
         // Adapter selection configures the surface with this same configuration when it
@@ -511,6 +523,7 @@ impl WgpuRenderer {
         let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
 
         Ok(Self {
+            fast_gles2: None,
             context: gpu_context,
             compositor_gpu,
             state: RendererState::Ready { surface, core },
@@ -1025,6 +1038,10 @@ impl WgpuRenderer {
         self.surface_config.width = clamped_width.max(1);
         self.surface_config.height = clamped_height.max(1);
 
+        if let Some(renderer) = &self.fast_gles2 {
+            renderer.configure(&self.surface_config);
+            return;
+        }
         if let Some(core) = self.core_mut() {
             crate::fast::layers::TileCache::clear(&mut core.fast_frame.layers);
         }
@@ -1053,6 +1070,10 @@ impl WgpuRenderer {
         self.surface_config.alpha_mode = new_alpha_mode;
         let format = self.surface_config.format;
 
+        if let Some(renderer) = &self.fast_gles2 {
+            renderer.configure(&self.surface_config);
+            return;
+        }
         let Some(core) = self.core_mut() else {
             return;
         };
@@ -1083,6 +1104,9 @@ impl WgpuRenderer {
     /// Returns `None` once GPU resources have been released by `destroy` or a pending
     /// device recovery.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
+        if let Some(renderer) = &self.fast_gles2 {
+            return Some(renderer.gpu_specs());
+        }
         let adapter_info = &self.core()?.adapter_info;
         Some(GpuSpecs {
             is_software_emulated: adapter_info.device_type == wgpu::DeviceType::Cpu,
@@ -1097,6 +1121,16 @@ impl WgpuRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        if let Some(renderer) = &mut self.fast_gles2 {
+            if let Some(error) = self
+                .device_errors
+                .observe_error(&mut self.observed_error_generation)
+            {
+                log::error!("GLES 2 rendering error: {error}");
+                return false;
+            }
+            return renderer.draw(scene, &self.surface_config);
+        }
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -2113,6 +2147,10 @@ impl WgpuRenderer {
     /// (e.g. Android `TerminateWindow`) but you intend to re-create the
     /// surface later without losing cached atlas textures.
     pub fn unconfigure_surface(&mut self) {
+        if let Some(renderer) = &mut self.fast_gles2 {
+            renderer.surface = None;
+            return;
+        }
         self.state = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready { core, surface } => {
                 drop(surface);
@@ -2160,6 +2198,13 @@ impl WgpuRenderer {
             self.surface_config.present_mode = mode;
         }
 
+        if let Some(renderer) = &mut self.fast_gles2 {
+            self.surface_config.present_mode =
+                renderer.present_mode(&surface, config.preferred_present_mode);
+            renderer.surface = Some(surface);
+            renderer.configure(&self.surface_config);
+            return Ok(());
+        }
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready {
                 core,
@@ -2183,6 +2228,7 @@ impl WgpuRenderer {
     }
 
     pub fn destroy(&mut self) {
+        self.fast_gles2 = None;
         // Release surface-bound GPU resources eagerly so the underlying native
         // window can be destroyed before the renderer itself is dropped.
         self.state = RendererState::Released;
@@ -2237,6 +2283,7 @@ impl WgpuRenderer {
 
             // Drop old resources to release Arc<Device>/Arc<Queue> and GPU resources
             self.state = RendererState::Released;
+            self.fast_gles2 = None;
             *gpu_context.borrow_mut() = None;
             crate::fast::dynamic_textures::release_lost_device();
 

@@ -1506,6 +1506,7 @@ fn ordered_plain_scene(
 /// popups the frame draws beyond the window are presented first, and the
 /// window draws the rest.
 pub(crate) fn present(window: &mut Window) {
+    let _timing = crate::fast::frame_timing::Timer::new("window_present");
     let popups = crate::fast::beyond_window::present::present_popups(window);
     let Some(popups) = popups else {
         present_window(window, None);

@@ -64,6 +64,7 @@ struct WgpuAtlasTextures {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     max_texture_size: u32,
+    fast_gles2: bool,
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
     pending_uploads: FxHashMap<(AtlasTextureId, u32), PendingUpload>,
@@ -88,6 +89,7 @@ impl WgpuAtlas {
     ) -> Self {
         let max_texture_size = device.limits().max_texture_dimension_2d;
         WgpuAtlas(Mutex::new(AtlasState::new(WgpuAtlasTextures {
+            fast_gles2: crate::fast::gles2::atlas::from_limits(&device),
             device,
             queue,
             max_texture_size,
@@ -103,11 +105,17 @@ impl WgpuAtlas {
     }
 
     pub fn from_context(context: &WgpuContext) -> Self {
-        Self::new(
-            context.device.clone(),
-            context.queue.clone(),
-            context.color_texture_format(),
-        )
+        crate::fast::gles2::atlas::from_context(context, Self::new)
+    }
+
+    pub(crate) fn set_fast_gles2(&self, gles2: bool) {
+        self.0.lock().backend.fast_gles2 = gles2;
+    }
+
+    pub(crate) fn texture_size(&self, id: AtlasTextureId) -> Option<[f32; 2]> {
+        let lock = self.0.lock();
+        let texture = &lock.backend.storage.get(id)?.texture;
+        Some(crate::fast::gles2::atlas::texture_size(texture))
     }
 
     pub fn before_frame(&self) {
@@ -248,6 +256,7 @@ impl WgpuAtlas {
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
         self.0.lock().clear(|textures| {
+            textures.fast_gles2 = crate::fast::gles2::atlas::is_sm2(&context.adapter);
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
             textures.color_texture_format = context.color_texture_format();
@@ -428,7 +437,9 @@ impl WgpuAtlasTextures {
             DEFAULT_ATLAS_SIZE.min(&max_atlas_size)
         };
         let format = match kind {
-            AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
+            AtlasTextureKind::Monochrome => {
+                crate::fast::gles2::atlas::monochrome_format(self.fast_gles2)
+            }
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
         };
         let bytes_per_pixel = match format {
@@ -504,7 +515,10 @@ impl WgpuAtlasTextures {
         let data = self
             .storage
             .get(id)
-            .map(|texture| swizzle_upload_data(bytes, texture.format).into_owned())
+            .map(|texture| {
+                crate::fast::gles2::atlas::upload_data(self.fast_gles2, id.kind, bytes)
+                    .unwrap_or_else(|| swizzle_upload_data(bytes, texture.format).into_owned())
+            })
             .unwrap_or_else(|| bytes.to_vec());
 
         self.pending_uploads

@@ -206,6 +206,15 @@ unchanged, and a new entry needs as good a reason.
   also fires inside OS modal loops. `app_is_borrowed` lives in `fast::app_borrow`, which also records the running app's
   `AppCell` per thread from `Application::run`/`run_embedded`.
 
+- Raw touches (`fast::touch_route`): `Interactivity::on_touch`,
+  `StatefulInteractiveElement::on_touch`, `Window::claim_touch`,
+  `Window::touch_owner` and `Window::leave_touch_to_gestures`. An app on a touch
+  screen, such as one in a car, wants every phase of a finger's touch itself,
+  not mouse and scroll events synthesized from it. A touch that starts over an
+  element with `on_touch` goes to it in every phase; a deeper element that
+  handles clicks, scrolls or drags leaves it to the gesture recognizer, and an
+  element with both `on_touch` and `on_click` gets the touches and the click.
+
 - `ViewElement`'s `Element::RequestLayoutState` and `PrepaintState` are
   `fast::retained::ViewLayoutState` and `ViewPrepaintState`, opaque types, in
   place of `Option<AnyElement>`. `ViewElement` is `#[doc(hidden)]`, and the
