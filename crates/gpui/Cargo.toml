@@ -25,6 +25,7 @@ test-support = [
     "wayland",
     "x11",
     "proptest",
+    "dep:env_logger",
     "dep:futures-concurrency",
     "dep:postage",
     "dep:web-time",
@@ -69,6 +70,7 @@ bitflags.workspace = true
 bench_metrics = { workspace = true, optional = true }
 criterion = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["add", "add_assign", "mul", "mul_assign", "not"] }
+env_logger = { workspace = true, optional = true }
 etagere.workspace = true
 futures.workspace = true
 futures-concurrency = { workspace = true, optional = true }
