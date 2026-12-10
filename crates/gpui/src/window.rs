@@ -10431,69 +10431,99 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    fn file_drag_is_promoted_once_and_restored_in_source_window(cx: &mut TestAppContext) {
-        struct Drag {
-            window: AnyWindowHandle,
-            observed_drag_moves: Rc<RefCell<Vec<Point<Pixels>>>>,
-            observed_drops: Rc<RefCell<Vec<PathBuf>>>,
+    struct Drag {
+        window: AnyWindowHandle,
+        observed_drag_moves: Rc<RefCell<Vec<Point<Pixels>>>>,
+        observed_drops: Rc<RefCell<Vec<PathBuf>>>,
+    }
+
+    fn start_drag(cx: &mut TestAppContext, path: PathBuf, platform_result: bool) -> Drag {
+        let observed_drag_moves = Rc::new(RefCell::new(Vec::new()));
+        let observed_drops = Rc::new(RefCell::new(Vec::new()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let observed_drag_moves = observed_drag_moves.clone();
+                let observed_drops = observed_drops.clone();
+                move |_, _| FileDragView {
+                    path,
+                    observed_drag_moves,
+                    observed_drops,
+                }
+            })
+            .into();
+        cx.test_window(window)
+            .set_start_external_drag_result(platform_result);
+
+        let update_result = cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(10.), px(10.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(20.), px(20.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(cx.active_drag.is_some());
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to start drag: {update_result:?}"
+        );
+
+        assert!(cx.test_window(window).external_drag_files().is_empty());
+        Drag {
+            window,
+            observed_drag_moves,
+            observed_drops,
         }
+    }
 
-        fn start_drag(cx: &mut TestAppContext, path: PathBuf, platform_result: bool) -> Drag {
-            let observed_drag_moves = Rc::new(RefCell::new(Vec::new()));
-            let observed_drops = Rc::new(RefCell::new(Vec::new()));
-            let window: AnyWindowHandle = cx
-                .add_window({
-                    let observed_drag_moves = observed_drag_moves.clone();
-                    let observed_drops = observed_drops.clone();
-                    move |_, _| FileDragView {
-                        path,
-                        observed_drag_moves,
-                        observed_drops,
-                    }
-                })
-                .into();
-            cx.test_window(window)
-                .set_start_external_drag_result(platform_result);
-
-            let update_result = cx.update_window(window, |_, window, cx| {
-                window.draw(cx).clear(cx);
-                window.dispatch_event(
-                    MouseDownEvent {
-                        position: point(px(10.), px(10.)),
-                        button: MouseButton::Left,
-                        modifiers: Default::default(),
-                        click_count: 1,
-                        first_mouse: false,
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
+    #[gpui::test]
+    fn file_drag_hands_the_platform_absolute_paths(cx: &mut TestAppContext) {
+        let current_dir = std::env::current_dir().unwrap();
+        for (path, expected) in [
+            (
+                PathBuf::from("relative-drag"),
+                vec![(current_dir.join("relative-drag"), true)],
+            ),
+            (PathBuf::new(), Vec::new()),
+        ] {
+            let drag = start_drag(cx, path, true);
+            let update_result = cx.update_window(drag.window, |_, window, cx| {
                 window.dispatch_event(
                     MouseMoveEvent {
-                        position: point(px(20.), px(20.)),
+                        position: point(px(-1.), px(20.)),
                         pressed_button: Some(MouseButton::Left),
                         modifiers: Default::default(),
                     }
                     .to_platform_input(),
                     cx,
                 );
-                assert!(cx.active_drag.is_some());
             });
             assert!(
                 update_result.is_ok(),
-                "failed to start drag: {update_result:?}"
+                "failed to promote drag: {update_result:?}"
             );
-
-            assert!(cx.test_window(window).external_drag_files().is_empty());
-            Drag {
-                window,
-                observed_drag_moves,
-                observed_drops,
-            }
+            assert_eq!(cx.test_window(drag.window).external_drag_files(), expected);
         }
+    }
 
-        let successful_path = PathBuf::from("/tmp/successful-drag");
+    #[gpui::test]
+    fn file_drag_is_promoted_once_and_restored_in_source_window(cx: &mut TestAppContext) {
+        let successful_path = std::env::temp_dir().join("successful-drag");
         let successful = start_drag(cx, successful_path.clone(), true);
         let outside_position = point(px(-1.), px(20.));
         let update_result = cx.update_window(successful.window, |_, window, cx| {
@@ -10732,7 +10762,7 @@ mod tests {
         );
         assert!(!cx.update(|cx| cx.end_platform_drag(removed_window_id)));
 
-        let failed_path = PathBuf::from("/tmp/failed-drag");
+        let failed_path = std::env::temp_dir().join("failed-drag");
         let failed = start_drag(cx, failed_path.clone(), false);
         let update_result = cx.update_window(failed.window, |_, window, cx| {
             for x_position in [-1., -2.] {
