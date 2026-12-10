@@ -78,3 +78,12 @@ pub(crate) fn on_device_removed(status: i32) {
 pub fn release_dynamic_texture_device() {
     dynamic_textures::release_device();
 }
+
+/// The current back-buffer dimensions reported by the window's DXGI swap chain,
+/// for `gpui_windows` tests verifying swap-chain resizes.
+#[doc(hidden)]
+pub fn swap_chain_size(renderer: &crate::D3D11Renderer) -> Option<(u32, u32)> {
+    let resources = renderer.resources.as_ref()?;
+    let desc = unsafe { resources.swap_chain.GetDesc1() }.ok()?;
+    Some((desc.Width, desc.Height))
+}
