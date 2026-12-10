@@ -259,7 +259,7 @@ impl DirectWriteState {
         let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
             let info = [&this.custom_font_collection, &this.system_font_collection]
                 .into_iter()
-                .find_map(|font_collection| unsafe {
+                .find_map(|font_collection| {
                     DirectWriteState::make_font_from_font_collection(
                         font,
                         font_collection,
@@ -407,7 +407,7 @@ impl DirectWriteState {
         }
     }
 
-    unsafe fn generate_font_features(
+    fn generate_font_features(
         factory: &IDWriteFactory5,
         font_features: &FontFeatures,
     ) -> Result<IDWriteTypography> {
@@ -416,7 +416,7 @@ impl DirectWriteState {
         Ok(direct_write_features)
     }
 
-    unsafe fn make_font_from_font_collection(
+    fn make_font_from_font_collection(
         &Font {
             ref family,
             ref features,
@@ -462,7 +462,7 @@ impl DirectWriteState {
                 let font_face_ref = unsafe { font.GetFontFaceReference(index).log_err()? };
                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
                 let direct_write_features =
-                    unsafe { Self::generate_font_features(factory, features).log_err()? };
+                    Self::generate_font_features(factory, features).log_err()?;
                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
                     Self::generate_font_fallbacks(
                         fallbacks,

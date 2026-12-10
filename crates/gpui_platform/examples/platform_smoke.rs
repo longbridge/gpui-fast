@@ -76,9 +76,8 @@ mod desktop {
 }
 
 fn main() -> anyhow::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    return desktop::run();
-
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    anyhow::bail!("This smoke example requires Linux or Windows")
+    cfg_select! {
+        any(target_os = "linux", target_os = "windows") => desktop::run(),
+        _ => anyhow::bail!("This smoke example requires Linux or Windows"),
+    }
 }

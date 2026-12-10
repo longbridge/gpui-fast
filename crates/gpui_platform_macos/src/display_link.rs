@@ -246,7 +246,7 @@ fn subscribe(
     };
 
     if let Some(mut link) = link_to_start {
-        if let Err(error) = unsafe { link.start() } {
+        if let Err(error) = link.start() {
             let mut registry = lock_registry();
             if let Some(entry) = registry.displays.get_mut(&display_id) {
                 entry.running = false;
@@ -288,7 +288,7 @@ fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
     if let Some(mut link) = link_to_stop {
         // A final output callback can still fire after this returns; it finds
         // no subscribers for this display and does nothing.
-        unsafe { link.stop().log_err() };
+        link.stop().log_err();
     }
 }
 
@@ -494,6 +494,12 @@ mod sys {
 
     impl DisplayLink {
         /// Apple docs: [CVDisplayLinkCreateWithCGDisplay](https://developer.apple.com/documentation/corevideo/1456981-cvdisplaylinkcreatewithcgdisplay?language=objc)
+        ///
+        /// # Safety
+        ///
+        /// `callback` runs on a Core Video thread with `user_info` every time the link
+        /// fires once started, so `user_info` must stay valid for `callback` to use from
+        /// that thread until the link is stopped and released.
         pub unsafe fn new(
             display_id: CGDirectDisplayID,
             callback: CVDisplayLinkOutputCallback,
@@ -524,7 +530,9 @@ mod sys {
 
     impl DisplayLinkRef {
         /// Apple docs: [CVDisplayLinkStart](https://developer.apple.com/documentation/corevideo/1457193-cvdisplaylinkstart?language=objc)
-        pub unsafe fn start(&mut self) -> Result<()> {
+        pub fn start(&mut self) -> Result<()> {
+            // SAFETY: `self` is a live display link, and `DisplayLink::new` requires its
+            // callback's `user_info` to stay valid while the link runs.
             unsafe {
                 let code = CVDisplayLinkStart(self);
                 anyhow::ensure!(code == 0, "could not start display link, code: {}", code);
@@ -533,7 +541,8 @@ mod sys {
         }
 
         /// Apple docs: [CVDisplayLinkStop](https://developer.apple.com/documentation/corevideo/1457281-cvdisplaylinkstop?language=objc)
-        pub unsafe fn stop(&mut self) -> Result<()> {
+        pub fn stop(&mut self) -> Result<()> {
+            // SAFETY: `self` is a live display link.
             unsafe {
                 let code = CVDisplayLinkStop(self);
                 anyhow::ensure!(code == 0, "could not stop display link, code: {}", code);

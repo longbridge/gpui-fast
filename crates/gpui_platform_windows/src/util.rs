@@ -59,11 +59,14 @@ impl HiLoWord for LPARAM {
     }
 }
 
-pub(crate) unsafe fn get_window_long(hwnd: HWND, nindex: WINDOW_LONG_PTR_INDEX) -> isize {
+pub(crate) fn get_window_long(hwnd: HWND, nindex: WINDOW_LONG_PTR_INDEX) -> isize {
+    // SAFETY: reading a window value only fails, returning 0, for an invalid window or
+    // index; the value is returned as an integer and never dereferenced here.
     #[cfg(target_pointer_width = "64")]
     unsafe {
         GetWindowLongPtrW(hwnd, nindex)
     }
+    // SAFETY: as above.
     #[cfg(target_pointer_width = "32")]
     unsafe {
         GetWindowLongW(hwnd, nindex) as isize
