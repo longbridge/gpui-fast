@@ -908,6 +908,19 @@ fn test_spawn_dedicated_basic_round_trip() {
 }
 
 #[test]
+fn test_dedicated_builder_runs_named_work_on_the_test_loop() {
+    let result = TestScheduler::once(async |scheduler| {
+        scheduler
+            .background()
+            .dedicated()
+            .name("named-dedicated")
+            .spawn(|_executor| async { 42 })
+            .await
+    });
+    assert_eq!(result, 42);
+}
+
+#[test]
 fn test_spawn_dedicated_not_send_future() {
     let result = TestScheduler::once(async |scheduler| {
         scheduler

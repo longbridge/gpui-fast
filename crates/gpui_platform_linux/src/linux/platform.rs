@@ -993,9 +993,11 @@ impl Platform for LinuxPlatform {
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         self.with_common(|common| {
-            common
-                .system_notifications
-                .show(common.app_name.as_deref(), notification)
+            common.system_notifications.show(
+                &common.background_executor,
+                common.app_name.as_deref(),
+                notification,
+            )
         });
     }
 

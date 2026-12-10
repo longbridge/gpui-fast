@@ -279,12 +279,17 @@ impl DirectWriteState {
 
         let mut font_id = select_font(self, font);
         if font_id.is_none() {
-            // try updating system fonts and reselect
+            // Reselect from the current system collection, which picks up fonts
+            // installed since it was fetched. Don't force a check for updates
+            // (`checkForUpdates`): that blocks the UI thread for milliseconds on
+            // every missing font, while the font cache service reports
+            // installations without it.
             let mut collection = None;
+            // SAFETY: `collection` is a valid out pointer for the duration of the call.
             let font_collection_updated = unsafe {
                 components
                     .factory
-                    .GetSystemFontCollection(false, &mut collection, true)
+                    .GetSystemFontCollection(false, &mut collection, false)
             }
             .log_err()
             .is_some();

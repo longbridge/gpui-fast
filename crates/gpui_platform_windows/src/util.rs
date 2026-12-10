@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::{marker::PhantomData, sync::OnceLock};
 
 use gpui_util::ResultExt;
 use windows::{
@@ -7,7 +7,12 @@ use windows::{
         ViewManagement::{UIColorType, UISettings},
     },
     Win32::{
-        Foundation::*, Graphics::Dwm::*, System::SystemInformation::OSVERSIONINFOW,
+        Foundation::*,
+        Graphics::Dwm::*,
+        System::{
+            Com::{COINIT, CoInitializeEx, CoUninitialize},
+            SystemInformation::OSVERSIONINFOW,
+        },
         UI::WindowsAndMessaging::*,
     },
     core::BOOL,
@@ -190,4 +195,23 @@ pub(crate) fn windows_build_number() -> u32 {
         return 0;
     }
     version.dwBuildNumber
+}
+
+/// Initializes COM on the current thread for as long as the guard lives.
+pub(crate) struct ComApartment(PhantomData<*const ()>);
+
+impl ComApartment {
+    pub(crate) fn new(model: COINIT) -> windows::core::Result<Self> {
+        // SAFETY: the matching `CoUninitialize` runs on drop, and the guard is
+        // `!Send`, so it runs on the thread that initialized COM.
+        unsafe { CoInitializeEx(None, model).ok()? };
+        Ok(Self(PhantomData))
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        // SAFETY: `new` initialized COM on this thread.
+        unsafe { CoUninitialize() };
+    }
 }

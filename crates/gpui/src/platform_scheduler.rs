@@ -2,8 +2,8 @@ use crate::{PlatformDispatcher, RunnableMeta};
 use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::{
-    Clock, LocalExecutor, Priority, Scheduler, SessionId, Task, TestScheduler, Timer,
-    spawn_dedicated_thread,
+    Clock, DedicatedOptions, LocalExecutor, Priority, Scheduler, SessionId, Task, TestScheduler,
+    Timer, spawn_dedicated_thread_with,
 };
 use gpui_scheduler::{Instant, SystemTime};
 #[cfg(not(target_family = "wasm"))]
@@ -164,8 +164,23 @@ impl Scheduler for PlatformScheduler {
                 + 'static,
         >,
     ) -> Task<Box<dyn Any + Send + Sync>> {
+        self.spawn_dedicated_with(DedicatedOptions::default(), f)
+    }
+
+    fn spawn_dedicated_with(
+        self: Arc<Self>,
+        options: DedicatedOptions,
+        f: Box<
+            dyn FnOnce(
+                    LocalExecutor,
+                )
+                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
+                + Send
+                + 'static,
+        >,
+    ) -> Task<Box<dyn Any + Send + Sync>> {
         let session_id = self.next_session_id();
-        spawn_dedicated_thread(session_id, self, move |executor| f(executor))
+        spawn_dedicated_thread_with(session_id, self, options, move |executor| f(executor))
     }
 
     fn as_test(&self) -> Option<&TestScheduler> {
@@ -254,6 +269,18 @@ mod tests {
             std::thread::current().id(),
             "dedicated future ran on the test thread"
         );
+    }
+
+    #[test]
+    fn dedicated_builder_names_the_thread() {
+        let background =
+            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
+        let task = background
+            .dedicated()
+            .name("named-dedicated")
+            .spawn(|_executor| async move { std::thread::current().name().map(str::to_owned) });
+        let name = futures::executor::block_on(task);
+        assert_eq!(name.as_deref(), Some("named-dedicated"));
     }
 
     #[test]

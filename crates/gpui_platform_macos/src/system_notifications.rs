@@ -12,7 +12,6 @@
 use gpui_util::collections::FxHashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc::{Sender, channel};
 
 use block2::RcBlock;
 use futures::StreamExt as _;
@@ -43,7 +42,7 @@ pub(crate) enum NotificationCommand {
 
 pub(crate) struct SystemNotificationState {
     initialized: bool,
-    commands: Option<Sender<(NotificationCommand, oneshot::Sender<()>)>>,
+    commands: Option<mpsc::UnboundedSender<(NotificationCommand, oneshot::Sender<()>)>>,
     callback: ResponseCallback,
     /// The center's `delegate` property is weak; keeping the delegate retained
     /// here keeps response handling alive for the app's lifetime.
@@ -73,7 +72,7 @@ impl SystemNotificationState {
             return Task::ready(());
         };
         let (completed, completion) = oneshot::channel();
-        if let Err(error) = commands.send((command, completed)) {
+        if let Err(error) = commands.unbounded_send((command, completed)) {
             log::error!("system notification worker disconnected: {error}");
             return Task::ready(());
         }
@@ -121,12 +120,16 @@ impl SystemNotificationState {
         });
         self._delegate = Some(delegate);
 
-        let (commands, pending_commands) = channel::<(NotificationCommand, oneshot::Sender<()>)>();
-        let worker = std::thread::Builder::new()
-            .name("system-notifications".into())
-            .spawn(move || {
+        let (commands, mut pending_commands) =
+            mpsc::unbounded::<(NotificationCommand, oneshot::Sender<()>)>();
+        // The task ends once this state drops its command sender.
+        executor
+            .scheduler_executor()
+            .dedicated()
+            .name("system-notifications")
+            .spawn(move |_| async move {
                 let mut center = autoreleasepool(|_| NotificationCenter::new());
-                for (command, completed) in pending_commands {
+                while let Some((command, completed)) = pending_commands.next().await {
                     autoreleasepool(|_| match command {
                         NotificationCommand::Show(notification) => center.show(notification),
                         NotificationCommand::Dismiss(tag) => center.dismiss(&tag),
@@ -134,11 +137,8 @@ impl SystemNotificationState {
                     // The caller may stop waiting without cancelling the operation.
                     _ = completed.send(());
                 }
-            });
-        if let Err(error) = worker {
-            log::error!("failed to start system notification worker: {error}");
-            return;
-        }
+            })
+            .detach();
         self.commands = Some(commands);
 
         // Responses arrive from the delegate on an arbitrary thread; this task
@@ -359,7 +359,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_notification_commands_do_not_wait_for_the_service(cx: &mut gpui::TestAppContext) {
-        let (sender, receiver) = channel();
+        let (sender, mut receiver) = mpsc::unbounded();
         let mut state = SystemNotificationState {
             initialized: true,
             commands: Some(sender),
@@ -394,7 +394,8 @@ mod tests {
             assert!(task.now_or_never().is_none());
         }
 
-        let (commands, completions): (Vec<_>, Vec<_>) = receiver.try_iter().unzip();
+        let (commands, completions): (Vec<_>, Vec<_>) =
+            std::iter::from_fn(|| receiver.try_recv().ok()).unzip();
         assert_eq!(
             commands,
             vec![

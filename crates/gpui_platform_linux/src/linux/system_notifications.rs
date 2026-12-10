@@ -8,7 +8,8 @@ use std::rc::Rc;
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{
-    ForegroundExecutor, SharedString, SystemNotification, SystemNotificationResponse, Task,
+    BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
+    SystemNotificationResponse, Task,
 };
 
 /// The XDG action key invoked when the user activates the notification body
@@ -35,7 +36,12 @@ impl SystemNotificationState {
         }
     }
 
-    pub(crate) fn show(&self, app_name: Option<&str>, notification: SystemNotification) {
+    pub(crate) fn show(
+        &self,
+        executor: &BackgroundExecutor,
+        app_name: Option<&str>,
+        notification: SystemNotification,
+    ) {
         let mut builder = notify_rust::Notification::new();
         if let Some(app_name) = app_name {
             builder.appname(app_name);
@@ -56,9 +62,12 @@ impl SystemNotificationState {
         let tag = notification.tag.clone();
         // `show` connects to the session bus and `wait_for_action` blocks
         // until the notification closes, so both run off the UI thread.
-        let spawn_result = std::thread::Builder::new()
-            .name("system-notification".to_string())
-            .spawn(move || match built.show() {
+        executor
+            .scheduler_executor()
+            .dedicated()
+            .name("system-notification")
+            .spawn(move |_| async move {
+                match built.show() {
                 Ok(handle) => handle.wait_for_action(|action| {
                     let action_id = match action {
                         // Sent by `notify-rust` when the notification closes
@@ -80,10 +89,9 @@ impl SystemNotificationState {
                         .ok();
                 }),
                 Err(error) => log::warn!("failed to show system notification: {error}"),
-            });
-        if let Err(error) = spawn_result {
-            log::warn!("failed to spawn system notification thread: {error}");
-        }
+                }
+            })
+            .detach();
     }
 
     pub(crate) fn dismiss(&self, _tag: &str) {

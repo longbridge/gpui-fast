@@ -19,7 +19,7 @@ pub fn scap_screen_sources(
     foreground_executor: &ForegroundExecutor,
 ) -> oneshot::Receiver<Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
     let (sources_tx, sources_rx) = oneshot::channel();
-    get_screen_targets(sources_tx);
+    get_screen_targets(foreground_executor, sources_tx);
     to_dyn_screen_capture_sources(sources_rx, foreground_executor)
 }
 
@@ -33,8 +33,18 @@ pub(crate) fn start_scap_default_target_source(
     foreground_executor: &ForegroundExecutor,
 ) -> oneshot::Receiver<Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
     let (sources_tx, sources_rx) = oneshot::channel();
-    start_default_target_screen_capture(sources_tx);
+    start_default_target_screen_capture(foreground_executor, sources_tx);
     to_dyn_screen_capture_sources(sources_rx, foreground_executor)
+}
+
+/// Runs blocking screen capture work on a thread of its own.
+fn spawn_capture_thread(executor: &ForegroundExecutor, work: impl FnOnce() + Send + 'static) {
+    executor
+        .scheduler_executor()
+        .dedicated()
+        .name("screen-capture")
+        .spawn(move |_| async move { work() })
+        .detach();
 }
 
 struct ScapCaptureSource {
@@ -43,9 +53,12 @@ struct ScapCaptureSource {
 }
 
 /// Populates the sender with the screens available for capture.
-fn get_screen_targets(sources_tx: oneshot::Sender<Result<Vec<ScapCaptureSource>>>) {
-    // Due to use of blocking APIs, a new thread is used.
-    std::thread::spawn(|| {
+fn get_screen_targets(
+    executor: &ForegroundExecutor,
+    sources_tx: oneshot::Sender<Result<Vec<ScapCaptureSource>>>,
+) {
+    // Due to use of blocking APIs, a dedicated thread is used.
+    spawn_capture_thread(executor, move || {
         let targets = match scap::get_all_targets() {
             Ok(targets) => targets,
             Err(err) => {
@@ -92,7 +105,7 @@ impl ScreenCaptureSource for ScapCaptureSource {
         let target = self.target.clone();
 
         // Due to use of blocking APIs, a dedicated thread is used.
-        std::thread::spawn(move || {
+        spawn_capture_thread(foreground_executor, move || {
             match new_scap_capturer(Some(scap::Target::Display(target.clone()))) {
                 Ok(mut capturer) => {
                     capturer.start_capture();
@@ -122,10 +135,11 @@ struct ScapDefaultTargetCaptureSource {
 
 /// Starts screen capture on the default capture target, and populates the sender with the source.
 fn start_default_target_screen_capture(
+    executor: &ForegroundExecutor,
     sources_tx: oneshot::Sender<Result<Vec<ScapDefaultTargetCaptureSource>>>,
 ) {
     // Due to use of blocking APIs, a dedicated thread is used.
-    std::thread::spawn(|| {
+    spawn_capture_thread(executor, move || {
         let start_result = gpui_util::maybe!({
             let mut capturer = new_scap_capturer(None)?;
             capturer.start_capture();

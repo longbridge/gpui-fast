@@ -155,9 +155,38 @@ pub trait Scheduler: Send + Sync {
         >,
     ) -> Task<Box<dyn Any + Send + Sync>>;
 
+    /// Like [`spawn_dedicated`](Self::spawn_dedicated), with options such as
+    /// the thread's name. Schedulers that create threads should override this
+    /// and have `spawn_dedicated` call it with default options. The default
+    /// ignores `options`.
+    fn spawn_dedicated_with(
+        self: Arc<Self>,
+        options: DedicatedOptions,
+        f: Box<
+            dyn FnOnce(
+                    LocalExecutor,
+                )
+                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
+                + Send
+                + 'static,
+        >,
+    ) -> Task<Box<dyn Any + Send + Sync>> {
+        let _ = options;
+        self.spawn_dedicated(f)
+    }
+
     fn as_test(&self) -> Option<&TestScheduler> {
         None
     }
+}
+
+/// Options for dedicated work, set through [`DedicatedBuilder`].
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct DedicatedOptions {
+    /// The name of the thread the work runs on. Without one, the thread is
+    /// named after its session.
+    pub name: Option<String>,
 }
 
 /// Spawn work on a fresh OS thread that's exclusive to the returned task and
@@ -194,6 +223,21 @@ where
     Fut: Future + 'static,
     Fut::Output: Send + 'static,
 {
+    spawn_dedicated_thread_with(session_id, scheduler, DedicatedOptions::default(), f)
+}
+
+/// Like [`spawn_dedicated_thread`], with options such as the thread's name.
+pub fn spawn_dedicated_thread_with<F, Fut>(
+    session_id: SessionId,
+    scheduler: Arc<dyn Scheduler>,
+    options: DedicatedOptions,
+    f: F,
+) -> Task<Fut::Output>
+where
+    F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
+    Fut: Future + 'static,
+    Fut::Output: Send + 'static,
+{
     let (task, delivery) = Task::rendezvous();
     let thread_body = move || {
         let (runnable_sender, runnable_receiver) = flume::unbounded::<Runnable<RunnableMeta>>();
@@ -214,12 +258,14 @@ where
             runnable.run();
         }
     };
-    spawn_dedicated_os_thread(session_id, thread_body);
+    let thread_name = options
+        .name
+        .unwrap_or_else(|| format!("spawn_dedicated session {session_id:?}"));
+    spawn_dedicated_os_thread(thread_name, thread_body);
     task
 }
 
-fn spawn_dedicated_os_thread(session_id: SessionId, thread_body: impl FnOnce() + Send + 'static) {
-    let thread_name = format!("spawn_dedicated session {:?}", session_id);
+fn spawn_dedicated_os_thread(thread_name: String, thread_body: impl FnOnce() + Send + 'static) {
     #[cfg(not(target_family = "wasm"))]
     std::thread::Builder::new()
         .name(thread_name)
