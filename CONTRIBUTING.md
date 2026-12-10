@@ -99,8 +99,7 @@ To profile one scenario, run it for longer under a profiler, for instance
 ### Comparing with upstream GPUI
 
 The `upstream` feature builds the same showcase against upstream GPUI, the
-`gpui-pre` snapshot GPUI Kit pins (`gpui-pre` and `gpui-pre-platform`
-`=0.3.7`), instead of this repository's, so both can run the same screens
+official GPUI crates on crates.io (`gpui` and `gpui_platform` `=0.3.0`), instead of this repository's, so both can run the same screens
 and the same `--auto` scenarios:
 
 ```sh

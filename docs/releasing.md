@@ -1,12 +1,14 @@
 # Publishing gpui-fast
 
-The release workflow publishes ten crates to crates.io: `gpui-fast`,
+The release workflow publishes twelve crates to crates.io: `gpui-fast-scheduler`, `gpui-fast`,
 `gpui-fast-macros`, `gpui-fast-apple`, `gpui-fast-wgpu`, `gpui-fast-d3d11`,
-`gpui-fast-macos`, `gpui-fast-linux`, `gpui-fast-windows`, `gpui-fast-web` and
-`gpui-fast-platform`.
+`gpui-fast-macos`, `gpui-fast-linux`, `gpui-fast-windows`, `gpui-fast-web`,
+`gpui-fast-ios` and `gpui-fast-platform`.
 The macro crate preserves upstream's generated `gpui::` paths, including when
 an application also depends on GPUI Kit. Unmodified support crates use the
-published `gpui-pre-*` snapshot pinned in `release.toml`.
+official GPUI crates (`gpui_util`, `gpui_sum_tree`, `gpui_refineable`, ...)
+at the `upstream_version` pinned in `release.toml`. `gpui_ios` has no
+official crate, so it ships as `gpui-fast-ios`.
 
 ## Versions and triggers
 
@@ -77,7 +79,7 @@ Sibling dependencies use Cargo caret requirements such as `^0.1.6`. This allows
 `cargo update -p gpui-fast` to update the core and its required dependencies
 while compatible platform packages remain locked. For `0.1.x`, the requirement
 allows newer patch releases but excludes `0.2.0`; breaking changes must use a
-new compatibility series. Support snapshots (`gpui-pre-*`) remain exactly pinned.
+new compatibility series. Official GPUI support crates remain exactly pinned.
 Versions already published with exact sibling requirements cannot be changed.
 Consumers must first update the full `gpui-fast-*` set to a release using caret
 requirements before subsequent core-only updates can work.

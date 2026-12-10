@@ -44,7 +44,7 @@ screen-capture = [
     "scap",
 ]
 windows-manifest = ["dep:embed-resource"]
-# GPUI Kit already brings the identical gpui-pre manifest into Windows apps.
+# The host (e.g. an app that also links upstream GPUI) already embeds the identical manifest.
 windows-manifest-provided-by-host = []
 profiler = ["dep:hdrhistogram"]
 stacker = ["dep:stacksafe"]

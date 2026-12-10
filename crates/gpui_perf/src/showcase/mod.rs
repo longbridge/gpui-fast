@@ -34,7 +34,7 @@
 //! measures; see `clock.rs`.
 //!
 //! Built with the `upstream` feature it runs on upstream GPUI, the
-//! `gpui-pre` snapshot GPUI Kit pins, for comparison; see `backend.rs`.
+//! official `gpui` 0.3.0 crates, for comparison; see `backend.rs`.
 
 mod app_state;
 mod auto;
@@ -61,11 +61,7 @@ use gpui::{
     SharedString, Subscription, TouchPhase, WeakEntity, Window, WindowBounds, WindowOptions,
     actions, div, point, prelude::*, px, size,
 };
-// gpui-pre predates upstream's rename of `ScrollWheelEvent`.
-#[cfg(not(feature = "upstream"))]
 use gpui::ScrollEvent;
-#[cfg(feature = "upstream")]
-use gpui::ScrollWheelEvent as ScrollEvent;
 use gpui_platform::application;
 
 use app_state::{AppState, SharedAppState, app_state};
@@ -280,9 +276,6 @@ pub fn run(auto: bool, demo: bool) {
             KeyBinding::new("down", SelectNext, Some(KEY_CONTEXT)),
             KeyBinding::new("up", SelectPrevious, Some(KEY_CONTEXT)),
         ]);
-        // This repository's GPUI opens windows asynchronously; the `gpui-pre`
-        // snapshot the `upstream` feature builds against still returns the
-        // window directly.
         let window = cx.open_window(
             WindowOptions {
                 focus: true,
@@ -304,12 +297,7 @@ pub fn run(auto: bool, demo: bool) {
                 cx.new(|cx| Showcase::new(auto, demo, window, cx))
             },
         );
-        #[cfg(not(feature = "upstream"))]
         window.detach_and_log_err(cx);
-        #[cfg(feature = "upstream")]
-        if let Err(error) = window {
-            eprintln!("could not open the showcase window: {error}");
-        }
         cx.activate(true);
     });
 }
@@ -481,7 +469,6 @@ fn step(
             delta: ScrollDelta::Pixels(point(px(0.), -delta)),
             modifiers: Modifiers::default(),
             touch_phase: TouchPhase::Moved,
-            #[cfg(not(feature = "upstream"))]
             source: gpui::ScrollSource::Pointer,
         }
         .to_platform_input(),

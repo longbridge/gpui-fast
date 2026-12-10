@@ -9,6 +9,14 @@ every sync, a file with a one-line hook almost never does.
 So gpui-fast's code lives in files upstream doesn't have, and upstream's files
 only hold the hooks that call into it.
 
+Code still comes from zed commits (`zed_commit` and `import_commit` in
+[`UPSTREAM`](../UPSTREAM)). What published gpui-fast crates depend on, and
+stay compatible with, is the official GPUI release on crates.io
+(`official_release` in `UPSTREAM`, `upstream_version` in `release.toml`,
+currently 0.3.0): unmodified shared crates such as `gpui_util` and
+`gpui_sum_tree` are taken from it. When a sync moves past a new official
+release, raise both together.
+
 ## The rules
 
 1. **gpui-fast's logic lives in `crates/<crate>/src/fast/`.** One file per
@@ -112,8 +120,7 @@ only hold the hooks that call into it.
    transformation on every polychrome sprite (images too) and changes to the
    polychrome shaders, which differ from upstream's here.
 6. **New files only inside `fast/`, or in our own crates** such as
-   `crates/gpui_perf` (benchmarks, examples and the frame-measuring app) and
-   `compat/` (the `gpui-pre-*` stand-ins GPUI Kit applications patch in).
+   `crates/gpui_perf` (benchmarks, examples and the frame-measuring app).
    Documentation goes in `docs/`.
 
 Which directories are upstream's is recorded in [`UPSTREAM`](../UPSTREAM) at

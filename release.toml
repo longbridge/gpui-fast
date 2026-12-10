@@ -1,5 +1,7 @@
 # Metadata applied only to target/release-workspace, never upstream manifests.
-snapshot_version = "0.3.16"
+# Shared crates gpui-fast does not change are taken from this official GPUI
+# release on crates.io (gpui_util, gpui_sum_tree, gpui_refineable, ...).
+upstream_version = "0.3.0"
 repository = "https://github.com/longbridge/gpui-fast"
 # zed-scap's Windows backend requires the five-argument capture settings API.
 windows_capture_version = "=1.4.2"
@@ -7,7 +9,7 @@ windows_capture_version = "=1.4.2"
 # (gfx-rs/wgpu#10230), which crates.io cannot take. Releases use this registry
 # version instead, with gpui_wgpu adapted to it; drop both once a release
 # ships the fix and upstream moves to it.
-# A caret requirement, like gpui-pre's, so both cores can share one lockfile.
+# A caret requirement, like official GPUI's, so both cores can share one lockfile.
 wgpu_version = "30.0.1"
 
 # Dependencies come before their consumers.
@@ -22,5 +24,7 @@ crates = [
     "gpui_linux",
     "gpui_windows",
     "gpui_web",
+    # No official GPUI crate exists for it, so it ships as gpui-fast-ios.
+    "gpui_ios",
     "gpui_platform",
 ]
