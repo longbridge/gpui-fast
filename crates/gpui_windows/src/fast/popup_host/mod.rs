@@ -470,6 +470,19 @@ pub(crate) fn destroyed(window: HWND) {
     drop(host);
 }
 
+/// Forwarded to by `WindowsPlatform::run` once its message loop has ended and
+/// the application's quit callbacks have run: frees the popups of the windows
+/// still open. Their `WM_DESTROY` doesn't come before the process exits, so
+/// they would otherwise be freed with this thread's locals, after `main`
+/// returns; destroying a popup's windows then runs their window procedures,
+/// which read thread locals already gone (`panel`'s `HELD`), and the panic
+/// there, in an `extern "system"` function, aborts the process. Taken out
+/// first, so that what destroying them sends may read `HOSTS`.
+pub(crate) fn platform_stopped() {
+    let hosts = HOSTS.with_borrow_mut(std::mem::take);
+    drop(hosts);
+}
+
 /// The input window of a popup of `window` at screen point `at`, if one is:
 /// only there, over what can be hit, is a popup found.
 pub(crate) fn popup_at(window: HWND, at: POINT) -> Option<HWND> {
@@ -519,5 +532,106 @@ fn pointer_left(window: HWND, popup: HWND, at: POINT) {
     if let Some(inner) = window_from_hwnd(window) {
         panel::set_hovered(&inner, false);
         panel::exited(&inner, window, at);
+    }
+}
+
+#[cfg(all(test, feature = "d3d11"))]
+mod tests {
+    use std::{
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    use gpui::{
+        AppContext, Application, Bounds, Context, IntoElement, ParentElement, Render, Styled,
+        Window, WindowBounds, WindowOptions, deferred, div, point, px, rgb, size,
+    };
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{IsWindow, PostQuitMessage},
+    };
+
+    use super::HOSTS;
+    use crate::WindowsPlatform;
+
+    /// A window with a popup reaching past its bottom edge.
+    struct WithPopup;
+
+    impl Render for WithPopup {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(150.))
+                        .left(px(20.))
+                        .w(px(120.))
+                        .h(px(120.))
+                        .bg(rgb(0x3366cc)),
+                )
+                .beyond_window(),
+            )
+        }
+    }
+
+    /// The windows of every popup panel kept on this thread.
+    fn panel_windows() -> Vec<HWND> {
+        HOSTS.with_borrow(|hosts| {
+            hosts
+                .values()
+                .flat_map(|host| host.shown.values().chain(&host.pool))
+                .flat_map(|panel| [panel.input, panel.visual])
+                .collect()
+        })
+    }
+
+    /// Shows a popup beyond a window, then quits with the window still open:
+    /// once `run` returns, the popup's windows are destroyed and nothing is
+    /// left for the thread's exit to free.
+    #[test]
+    fn quitting_frees_the_popups_of_open_windows() {
+        let panels = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let platform = Rc::new(WindowsPlatform::new(false).unwrap());
+        Application::with_platform(platform).run({
+            let panels = panels.clone();
+            move |cx| {
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(120.), px(120.)),
+                        size(px(320.), px(200.)),
+                    ))),
+                    focus: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| WithPopup));
+                cx.spawn(async move |cx| {
+                    let _window = window.await.unwrap();
+                    let opened = Instant::now();
+                    while panel_windows().is_empty() {
+                        assert!(
+                            opened.elapsed() < Duration::from_secs(5),
+                            "the popup was not shown"
+                        );
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                    }
+                    *panels.borrow_mut() = panel_windows();
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+
+        let panels = panels.borrow();
+        assert!(!panels.is_empty());
+        let left = HOSTS.with_borrow(|hosts| hosts.len());
+        assert_eq!(left, 0, "popup hosts left after run returned");
+        for &panel in panels.iter() {
+            assert!(
+                !unsafe { IsWindow(Some(panel)) }.as_bool(),
+                "a popup window was left open after run returned"
+            );
+        }
     }
 }

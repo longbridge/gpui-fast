@@ -655,6 +655,7 @@ impl Platform for WindowsPlatform {
                 callback();
             },
         );
+        crate::fast::popup_host::platform_stopped();
     }
 
     fn quit(&self) {
