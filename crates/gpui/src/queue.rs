@@ -474,21 +474,30 @@ mod tests {
     #[test]
     fn blocked_receivers_end_when_the_sender_drops() {
         let (sender, receiver) = PriorityQueueReceiver::<u32>::new();
+        let (item_sender, item_receiver) = std::sync::mpsc::channel();
         let (done_sender, done_receiver) = std::sync::mpsc::channel();
         let workers = (0..2)
             .map(|_| {
                 let receiver = receiver.clone();
+                let item_sender = item_sender.clone();
                 let done_sender = done_sender.clone();
                 std::thread::spawn(move || {
-                    let received: Vec<u32> = receiver.iter().collect();
+                    let received: Vec<u32> = receiver
+                        .iter()
+                        .inspect(|item| item_sender.send(*item).unwrap())
+                        .collect();
                     done_sender.send(received).ok();
                 })
             })
             .collect::<Vec<_>>();
         drop(receiver);
 
-        sender.send(Priority::Medium, 7).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Once the queue is empty, a receiver still takes the next item, so
+        // receivers keep waiting while the sender is alive.
+        for item in [7, 8] {
+            sender.send(Priority::Medium, item).unwrap();
+            assert_eq!(item_receiver.recv().unwrap(), item);
+        }
         assert!(
             done_receiver.try_recv().is_err(),
             "receivers keep waiting while the sender is alive"
@@ -503,7 +512,8 @@ mod tests {
                     .expect("a waiting receiver should end once the sender is dropped"),
             );
         }
-        assert_eq!(received, [7]);
+        received.sort_unstable();
+        assert_eq!(received, [7, 8]);
         for worker in workers {
             worker.join().expect("worker should exit cleanly");
         }

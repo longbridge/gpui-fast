@@ -1660,37 +1660,50 @@ mod tests {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
 
+        // Polls shorter than `TASK_POLL_FLOOR` are folded into a summary
+        // rather than recorded as task polls, so each poll here sleeps past it.
+        let poll_duration = crate::profiler::journal::TASK_POLL_FLOOR * 10;
+
         // Fixture/setup work that must not be attributed to the measurement:
-        // a long poll recorded before the trace scope (and its journal
-        // collector) is created.
+        // a poll recorded before the trace scope (and its journal collector)
+        // is created.
         let setup_task = foreground_executor.spawn(async move {
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(poll_duration);
         });
         run_task_to_completion(&foreground_executor, setup_task);
 
+        // Task polls are timed with the system clock, so compare when polls
+        // started rather than how long they took, which depends on the machine.
+        let scope_started = gpui_scheduler::Instant::now();
         let trace_scope = TraceScope::start(journal.collector());
 
         let measured_task = foreground_executor.spawn(async move {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(poll_duration);
         });
         run_task_to_completion(&foreground_executor, measured_task);
 
         let events = trace_scope.finish();
-        let report = BenchReport::default();
-        report.record_foreground_events(events.foreground_events());
-
-        let summary = report
-            .foreground_work()
-            .expect("the measured task's poll should be reported");
+        let task_poll_starts: Vec<_> = events
+            .foreground_events()
+            .filter_map(|event| match event {
+                ForegroundEvent::TaskPoll(timing) => Some(timing.start),
+                _ => None,
+            })
+            .collect();
         assert!(
-            summary.max < Duration::from_millis(40),
-            "setup work's 80ms poll must not leak into the measured summary, got {:?}",
-            summary.max
+            !task_poll_starts.is_empty(),
+            "the measured task's poll should be recorded"
         );
         assert!(
-            summary.total < Duration::from_millis(40),
-            "setup work's 80ms poll must not leak into the measured total, got {:?}",
-            summary.total
+            task_poll_starts.iter().all(|start| *start >= scope_started),
+            "setup work's poll must not be recorded in the trace scope"
+        );
+
+        let report = BenchReport::default();
+        report.record_foreground_events(events.foreground_events());
+        assert!(
+            report.foreground_work().is_some(),
+            "the measured task's poll should be reported"
         );
     }
 

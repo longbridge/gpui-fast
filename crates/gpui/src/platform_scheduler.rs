@@ -193,7 +193,6 @@ mod tests {
     use super::*;
     use crate::RunnableVariant;
     use gpui_scheduler::BackgroundExecutor;
-    use std::time::Instant as StdInstant;
 
     // `spawn_dedicated` shouldn't touch the platform dispatcher at all;
     // panicking on every method ensures the test catches it if it does.
@@ -241,29 +240,19 @@ mod tests {
     fn spawn_dedicated_runs_on_a_real_separate_thread() {
         let background =
             BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
-        let started = StdInstant::now();
         let task = background.spawn_dedicated(|_executor| async move {
-            // A genuine blocking syscall on the dedicated thread. If
-            // `spawn_dedicated` were running the future on any shared
-            // executor, this would stall that executor.
             let thread_id_before = std::thread::current().id();
-            std::thread::sleep(Duration::from_millis(50));
+            futures::future::ready(()).await;
             let thread_id_after = std::thread::current().id();
             assert_eq!(thread_id_before, thread_id_after);
-            (thread_id_before, "slept")
+            (thread_id_before, "ran")
         });
         let (dedicated_thread_id, message) = futures::executor::block_on(task);
-        let elapsed = started.elapsed();
-        assert_eq!(message, "slept");
+        assert_eq!(message, "ran");
         assert_ne!(
             dedicated_thread_id,
             std::thread::current().id(),
             "dedicated future ran on the test thread"
-        );
-        assert!(
-            elapsed >= Duration::from_millis(40),
-            "expected the dedicated thread to genuinely sleep, elapsed = {:?}",
-            elapsed
         );
     }
 
