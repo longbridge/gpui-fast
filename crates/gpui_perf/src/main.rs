@@ -9,7 +9,7 @@
 //! ```
 //!
 //! With the `upstream` feature the showcase runs on upstream GPUI instead, the
-//! `gpui-pre` snapshot GPUI Kit pins, to compare the two:
+//! official `gpui` 0.3.0 crates, to compare the two:
 //!
 //! ```text
 //! cargo run -p gpui_perf --release --features upstream -- --auto
@@ -52,16 +52,16 @@
 //! - `--list`: print the scenarios and exit.
 
 // The GPUI the showcase runs on, named `gpui` and `gpui_platform` either way:
-// upstream's `gpui-pre` snapshot with the `upstream` feature, this
+// official upstream GPUI with the `upstream` feature, this
 // repository's otherwise.
 #[cfg(all(feature = "fast", not(feature = "upstream")))]
 extern crate gpui_fast as gpui;
 #[cfg(all(feature = "fast", not(feature = "upstream")))]
 extern crate gpui_platform_fast as gpui_platform;
 #[cfg(feature = "upstream")]
-extern crate gpui_pre as gpui;
+extern crate gpui_platform_upstream as gpui_platform;
 #[cfg(feature = "upstream")]
-extern crate gpui_pre_platform as gpui_platform;
+extern crate gpui_upstream as gpui;
 #[cfg(not(any(feature = "fast", feature = "upstream")))]
 compile_error!("gpui_perf needs the `fast` feature (the default) or `upstream`");
 

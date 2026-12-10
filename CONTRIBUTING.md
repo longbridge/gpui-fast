@@ -3,15 +3,17 @@
 Issues are not open for now. Pull requests are welcome for fixes and
 improvements to Retained Mode, and for needs that are clearly reasonable and
 pressing and keep gpui-fast in step with GPUI upstream. Anything else belongs
-in [GPUI upstream](https://github.com/zed-industries/zed); see the
+in [GPUI upstream](https://github.com/zed-industries/gpui); see the
 [README](README.md#contributing).
 
 ## Staying in step with upstream
 
-gpui-fast tracks Zed's `crates/gpui` and the Zed crates it depends on. The
-upstream commit it is based on is recorded in [`UPSTREAM`](UPSTREAM); the
-source layout and crate paths are upstream's, so any file compares path for
-path with a Zed checkout.
+gpui-fast tracks GPUI's own repository,
+[zed-industries/gpui](https://github.com/zed-industries/gpui). The upstream
+commit it is based on is recorded in [`UPSTREAM`](UPSTREAM); the source layout
+and crate paths are upstream's, so any file compares path for path with a
+GPUI checkout. A few supporting Zed crates GPUI no longer has (`util`,
+`collections`, ...) are kept as `frozen` in `UPSTREAM`.
 
 To keep merging upstream cheap, gpui-fast's changes never spread through
 upstream's files:
@@ -32,8 +34,8 @@ upstream's files:
   that doesn't name `fast`. CI runs it too. Run it before committing:
 
   ```sh
-  script/check-upstream                      # against upstream as imported
-  script/check-upstream --zed ~/github/zed   # against a Zed checkout
+  script/check-upstream                           # against upstream as imported
+  script/check-upstream --upstream ~/github/gpui  # against a zed-industries/gpui checkout
   ```
 
 [`docs/upstream-sync.md`](docs/upstream-sync.md) has the rules in full and the
@@ -99,8 +101,7 @@ To profile one scenario, run it for longer under a profiler, for instance
 ### Comparing with upstream GPUI
 
 The `upstream` feature builds the same showcase against upstream GPUI, the
-`gpui-pre` snapshot GPUI Kit pins (`gpui-pre` and `gpui-pre-platform`
-`=0.3.7`), instead of this repository's, so both can run the same screens
+official GPUI crates on crates.io (`gpui` and `gpui_platform` `=0.3.0`), instead of this repository's, so both can run the same screens
 and the same `--auto` scenarios:
 
 ```sh
@@ -155,7 +156,7 @@ crates/gpui_platform        platform backend dispatch
 crates/gpui_{linux,macos,windows,web,apple,wgpu}
                             per-platform backends and renderers
 crates/{collections,util,sum_tree,scheduler,refineable,...}
-                            supporting crates from Zed
+                            supporting crates (GPUI's, and frozen ones from Zed)
 crates/gpui_perf            gpui-fast's benchmarks (not upstream)
-tooling/perf                test-perf harness from Zed
+tooling/perf                test-perf harness from Zed (frozen)
 ```

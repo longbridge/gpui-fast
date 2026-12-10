@@ -16,12 +16,13 @@ export function versionFromTag(tag: string): string {
   return tag.slice(1);
 }
 
-function snapshotName(name: string): string {
-  // gpui_util is distinct from Zed's util crate.
-  return "gpui-pre-" + name.replace(/^gpui_/, "").replaceAll("_", "-");
+/** The official GPUI crate on crates.io that a shared upstream crate is published as. */
+export function upstreamName(name: string): string {
+  // gpui_util is distinct from Zed's util crate; the others gain the `gpui_` prefix.
+  return name.startsWith("gpui_") ? name : "gpui_" + name;
 }
 
-// Upstream pins some registry crates exactly. gpui-pre publishes them as caret
+// Upstream pins some registry crates exactly. Official GPUI's crates use caret
 // requirements, so ours must match or both cores cannot share one lockfile.
 function compatible(requirement: string): string {
   return requirement.replace(/^=\s*/, "");
@@ -44,7 +45,7 @@ export function dependency(key: string, input: any, workspace: Manifest, config:
     delete value.path;
     Object.assign(value, config.crates.includes(key)
       ? { package: fastName(key), version: "^" + version, path: "../" + key }
-      : { package: snapshotName(key), version: "=" + config.snapshot_version });
+      : { package: upstreamName(key), version: "=" + config.upstream_version });
   }
   if ("git" in value) {
     if (key === "wgpu") value.version = compatible(config.wgpu_version);

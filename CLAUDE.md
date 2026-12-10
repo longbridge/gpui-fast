@@ -1,7 +1,7 @@
 # gpui-fast
 
-A fork of Zed's GPUI (`crates/gpui` and the Zed crates it depends on) that we
-keep merging upstream changes into. To keep those merges easy:
+A fork of GPUI (upstream: zed-industries/gpui, recorded in `UPSTREAM`) that
+we keep merging upstream changes into. To keep those merges easy:
 
 - **Put gpui-fast's code in `crates/<crate>/src/fast/`**, one file per topic.
   New work goes in a new `crates/gpui/src/fast/<topic>.rs` (or `fast/<topic>/`);

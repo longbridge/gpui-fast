@@ -1,8 +1,8 @@
 #![cfg(target_os = "windows")]
 
 #[test]
-fn fast_and_pre_platforms_link_into_one_executable() {
+fn fast_and_upstream_platforms_link_into_one_executable() {
     let fast = gpui_platform_fast::application();
-    let pre = gpui_pre_platform::application();
-    drop((fast, pre));
+    let upstream = gpui_platform_upstream::application();
+    drop((fast, upstream));
 }
