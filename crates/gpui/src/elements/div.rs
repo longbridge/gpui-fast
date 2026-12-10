@@ -1442,6 +1442,15 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Mark this element as disabled for assistive technology.
+    ///
+    /// Note that this does not block input events or focus on its own; it only
+    /// reports the disabled state in the accessibility tree.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
+        self
+    }
+
     /// Set the expanded state for this element.
     fn aria_expanded(mut self, expanded: bool) -> Self {
         self.interactivity().aria.expanded = Some(expanded);
@@ -2198,6 +2207,7 @@ pub(crate) struct AriaProperties {
     pub(crate) description: Option<SharedString>,
     pub(crate) keyshortcuts: Option<SharedString>,
     pub(crate) selected: Option<bool>,
+    pub(crate) disabled: bool,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
     pub(crate) numeric_value: Option<f64>,
@@ -3666,6 +3676,9 @@ impl Interactivity {
         }
         if let Some(selected) = self.aria.selected {
             node.set_selected(selected);
+        }
+        if self.aria.disabled {
+            node.set_disabled();
         }
         if let Some(expanded) = self.aria.expanded {
             node.set_expanded(expanded);
@@ -5595,6 +5608,31 @@ mod tests {
         element.interactivity().write_a11y_info(&mut node);
 
         assert_eq!(node.author_id(), Some("settings.buffer-font-size"));
+    }
+
+    #[test]
+    fn test_aria_disabled_builder_writes_disabled_flag() {
+        let default_element = div().id("switch").role(accesskit::Role::Switch);
+        let mut default_node = accesskit::Node::new(accesskit::Role::Switch);
+        default_element.write_a11y_info(&mut default_node);
+        assert!(!default_node.is_disabled());
+
+        let disabled_element = div()
+            .id("switch")
+            .role(accesskit::Role::Switch)
+            .aria_disabled(true);
+        let mut disabled_node = accesskit::Node::new(accesskit::Role::Switch);
+        disabled_element.write_a11y_info(&mut disabled_node);
+        assert!(disabled_node.is_disabled());
+
+        let reenabled_element = div()
+            .id("switch")
+            .role(accesskit::Role::Switch)
+            .aria_disabled(true)
+            .aria_disabled(false);
+        let mut reenabled_node = accesskit::Node::new(accesskit::Role::Switch);
+        reenabled_element.write_a11y_info(&mut reenabled_node);
+        assert!(!reenabled_node.is_disabled());
     }
 
     #[test]
