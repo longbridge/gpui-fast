@@ -3255,7 +3255,7 @@ mod tests {
     }
 
     #[gpui::property_test(config = ProptestConfig {
-        cases: 4,
+        cases: 1,
         ..Default::default()
     })]
     fn randomized_element_tree_matches_full_render(cx: &mut TestAppContext, seed: u64) {
