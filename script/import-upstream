@@ -119,15 +119,19 @@ def directory_of(path, tracked):
 
 def renamed_directories(upstream, commit, tracked):
     """Maps each tracked directory `commit` moves as a whole to its new path."""
-    output = git_text(
-        ["diff", "--name-status", "-M", f"{commit}^", commit], cwd=upstream
-    )
+    output = git_text(["diff", "--raw", "-M", f"{commit}^", commit], cwd=upstream)
     votes = {}
     for line in output.splitlines():
-        fields = line.split("\t")
-        if len(fields) != 3 or not fields[0].startswith("R"):
+        meta, _, paths = line.partition("\t")
+        fields = meta.split()
+        names = paths.split("\t")
+        if len(fields) != 5 or not fields[4].startswith("R") or len(names) != 2:
             continue
-        old, new = fields[1], fields[2]
+        # Every crate's LICENSE symlink is the same blob, so git pairs them
+        # across unrelated crates; they say nothing about where a crate went.
+        if fields[0] == ":120000" or fields[1] == "120000":
+            continue
+        old, new = names
         root = directory_of(old, tracked)
         if root is None or directory_of(new, tracked) is not None:
             continue
@@ -136,11 +140,18 @@ def renamed_directories(upstream, commit, tracked):
             target = new[: len(new) - len(rest)]
             votes.setdefault(root, {}).setdefault(target, 0)
             votes[root][target] += 1
-    # Identical small files (a license, a README) can pair up across
-    # directories; the directory most of the files went to is the new path.
-    moves = {root: max(targets, key=targets.get) for root, targets in votes.items()}
-    # A directory only counts as moved when nothing is left behind.
-    return {old: new for old, new in moves.items() if tree_of(commit, old, upstream) is None}
+    moves = {}
+    for root, targets in votes.items():
+        # A directory only counts as moved when nothing is left behind and
+        # most of its files went to one new path; a crate deleted while an
+        # unrelated one is added is not a rename.
+        if tree_of(commit, root, upstream) is not None:
+            continue
+        target = max(sorted(targets), key=targets.get)
+        files = len(git_text(["ls-tree", "-r", "--name-only", f"{commit}^", "--", root], cwd=upstream).split())
+        if targets[target] * 2 > files:
+            moves[root] = target
+    return moves
 
 
 def main():
@@ -207,6 +218,9 @@ def main():
         subject = message.splitlines()[0]
         print(f"[{index}/{len(commits)}] {commit[:7]} {subject}")
 
+    for path in tracked:
+        if tree_of(new, path, upstream) is None:
+            print(f"warning: upstream has no {path} at {short}: deleted, or renamed without being detected")
     mismatched = [path for path in tracked if tree_of("HEAD", path, worktree) != tree_of(new, path, upstream)]
     if mismatched:
         sys.exit(f"after the replay these differ from upstream at {short}: {', '.join(mismatched)}")

@@ -18,8 +18,9 @@ official_release = "0.3.0"
 import_commit = "f0f83e0fd54b2c3c9b3ba65ae765128a78ee8016"
 
 # Directories that are copies of upstream's directories at the same paths.
-# script/import-upstream follows upstream when it renames one. Every other
-# directory (crates/gpui_perf, docs, script) is gpui-fast's own.
+# script/import-upstream follows upstream when it renames one. Apart from
+# these and the `frozen` ones below, every directory (crates/gpui_perf, docs,
+# script) is gpui-fast's own.
 tracked = [
     "crates/bench_metrics",
     "crates/gpui",
