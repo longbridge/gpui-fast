@@ -91,10 +91,6 @@ impl rwh::HasDisplayHandle for RawWindow {
     }
 }
 
-fn layer_shell_protocol_size(size: Size<Pixels>) -> Size<u32> {
-    size.map(|dimension| f32::from(dimension) as u32)
-}
-
 #[derive(Debug)]
 struct InProgressConfigure {
     size: Option<Size<Pixels>>,
@@ -180,9 +176,6 @@ impl WaylandSurfaceState {
                 surface.id(),
             );
 
-            let requested_size = layer_shell_protocol_size(params.bounds.size);
-            layer_surface.set_size(requested_size.width, requested_size.height);
-
             layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
             layer_surface.set_keyboard_interactivity(
                 super::layer_shell::wayland_keyboard_interactivity(options.keyboard_interactivity),
@@ -205,10 +198,9 @@ impl WaylandSurfaceState {
                 Self::apply_exclusive_edge(&layer_surface, options.anchor, exclusive_edge);
             }
 
-            return Ok(WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState {
-                layer_surface,
-                anchor: options.anchor,
-            }));
+            return Ok(WaylandSurfaceState::LayerShell(
+                WaylandLayerSurfaceState::new(layer_surface, options.anchor, params.bounds.size),
+            ));
         }
 
         if let WindowKind::AnchoredPopup(options) = &params.kind {
@@ -318,6 +310,45 @@ pub struct WaylandXdgSurfaceState {
 pub struct WaylandLayerSurfaceState {
     layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
     anchor: Anchor,
+    /// Last `set_size` request in protocol units. A zero axis is left to the compositor.
+    requested_size: Size<u32>,
+}
+
+impl WaylandLayerSurfaceState {
+    fn new(
+        layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        anchor: Anchor,
+        size: Size<Pixels>,
+    ) -> Self {
+        let mut layer = Self {
+            layer_surface,
+            anchor,
+            requested_size: Size::default(),
+        };
+        layer.request_size(size);
+        layer
+    }
+
+    fn request_size(&mut self, size: Size<Pixels>) {
+        let size = size.map(|dimension| f32::from(dimension) as u32);
+        self.requested_size = size;
+        self.layer_surface.set_size(size.width, size.height);
+    }
+
+    fn configured_size(&self, width: u32, height: u32, current: Size<Pixels>) -> Size<Pixels> {
+        fn resolve_axis(requested: u32, suggested: u32, current: Pixels) -> Pixels {
+            match (requested, suggested) {
+                (0, 0) => current,
+                (0, suggested) => px(suggested as f32),
+                (requested, _) => px(requested as f32),
+            }
+        }
+
+        size(
+            resolve_axis(self.requested_size.width, width, current.width),
+            resolve_axis(self.requested_size.height, height, current.height),
+        )
+    }
 }
 
 pub struct WaylandPopupSurfaceState {
@@ -727,39 +758,6 @@ impl PresentationState {
     }
 }
 
-#[cfg(test)]
-mod presentation_state_tests {
-    use super::PresentationState;
-
-    #[test]
-    fn failure_tracks_whether_the_surface_has_presented() {
-        assert_eq!(
-            PresentationState::Unpresented.failed(),
-            PresentationState::RetryBeforeFirstPresent
-        );
-        assert_eq!(
-            PresentationState::RetryBeforeFirstPresent.failed(),
-            PresentationState::RetryBeforeFirstPresent
-        );
-        assert_eq!(
-            PresentationState::Presented.failed(),
-            PresentationState::RetryAfterPresent
-        );
-        assert_eq!(
-            PresentationState::RetryAfterPresent.failed(),
-            PresentationState::RetryAfterPresent
-        );
-    }
-
-    #[test]
-    fn only_retry_states_require_presentation() {
-        assert!(!PresentationState::Unpresented.requires_presentation());
-        assert!(!PresentationState::Presented.requires_presentation());
-        assert!(PresentationState::RetryBeforeFirstPresent.requires_presentation());
-        assert!(PresentationState::RetryAfterPresent.requires_presentation());
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameLoop {
     Unconfigured,
@@ -1139,11 +1137,13 @@ impl WaylandWindowStatePtr {
                             state.resize_throttle = true;
                         }
                         if !configure.fullscreen && !configure.maximized {
-                            configure.size = if got_unmaximized {
-                                Some(state.window_bounds.size)
-                            } else {
-                                compute_outer_size(state.inset(), configure.size, state.tiling)
-                            };
+                            if got_unmaximized {
+                                configure.size = Some(state.window_bounds.size);
+                            } else if state.surface_state.xdg_surface().is_some() {
+                                // Only xdg sizes describe window geometry excluding client insets.
+                                configure.size =
+                                    compute_outer_size(state.inset(), configure.size, state.tiling);
+                            }
                             if let Some(size) = configure.size {
                                 state.window_bounds = Bounds {
                                     origin: Point::default(),
@@ -1367,15 +1367,13 @@ impl WaylandWindowStatePtr {
                 height,
                 serial,
             } => {
-                let size = if width == 0 || height == 0 {
-                    None
-                } else {
-                    Some(size(px(width as f32), px(height as f32)))
-                };
-
                 let mut state = self.state.borrow_mut();
+                let WaylandSurfaceState::LayerShell(layer) = &state.surface_state else {
+                    return false;
+                };
+                let size = layer.configured_size(width, height, state.bounds.size);
                 state.in_progress_configure = Some(InProgressConfigure {
-                    size,
+                    size: Some(size),
                     fullscreen: false,
                     maximized: false,
                     resizing: false,
@@ -1792,11 +1790,10 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let state = self.borrow();
+        let mut state = self.borrow_mut();
 
-        if let Some(layer_surface) = state.surface_state.layer_surface() {
-            let size = layer_shell_protocol_size(size);
-            layer_surface.set_size(size.width, size.height);
+        if let WaylandSurfaceState::LayerShell(layer) = &mut state.surface_state {
+            layer.request_size(size);
             // Wait for configure before changing the drawable size.
             state.surface.commit();
             return;
@@ -2415,71 +2412,6 @@ fn add_rounded_rect(
     }
 }
 
-#[cfg(test)]
-mod rounded_rect_tests {
-    use super::add_rounded_rect;
-    use gpui::{Bounds, Corners, Pixels, point, px, size};
-
-    fn rectangles(area: Bounds<i32>, radii: Corners<Pixels>) -> Vec<(i32, i32, i32, i32)> {
-        let mut rectangles = Vec::new();
-        add_rounded_rect(area, radii, |x, y, width, height| {
-            rectangles.push((x, y, width, height));
-        });
-        rectangles
-    }
-
-    #[test]
-    fn square_corners() {
-        let area = Bounds::new(point(10, 20), size(8, 8));
-        assert_eq!(rectangles(area, Corners::default()), vec![(10, 20, 8, 8)]);
-    }
-
-    #[test]
-    fn independent_corners() {
-        let area = Bounds::new(point(10, 20), size(8, 8));
-        let radii = Corners {
-            top_left: px(4.0),
-            top_right: px(0.0),
-            bottom_left: px(0.0),
-            bottom_right: px(4.0),
-        };
-        assert_eq!(
-            rectangles(area, radii),
-            vec![
-                (12, 20, 6, 1),
-                (11, 21, 7, 1),
-                (10, 22, 8, 1),
-                (10, 23, 8, 1),
-                (10, 27, 6, 1),
-                (10, 26, 7, 1),
-                (10, 25, 8, 1),
-                (10, 24, 8, 1),
-            ]
-        );
-    }
-
-    #[test]
-    fn clamps_radii() {
-        let area = Bounds::new(point(10, 20), size(10, 6));
-        assert_eq!(
-            rectangles(area, Corners::all(px(100.0))),
-            rectangles(area, Corners::all(px(3.0)))
-        );
-        assert_eq!(
-            rectangles(area, Corners::all(px(-1.0))),
-            rectangles(area, Corners::default())
-        );
-    }
-
-    #[test]
-    fn empty_area() {
-        for dimensions in [size(0, 10), size(10, 0), size(-1, 10), size(10, -1)] {
-            let area = Bounds::new(point(10, 20), dimensions);
-            assert!(rectangles(area, Corners::all(px(4.0))).is_empty());
-        }
-    }
-}
-
 fn update_window(mut state: RefMut<WaylandWindowState>) {
     let opaque = !state.is_transparent();
 
@@ -2642,4 +2574,158 @@ fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) ->
     }
 
     bounds
+}
+
+#[cfg(test)]
+mod layer_shell_size_tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use wayland_client::Connection;
+
+    fn panel(requested: Size<Pixels>) -> WaylandLayerSurfaceState {
+        // Exercise the layer role without a display server or a GPU.
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let surface =
+            zwlr_layer_surface_v1::ZwlrLayerSurfaceV1::inert(connection.backend().downgrade());
+        WaylandLayerSurfaceState::new(surface, Anchor::all(), requested)
+    }
+
+    #[test]
+    fn full_output_configures_do_not_override_panel_height() {
+        let layer = panel(size(px(0.), px(38.)));
+        let mut drawable = size(px(1.), px(38.));
+        for (width, height) in [(2560, 1440), (1920, 38), (1920, 1080)] {
+            drawable = layer.configured_size(width, height, drawable);
+            assert_eq!(drawable, size(px(width as f32), px(38.)));
+        }
+    }
+
+    #[test]
+    fn zero_suggestions_keep_only_the_unspecified_dimension() {
+        let layer = panel(size(px(0.), px(0.)));
+        let mut drawable = size(px(1.), px(1.));
+        for (width, height, expected) in [
+            (0, 0, size(px(1.), px(1.))),
+            (0, 720, size(px(1.), px(720.))),
+            (1280, 0, size(px(1280.), px(720.))),
+            (0, 0, size(px(1280.), px(720.))),
+        ] {
+            drawable = layer.configured_size(width, height, drawable);
+            assert_eq!(drawable, expected);
+        }
+    }
+
+    #[test]
+    fn resize_changes_which_dimensions_the_compositor_controls() {
+        let mut layer = panel(size(px(0.), px(38.)));
+        let mut drawable = layer.configured_size(1280, 38, size(px(1.), px(38.)));
+        layer.request_size(size(px(400.), px(0.)));
+        drawable = layer.configured_size(1280, 720, drawable);
+        assert_eq!(drawable, size(px(400.), px(720.)));
+
+        layer.request_size(size(px(800.), px(56.)));
+        assert_eq!(
+            layer.configured_size(0, 0, drawable),
+            size(px(800.), px(56.))
+        );
+    }
+}
+
+#[cfg(test)]
+mod presentation_state_tests {
+    use super::PresentationState;
+
+    #[test]
+    fn failure_tracks_whether_the_surface_has_presented() {
+        assert_eq!(
+            PresentationState::Unpresented.failed(),
+            PresentationState::RetryBeforeFirstPresent
+        );
+        assert_eq!(
+            PresentationState::RetryBeforeFirstPresent.failed(),
+            PresentationState::RetryBeforeFirstPresent
+        );
+        assert_eq!(
+            PresentationState::Presented.failed(),
+            PresentationState::RetryAfterPresent
+        );
+        assert_eq!(
+            PresentationState::RetryAfterPresent.failed(),
+            PresentationState::RetryAfterPresent
+        );
+    }
+
+    #[test]
+    fn only_retry_states_require_presentation() {
+        assert!(!PresentationState::Unpresented.requires_presentation());
+        assert!(!PresentationState::Presented.requires_presentation());
+        assert!(PresentationState::RetryBeforeFirstPresent.requires_presentation());
+        assert!(PresentationState::RetryAfterPresent.requires_presentation());
+    }
+}
+
+#[cfg(test)]
+mod rounded_rect_tests {
+    use super::add_rounded_rect;
+    use gpui::{Bounds, Corners, Pixels, point, px, size};
+
+    fn rectangles(area: Bounds<i32>, radii: Corners<Pixels>) -> Vec<(i32, i32, i32, i32)> {
+        let mut rectangles = Vec::new();
+        add_rounded_rect(area, radii, |x, y, width, height| {
+            rectangles.push((x, y, width, height));
+        });
+        rectangles
+    }
+
+    #[test]
+    fn square_corners() {
+        let area = Bounds::new(point(10, 20), size(8, 8));
+        assert_eq!(rectangles(area, Corners::default()), vec![(10, 20, 8, 8)]);
+    }
+
+    #[test]
+    fn independent_corners() {
+        let area = Bounds::new(point(10, 20), size(8, 8));
+        let radii = Corners {
+            top_left: px(4.0),
+            top_right: px(0.0),
+            bottom_left: px(0.0),
+            bottom_right: px(4.0),
+        };
+        assert_eq!(
+            rectangles(area, radii),
+            vec![
+                (12, 20, 6, 1),
+                (11, 21, 7, 1),
+                (10, 22, 8, 1),
+                (10, 23, 8, 1),
+                (10, 27, 6, 1),
+                (10, 26, 7, 1),
+                (10, 25, 8, 1),
+                (10, 24, 8, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn clamps_radii() {
+        let area = Bounds::new(point(10, 20), size(10, 6));
+        assert_eq!(
+            rectangles(area, Corners::all(px(100.0))),
+            rectangles(area, Corners::all(px(3.0)))
+        );
+        assert_eq!(
+            rectangles(area, Corners::all(px(-1.0))),
+            rectangles(area, Corners::default())
+        );
+    }
+
+    #[test]
+    fn empty_area() {
+        for dimensions in [size(0, 10), size(10, 0), size(-1, 10), size(10, -1)] {
+            let area = Bounds::new(point(10, 20), dimensions);
+            assert!(rectangles(area, Corners::all(px(4.0))).is_empty());
+        }
+    }
 }
