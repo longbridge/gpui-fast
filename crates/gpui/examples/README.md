@@ -11,6 +11,7 @@ cargo run -p gpui --example hello_world
 A selection of these examples is also served by the standalone web gallery:
 
 ```sh
+script/sync-lockfile crates/gpui_platform_web/examples/hello_web
 cd crates/gpui_platform_web/examples/hello_web
 trunk serve
 ```
