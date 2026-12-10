@@ -1415,6 +1415,11 @@ type Color = (u8, u8, u8, u8);
 pub(crate) struct WindowBorderOffset {
     pub(crate) width_offset: Cell<i32>,
     pub(crate) height_offset: Cell<i32>,
+    /// Distance from the window rect's top-left corner to the client area's, in device pixels.
+    /// The frame is not always split evenly: windows without a system title bar keep the client
+    /// top at the window top (see `handle_calc_client_size`), so all of `height_offset` is below.
+    pub(crate) left_offset: Cell<i32>,
+    pub(crate) top_offset: Cell<i32>,
 }
 
 impl WindowBorderOffset {
@@ -1433,7 +1438,23 @@ impl WindowBorderOffset {
             .set((window_rect.right - window_rect.left) - (client_rect.right - client_rect.left));
         self.height_offset
             .set((window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top));
+        let mut client_origin = POINT::default();
+        if unsafe { ClientToScreen(hwnd, &mut client_origin) }.as_bool() {
+            self.left_offset.set(client_origin.x - window_rect.left);
+            self.top_offset.set(client_origin.y - window_rect.top);
+        } else {
+            self.left_offset.set(self.width_offset.get() / 2);
+            self.top_offset.set(self.height_offset.get() / 2);
+        }
         Ok(())
+    }
+
+    /// Frame thickness on the left, top, right and bottom, in device pixels.
+    fn sides(&self) -> (i32, i32, i32, i32) {
+        let (width, height) = (self.width_offset.get(), self.height_offset.get());
+        let left = self.left_offset.get().clamp(0, width.max(0));
+        let top = self.top_offset.get().clamp(0, height.max(0));
+        (left, top, width - left, height - top)
     }
 }
 
@@ -1570,10 +1591,7 @@ fn calculate_window_rect(bounds: Bounds<DevicePixels>, border_offset: &WindowBor
         right: bounds.right().0,
         bottom: bounds.bottom().0,
     };
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
-    let right_offset = border_offset.width_offset.get() - left_offset;
-    let bottom_offset = border_offset.height_offset.get() - top_offset;
+    let (left_offset, top_offset, right_offset, bottom_offset) = border_offset.sides();
     rect.left -= left_offset;
     rect.top -= top_offset;
     rect.right += right_offset;
@@ -1586,10 +1604,7 @@ fn calculate_client_rect(
     border_offset: &WindowBorderOffset,
     scale_factor: f32,
 ) -> Bounds<Pixels> {
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
-    let right_offset = border_offset.width_offset.get() - left_offset;
-    let bottom_offset = border_offset.height_offset.get() - top_offset;
+    let (left_offset, top_offset, right_offset, bottom_offset) = border_offset.sides();
     let left = rect.left + left_offset;
     let top = rect.top + top_offset;
     let right = rect.right - right_offset;
@@ -1752,9 +1767,51 @@ fn is_cloaked(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
-    use gpui::{DevicePixels, MouseButton, point};
-    use std::time::Duration;
+    use super::{ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect};
+    use gpui::{Bounds, DevicePixels, MouseButton, point, px, size};
+    use std::{cell::Cell, time::Duration};
+
+    fn border(width: i32, height: i32, left: i32, top: i32) -> WindowBorderOffset {
+        WindowBorderOffset {
+            width_offset: Cell::new(width),
+            height_offset: Cell::new(height),
+            left_offset: Cell::new(left),
+            top_offset: Cell::new(top),
+        }
+    }
+
+    fn requested() -> Bounds<DevicePixels> {
+        Bounds::new(
+            point(DevicePixels(200), DevicePixels(150)),
+            size(DevicePixels(360), DevicePixels(240)),
+        )
+    }
+
+    #[test]
+    fn test_frame_sides_follow_the_real_client_offset() {
+        // System title bar: the caption is all above the client area.
+        assert_eq!(border(16, 39, 8, 31).sides(), (8, 31, 8, 8));
+        // Frameless: the client top stays at the window top, the whole frame height is below.
+        assert_eq!(border(16, 8, 8, 0).sides(), (8, 0, 8, 8));
+        // Offsets outside the frame are clamped instead of producing negative sides.
+        assert_eq!(border(16, 8, 20, -3).sides(), (16, 0, 0, 8));
+    }
+
+    #[test]
+    fn test_window_rect_keeps_the_requested_client_origin() {
+        // (border, expected window rect as left, top, right, bottom)
+        for (border, expected) in [
+            (border(16, 39, 8, 31), (192, 119, 568, 398)),
+            (border(16, 8, 8, 0), (192, 150, 568, 398)),
+        ] {
+            let rect = calculate_window_rect(requested(), &border);
+            assert_eq!((rect.left, rect.top, rect.right, rect.bottom), expected);
+
+            let client = calculate_client_rect(rect, &border, 1.0);
+            assert_eq!(client.origin, point(px(200.), px(150.)));
+            assert_eq!(client.size, size(px(360.), px(240.)));
+        }
+    }
 
     #[test]
     fn test_double_click_interval() {
