@@ -40,7 +40,7 @@ test("publication validates caret sibling requirements and rejects exact pins", 
   }
 });
 
-test("release dependencies retain inherited features and pin support snapshots", () => {
+test("release dependencies retain inherited features and pin official GPUI crates", () => {
   const workspace = { dependencies: {
     gpui: { path: "crates/gpui", features: ["test-support"] },
     util: { path: "crates/util" },
@@ -56,7 +56,10 @@ test("release dependencies retain inherited features and pin support snapshots",
   expect(Bun.semver.satisfies("0.2.0", requirement)).toBe(false);
   expect(Bun.semver.satisfies("0.1.4", requirement)).toBe(false);
   expect(dependency("util", { workspace: true }, workspace, config, "0.1.5")).toEqual({
-    package: "gpui-pre-util", version: "=" + config.snapshot_version,
+    package: "gpui_util", version: "=" + config.upstream_version,
+  });
+  expect(dependency("sum_tree", { path: "unused" }, {}, config, "0.1.5")).toEqual({
+    package: "gpui_sum_tree", version: "=" + config.upstream_version,
   });
 });
 
@@ -82,8 +85,8 @@ test("release dependencies replace wgpu's Git revision with its registry release
   });
 });
 
-test("release dependencies require wgpu as a caret requirement, like gpui-pre", () => {
-  // An exact pin conflicts with gpui-pre's `^30.0.1` once a lockfile holds a newer patch.
+test("release dependencies require wgpu as a caret requirement, like official GPUI", () => {
+  // An exact pin conflicts with official GPUI's `^30.0.1` once a lockfile holds a newer patch.
   expect(config.wgpu_version).not.toStartWith("=");
   const workspace = { dependencies: { wgpu: { git: "https://github.com/gfx-rs/wgpu", rev: "cddb2f5" } } };
   expect(dependency("wgpu", { workspace: true }, workspace, { ...config, wgpu_version: "=30.0.1" }, "0.1.5"))

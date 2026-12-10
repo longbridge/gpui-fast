@@ -1,5 +1,5 @@
 //! What differs between the two GPUIs the showcase runs on: this
-//! repository's, and upstream's `gpui-pre` snapshot with the `upstream`
+//! repository's, and official upstream GPUI with the `upstream`
 //! feature. Upstream has neither gpui-fast's frame counters nor retained views
 //! to switch, so it counts frames itself, and reports only what the process's
 //! CPU clocks say.

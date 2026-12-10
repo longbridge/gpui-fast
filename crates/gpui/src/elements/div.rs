@@ -3126,7 +3126,6 @@ impl Interactivity {
                             && hitbox.is_hovered(window)
                         {
                             *pending_mouse_down.borrow_mut() = Some(event.clone());
-                            window.refresh();
                         }
                     }
                 });
@@ -3254,7 +3253,6 @@ impl Interactivity {
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                             if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
                                 captured_mouse_down = pending_mouse_down.take();
-                                window.refresh();
                             } else if pending_mouse_down.is_some() {
                                 // Clear the pending mouse down event (without firing click handlers)
                                 // if the hitbox is not being hovered.
@@ -3262,7 +3260,6 @@ impl Interactivity {
                                 // immediately after being clicked.
                                 // See https://github.com/zed-industries/zed/issues/24600 for more details
                                 pending_mouse_down.take();
-                                window.refresh();
                             }
                         }
                         // Fire click handlers during the bubble phase.
@@ -3333,6 +3330,13 @@ impl Interactivity {
                         });
                     }
                 }
+                crate::fast::press::resync_hover_on_release(
+                    window,
+                    &has_mouse_down,
+                    hitbox,
+                    hover_listener_mode,
+                    update_hover.clone(),
+                );
 
                 window.on_mouse_event({
                     let update_hover = update_hover.clone();
@@ -3413,13 +3417,16 @@ impl Interactivity {
                 .clicked_state
                 .get_or_insert_with(Default::default)
                 .clone();
+            let fast_active_redraw = crate::fast::press::ActiveRedraw::new(self, window);
 
             {
                 let active_state = active_state.clone();
+                let fast_active_redraw =
+                    crate::fast::press::ActiveRedraw::clone(&fast_active_redraw);
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
                     if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
                         *active_state.borrow_mut() = ElementClickedState::default();
-                        window.refresh();
+                        crate::fast::press::ActiveRedraw::redraw(&fast_active_redraw, window, _cx);
                     }
                 });
             }
@@ -3440,7 +3447,11 @@ impl Interactivity {
                                 group: group_hovered,
                                 element: element_hovered,
                             };
-                            window.refresh();
+                            crate::fast::press::ActiveRedraw::redraw(
+                                &fast_active_redraw,
+                                window,
+                                _cx,
+                            );
                         }
                     }
                 });
