@@ -16,7 +16,8 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 /// `VisualTestAppContext` uses the real `MacPlatform` to produce actual rendered output.
 ///
 /// Windows created through this context are positioned off-screen (at coordinates like -10000, -10000)
-/// so they are invisible to the user but still fully rendered by the compositor.
+/// so they are invisible to the user. Screenshots come from GPUI's own render through
+/// [`Window::render_to_image`], not from the compositor, so they don't need the window on screen.
 #[derive(Clone)]
 pub struct VisualTestAppContext {
     /// The underlying app cell
@@ -88,8 +89,9 @@ impl VisualTestAppContext {
 
     /// Opens a window positioned off-screen for invisible rendering.
     ///
-    /// The window is positioned at (-10000, -10000) so it's not visible on any display,
-    /// but it's still fully rendered by the compositor and can be captured via ScreenCaptureKit.
+    /// The window is positioned at (-10000, -10000) so it's not visible on any display.
+    /// [`Self::capture_screenshot`] still captures it, since it renders the window's scene
+    /// to a texture.
     ///
     /// # Arguments
     /// * `size` - The size of the window to create
