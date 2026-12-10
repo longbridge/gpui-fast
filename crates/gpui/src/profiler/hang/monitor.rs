@@ -94,7 +94,7 @@ impl HangMonitor {
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
                     let incidents = detector.poll();
-                    let active_time = detector.take_active_time(Instant::now(), interval * 2);
+                    let active_time = detector.take_active_time(detector.now(), interval * 2);
                     on_poll(HangMonitorPoll {
                         incidents,
                         first_present_at: detector.first_present_at(),

@@ -1608,7 +1608,8 @@ mod tests {
 
     #[test]
     fn foreground_work_reports_long_task_without_window_draw() {
-        let (journal, _journal_guard) = install_test_foreground_journal(1024, 64);
+        let (journal, _journal_guard) =
+            install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
         let dispatcher = Arc::new(ThreadedDispatcher::new());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
 
@@ -1654,7 +1655,8 @@ mod tests {
 
     #[test]
     fn foreground_work_excludes_setup_before_trace_scope_starts() {
-        let (journal, _journal_guard) = install_test_foreground_journal(1024, 64);
+        let (journal, _journal_guard) =
+            install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
         let dispatcher = Arc::new(ThreadedDispatcher::new());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
 

@@ -1094,7 +1094,8 @@ impl App {
             "must construct App on main thread"
         );
         #[cfg(feature = "profiler")]
-        let foreground_journal = crate::profiler::journal::install_foreground_journal();
+        let foreground_journal =
+            crate::profiler::journal::install_foreground_journal(&background_executor);
         let synced_animation_epoch = background_executor.now();
 
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
@@ -2549,7 +2550,11 @@ impl App {
         for window in self.windows.values_mut() {
             if let Some(window) = window.as_deref_mut() {
                 window.refreshing = true;
-                window.invalidator.set_dirty(true);
+                window.invalidator.set_dirty(
+                    true,
+                    #[cfg(feature = "profiler")]
+                    || window.window_profiler.now(),
+                );
             }
         }
     }
