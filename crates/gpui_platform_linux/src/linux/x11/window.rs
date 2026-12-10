@@ -97,6 +97,12 @@ fn query_render_extent(
     })
 }
 
+// WM_NORMAL_HINTS are in device pixels, while `window_min_size` is logical.
+fn min_size_hint(min_size: Size<Pixels>, scale_factor: f32) -> (i32, i32) {
+    let min_size = min_size.to_device_pixels(scale_factor);
+    (min_size.width.0, min_size.height.0)
+}
+
 fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
     match edge {
         ResizeEdge::TopLeft => 0,
@@ -790,8 +796,7 @@ impl X11WindowState {
             let max_texture_size = renderer.max_texture_size();
             let mut size_hints = WmSizeHints::new();
             if let Some(size) = params.window_min_size {
-                size_hints.min_size =
-                    Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
+                size_hints.min_size = Some(min_size_hint(size, scale_factor));
             }
             size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
             check_reply(
@@ -2093,5 +2098,19 @@ struct TrivialDeactivationHandler {
 impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     fn deactivate_accessibility(&mut self) {
         (self.callback)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::size;
+
+    #[test]
+    fn min_size_hint_is_in_device_pixels() {
+        let min_size = size(px(400.), px(300.));
+        assert_eq!(min_size_hint(min_size, 1.), (400, 300));
+        assert_eq!(min_size_hint(min_size, 1.5), (600, 450));
+        assert_eq!(min_size_hint(min_size, 2.), (800, 600));
     }
 }
