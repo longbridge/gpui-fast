@@ -1,23 +1,27 @@
 # Where gpui-fast's upstream code comes from. Read by script/check-upstream;
 # see docs/upstream-sync.md.
 
-# The repository and commit the upstream directories below were imported from.
-zed_repository = "https://github.com/zed-industries/zed"
-zed_commit = "344bcda06a42124147911e689684d48a8853ef6b"
+# Upstream is GPUI's own repository. `upstream_commit` is the commit the
+# `tracked` directories below are a copy of. (They were imported from Zed's
+# repository at zed-industries/zed@344bcda06a; GPUI's repository was split
+# out of Zed's with that history, and its f17d76b891 holds the same
+# crates byte for byte.)
+upstream_repository = "https://github.com/zed-industries/gpui"
+upstream_commit = "f17d76b89100d3d9e15afa234b30ebecb3339345"
 
 # Published releases depend on, and stay compatible with, the official GPUI
 # crates on crates.io at this version (also `upstream_version` in release.toml).
 official_release = "0.3.0"
 
 # Our commit holding that import unchanged: `git show <import_commit>:<path>`
-# is upstream's version of <path> without needing a zed checkout.
+# is upstream's version of <path> without needing an upstream checkout.
 import_commit = "f0f83e0fd54b2c3c9b3ba65ae765128a78ee8016"
 
-# Directories that are copies of zed's directories at the same paths. Every
-# other directory (crates/gpui_perf, docs, script) is gpui-fast's own.
+# Directories that are copies of upstream's directories at the same paths.
+# script/import-upstream follows upstream when it renames one. Every other
+# directory (crates/gpui_perf, docs, script) is gpui-fast's own.
 tracked = [
     "crates/bench_metrics",
-    "crates/collections",
     "crates/gpui",
     "crates/gpui_apple",
     "crates/gpui_d3d11",
@@ -32,12 +36,21 @@ tracked = [
     "crates/gpui_wgpu",
     "crates/gpui_windows",
     "crates/http_client",
-    "crates/http_client_tls",
-    "crates/path",
     "crates/refineable",
-    "crates/reqwest_client",
     "crates/scheduler",
     "crates/sum_tree",
+]
+
+# Zed crates GPUI's own repository no longer has: it dropped them when it
+# became a standalone workspace. They stay as imported from
+# zed-industries/zed@344bcda06a, are checked like `tracked` against
+# `import_commit`, and are not synced any more. Remove each from here and from
+# the workspace once nothing of ours needs it.
+frozen = [
+    "crates/collections",
+    "crates/http_client_tls",
+    "crates/path",
+    "crates/reqwest_client",
     "crates/util",
     "crates/util_macros",
     "crates/zlog",

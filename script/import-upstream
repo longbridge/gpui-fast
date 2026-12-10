@@ -1,27 +1,32 @@
 #!/usr/bin/env python3
-"""Replays zed's commits to the upstream directories onto a vendor branch.
+"""Replays GPUI's commits to the upstream directories onto a vendor branch.
 
 The first step of a sync (docs/upstream-sync.md, "Syncing with upstream"):
-starting at the `import_commit` recorded in `UPSTREAM`, every commit of zed
-between `zed_commit` and the new commit that touches a directory listed under
-`tracked` is applied again, limited to those directories, keeping its author,
-committer, dates and message, with an `Upstream-commit:` trailer naming the
-original. The vendor branch thus holds nothing but upstream's code, one commit
-per zed commit, and the merge into our branch brings their history along.
+starting at the `import_commit` recorded in `UPSTREAM`, every commit of GPUI's
+repository (zed-industries/gpui) between `upstream_commit` and the new commit
+that touches a directory listed under `tracked` is applied again, limited to
+those directories, keeping its author, committer, dates and message, with an
+`Upstream-commit:` trailer naming the original. The vendor branch thus holds
+nothing but upstream's code, one commit per upstream commit, and the merge
+into our branch brings their history along. The `frozen` directories are left
+as they are.
 
 A directory listed under `tracked` that the import commit doesn't have yet (a
-crate newly taken from zed) is first imported whole, as zed had it at
-`zed_commit`, in a commit of its own; one zed created later comes in with the
-commit that created it. A crate zed deleted stays listed for the import, so its
-deletion is replayed, and is dropped from `tracked` afterwards.
+crate newly taken from upstream) is first imported whole, as upstream had it
+at `upstream_commit`, in a commit of its own; one upstream created later comes
+in with the commit that created it. A crate upstream deleted stays listed for
+the import, so its deletion is replayed, and is dropped from `tracked`
+afterwards. When upstream renames a tracked directory (`crates/gpui_macos` to
+`crates/gpui_platform_macos`), the rename is replayed and the new path is
+followed from then on; the script prints the `tracked` list to record.
 
-At the end each tracked directory must be identical to zed's at the new
+At the end each tracked directory must be identical to upstream's at the new
 commit; the script fails otherwise.
 
-    script/import-upstream --zed ~/github/zed [--worktree DIR] [NEW]
+    script/import-upstream --upstream ~/github/gpui [--worktree DIR] [NEW]
 
-NEW defaults to the zed checkout's `origin/main`. The branch is
-`upstream/zed-<short NEW>`, checked out in a new worktree (default:
+NEW defaults to the checkout's `origin/main`. The branch is
+`upstream/gpui-<short NEW>`, checked out in a new worktree (default:
 `../gpui-fast-upstream-<short NEW>`).
 """
 
@@ -33,7 +38,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UPSTREAM_FILE = os.path.join(ROOT, "UPSTREAM")
-ZED_REPOSITORY = "zed-industries/zed"
+UPSTREAM_REPOSITORY = "zed-industries/gpui"
 
 
 def git(args, cwd=ROOT, input=None, env=None):
@@ -62,7 +67,7 @@ def read_upstream_config():
     config = dict(re.findall(r'^(\w+)\s*=\s*"([^"]*)"', text, re.M))
     tracked = re.search(r"^tracked\s*=\s*\[(.*?)\]", text, re.M | re.S)
     config["tracked"] = re.findall(r'"([^"]+)"', tracked.group(1)) if tracked else []
-    for key in ["zed_commit", "import_commit"]:
+    for key in ["upstream_commit", "import_commit"]:
         if key not in config:
             sys.exit(f"UPSTREAM has no {key}")
     return config
@@ -80,9 +85,9 @@ def tree_of(commit, path, cwd):
     return result.stdout.decode().strip() or None
 
 
-def commit_env(zed, commit):
+def commit_env(upstream, commit):
     fields = git_text(
-        ["show", "-s", "--format=%an%x00%ae%x00%aD%x00%cn%x00%ce%x00%cD", commit], cwd=zed
+        ["show", "-s", "--format=%an%x00%ae%x00%aD%x00%cn%x00%ce%x00%cD", commit], cwd=upstream
     ).split("\0")
     env = dict(os.environ)
     for key, value in zip(
@@ -100,73 +105,115 @@ def commit_env(zed, commit):
     return env
 
 
-def import_whole(zed, worktree, commit, path):
-    """Copies zed's `path` at `commit` into the worktree and stages it."""
-    archive = git(["archive", "--format=tar", commit, path], cwd=zed)
+def import_whole(upstream, worktree, commit, path):
+    """Copies upstream's `path` at `commit` into the worktree and stages it."""
+    archive = git(["archive", "--format=tar", commit, path], cwd=upstream)
     subprocess.run(["tar", "-x"], cwd=worktree, input=archive, check=True)
     git(["add", "-A", "--", path], cwd=worktree)
 
 
+def directory_of(path, tracked):
+    """The tracked directory holding `path`, or None."""
+    return next((root for root in tracked if path == root or path.startswith(root + "/")), None)
+
+
+def renamed_directories(upstream, commit, tracked):
+    """Maps each tracked directory `commit` moves as a whole to its new path."""
+    output = git_text(
+        ["diff", "--name-status", "-M", f"{commit}^", commit], cwd=upstream
+    )
+    votes = {}
+    for line in output.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 3 or not fields[0].startswith("R"):
+            continue
+        old, new = fields[1], fields[2]
+        root = directory_of(old, tracked)
+        if root is None or directory_of(new, tracked) is not None:
+            continue
+        rest = old[len(root) :]
+        if new.endswith(rest):
+            target = new[: len(new) - len(rest)]
+            votes.setdefault(root, {}).setdefault(target, 0)
+            votes[root][target] += 1
+    # Identical small files (a license, a README) can pair up across
+    # directories; the directory most of the files went to is the new path.
+    moves = {root: max(targets, key=targets.get) for root, targets in votes.items()}
+    # A directory only counts as moved when nothing is left behind.
+    return {old: new for old, new in moves.items() if tree_of(commit, old, upstream) is None}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--zed", required=True, help="path to a zed checkout")
+    parser.add_argument("--upstream", required=True, help="path to a zed-industries/gpui checkout")
     parser.add_argument("--worktree", help="where to check out the vendor branch")
-    parser.add_argument("new", nargs="?", default="origin/main", help="zed commit to import")
+    parser.add_argument("new", nargs="?", default="origin/main", help="upstream commit to import")
     args = parser.parse_args()
 
-    zed = os.path.abspath(os.path.expanduser(args.zed))
+    upstream = os.path.abspath(os.path.expanduser(args.upstream))
     config = read_upstream_config()
-    old = config["zed_commit"]
+    old = config["upstream_commit"]
     base = config["import_commit"]
     tracked = config["tracked"]
-    new = git_text(["rev-parse", "--verify", f"{args.new}^{{commit}}"], cwd=zed)
+    new = git_text(["rev-parse", "--verify", f"{args.new}^{{commit}}"], cwd=upstream)
     short = new[:7]
 
-    if subprocess.run(["git", "merge-base", "--is-ancestor", old, new], cwd=zed).returncode != 0:
+    if subprocess.run(["git", "merge-base", "--is-ancestor", old, new], cwd=upstream).returncode != 0:
         sys.exit(f"{old} is not an ancestor of {new}")
-    commits = git_text(
-        ["rev-list", "--reverse", "--first-parent", f"{old}..{new}", "--", *tracked], cwd=zed
-    ).split()
+    # Every first-parent commit is looked at, not only those touching `tracked`
+    # as it stands: a renamed directory's later commits touch the new path.
+    commits = git_text(["rev-list", "--reverse", "--first-parent", f"{old}..{new}"], cwd=upstream).split()
     commits = [commit for commit in commits if commit]
 
-    branch = f"upstream/zed-{short}"
+    branch = f"upstream/gpui-{short}"
     worktree = os.path.abspath(args.worktree or os.path.join(ROOT, "..", f"gpui-fast-upstream-{short}"))
     git(["worktree", "add", "-b", branch, worktree, base])
-    print(f"{branch} at {worktree}, from {base[:7]}; {len(commits)} zed commits to replay")
+    print(f"{branch} at {worktree}, from {base[:7]}; {len(commits)} upstream commits to look at")
 
-    # A crate zed created after `zed_commit` comes in with the commit that created it.
+    # A crate upstream created after `upstream_commit` comes in with the commit that created it.
     new_paths = [
         path
         for path in tracked
-        if tree_of(base, path, worktree) is None and tree_of(old, path, zed) is not None
+        if tree_of(base, path, worktree) is None and tree_of(old, path, upstream) is not None
     ]
     if new_paths:
         for path in new_paths:
-            import_whole(zed, worktree, old, path)
-        env = commit_env(zed, old)
+            import_whole(upstream, worktree, old, path)
+        env = commit_env(upstream, old)
         message = (
-            f"zed: import {', '.join(new_paths)} at {old[:10]}\n\n"
-            f"Upstream-commit: {ZED_REPOSITORY}@{old}\n"
+            f"gpui: import {', '.join(new_paths)} at {old[:10]}\n\n"
+            f"Upstream-commit: {UPSTREAM_REPOSITORY}@{old}\n"
         )
         git(["commit", "-q", "-m", message], cwd=worktree, env=env)
         print(f"imported {', '.join(new_paths)} at {old[:7]}")
 
+    renamed = {}
     for index, commit in enumerate(commits, 1):
         parent = f"{commit}^"
-        patch = git(["diff", "--binary", "--full-index", parent, commit, "--", *tracked], cwd=zed)
+        moves = renamed_directories(upstream, commit, tracked)
+        paths = tracked + list(moves.values())
+        patch = git(["diff", "--binary", "--full-index", "-M", parent, commit, "--", *paths], cwd=upstream)
+        if moves:
+            tracked = [moves.get(path, path) for path in tracked]
+            renamed.update(moves)
+            for before, after in moves.items():
+                print(f"upstream renamed {before} to {after}")
         if not patch:
             continue
         git(["apply", "--index", "--binary", "--whitespace=nowarn"], cwd=worktree, input=patch)
-        message = git(["show", "-s", "--format=%B", commit], cwd=zed).decode().rstrip()
-        message += f"\n\nUpstream-commit: {ZED_REPOSITORY}@{commit}\n"
-        git(["commit", "-q", "--allow-empty", "-m", message], cwd=worktree, env=commit_env(zed, commit))
+        message = git(["show", "-s", "--format=%B", commit], cwd=upstream).decode().rstrip()
+        message += f"\n\nUpstream-commit: {UPSTREAM_REPOSITORY}@{commit}\n"
+        git(["commit", "-q", "--allow-empty", "-m", message], cwd=worktree, env=commit_env(upstream, commit))
         subject = message.splitlines()[0]
         print(f"[{index}/{len(commits)}] {commit[:7]} {subject}")
 
-    mismatched = [path for path in tracked if tree_of("HEAD", path, worktree) != tree_of(new, path, zed)]
+    mismatched = [path for path in tracked if tree_of("HEAD", path, worktree) != tree_of(new, path, upstream)]
     if mismatched:
-        sys.exit(f"after the replay these differ from zed at {short}: {', '.join(mismatched)}")
-    print(f"done: {branch} matches zed {short} in every tracked directory")
+        sys.exit(f"after the replay these differ from upstream at {short}: {', '.join(mismatched)}")
+    print(f"done: {branch} matches upstream {short} in every tracked directory")
+    if renamed:
+        print("record the renamed directories in UPSTREAM's `tracked`:")
+        print("\n".join(f'    "{path}",' for path in sorted(tracked)))
     print(f"vendor commit (the new import_commit): {git_text(['rev-parse', 'HEAD'], cwd=worktree)}")
 
 
