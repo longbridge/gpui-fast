@@ -55,13 +55,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use gpui::ScrollEvent;
 use gpui::{
     Animation, AnimationExt as _, App, Bounds, Context, Entity, FocusHandle, FontWeight,
     InputEvent as _, KeyBinding, Modifiers, Pixels, Render, ScrollDelta, ScrollHandle,
     SharedString, Subscription, TouchPhase, WeakEntity, Window, WindowBounds, WindowOptions,
     actions, div, point, prelude::*, px, size,
 };
-use gpui::ScrollEvent;
 use gpui_platform::application;
 
 use app_state::{AppState, SharedAppState, app_state};

@@ -59,9 +59,9 @@ extern crate gpui_fast as gpui;
 #[cfg(all(feature = "fast", not(feature = "upstream")))]
 extern crate gpui_platform_fast as gpui_platform;
 #[cfg(feature = "upstream")]
-extern crate gpui_upstream as gpui;
-#[cfg(feature = "upstream")]
 extern crate gpui_platform_upstream as gpui_platform;
+#[cfg(feature = "upstream")]
+extern crate gpui_upstream as gpui;
 #[cfg(not(any(feature = "fast", feature = "upstream")))]
 compile_error!("gpui_perf needs the `fast` feature (the default) or `upstream`");
 
