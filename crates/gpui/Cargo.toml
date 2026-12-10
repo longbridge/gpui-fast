@@ -77,6 +77,7 @@ futures-concurrency = { workspace = true, optional = true }
 gpui_macros.workspace = true
 gpui_shared_string.workspace = true
 http_client.workspace = true
+icu_properties.workspace = true
 icu_segmenter.workspace = true
 image.workspace = true
 inventory.workspace = true
@@ -91,7 +92,6 @@ proptest = { workspace = true, optional = true }
 profiling.workspace = true
 rand = { workspace = true, features = ["small_rng", "thread_rng"] }
 raw-window-handle.workspace = true
-regex = { workspace = true, default-features = true }
 refineable.workspace = true
 gpui_scheduler.workspace = true
 resvg.workspace = true
