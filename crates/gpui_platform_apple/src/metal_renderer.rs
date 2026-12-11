@@ -1776,6 +1776,71 @@ mod tests {
         Ok(())
     }
 
+    /// An image drawn bigger than it is shows only its own pixels, up to its edges, where
+    /// filtering could otherwise blend in the image next to it in the atlas.
+    #[test]
+    fn headless_renderer_samples_images_only_inside_their_tile() -> Result<()> {
+        use gpui::{
+            AtlasKey, AtlasTile, Corners, ImageId, PlatformHeadlessRenderer as _, PolychromeSprite,
+            RenderImageParams,
+        };
+        use std::borrow::Cow;
+
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        let atlas = renderer.sprite_atlas();
+        // A 2x2 image of one BGRA color.
+        let insert = |id: usize, bgra: [u8; 4]| -> Result<AtlasTile> {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            });
+            atlas
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((
+                        size(DevicePixels(2), DevicePixels(2)),
+                        Cow::Owned(bgra.repeat(4)),
+                    )))
+                })?
+                .context("the image wasn't added to the atlas")
+        };
+        let red = insert(1, [0, 0, 255, 255])?;
+        let blue = insert(2, [255, 0, 0, 255])?;
+        assert_eq!(red.texture_id, blue.texture_id);
+
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(64.0), ScaledPixels(64.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: red,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))?;
+        for along in [0, 32, 63] {
+            for (x, y) in [(along, 0), (along, 63), (0, along), (63, along)] {
+                let actual = image.get_pixel(x, y).0;
+                assert!(
+                    actual
+                        .iter()
+                        .zip([255, 0, 0, 255])
+                        .all(|(actual, expected)| actual.abs_diff(expected) <= 3),
+                    "pixel ({x}, {y}) was {actual:?}, expected red"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn render_to_image_rejects_zero_sized_layer() -> Result<()> {
         let mut renderer = MetalRenderer::new(Default::default(), false, false)?;

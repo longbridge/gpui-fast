@@ -1383,9 +1383,20 @@ struct PolychromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float opacity: TEXCOORD1;
+    nointerpolation float4 tile_texel_centers: TEXCOORD2;
 };
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
+
+// The texture coordinates of the centers of a tile's first and last texels. Sampling between
+// them never reaches past the tile, so filtering doesn't blend in what's next to it in the atlas.
+float4 tile_texel_centers(AtlasTile tile) {
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 first = float2(tile.bounds.origin) + 0.5;
+    float2 last = float2(tile.bounds.origin) + float2(tile.bounds.size) - 0.5;
+    return float4(first, last) / atlas_size.xyxy;
+}
 
 PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
@@ -1401,11 +1412,15 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
+    output.tile_texel_centers = tile_texel_centers(sprite.tile);
     return output;
 }
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
-    float4 color = t_sprite.Sample(s_sprite, input.tile_position);
+    // An image drawn bigger than it is samples past its outermost texel centers.
+    float2 tile_position = clamp(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
+    float4 color = t_sprite.Sample(s_sprite, tile_position);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return float4(color.rgb, color.a * input.opacity);
     }

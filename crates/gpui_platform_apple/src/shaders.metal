@@ -20,6 +20,7 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds_ScaledPixels bo
 
 float2 to_tile_position(float2 unit_vertex, AtlasTile tile,
                         constant Size_DevicePixels *atlas_size);
+float4 tile_texel_centers(AtlasTile tile, constant Size_DevicePixels *atlas_size);
 float4 distance_from_clip_rect_transformed(float2 unit_vertex, Bounds_ScaledPixels bounds,
                                Bounds_ScaledPixels clip_bounds, TransformationMatrix transformation);
 
@@ -715,6 +716,7 @@ struct PolychromeSpriteFragmentInput {
   float2 tile_position;
   uint sprite_id [[flat]];
   float opacity [[flat]];
+  float4 tile_texel_centers [[flat]];
 };
 
 vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
@@ -738,7 +740,8 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
       device_position,
       tile_position,
       sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u),
-      sprite.opacity};
+      sprite.opacity,
+      tile_texel_centers(sprite.tile, atlas_size)};
 }
 
 fragment float4 polychrome_sprite_fragment(
@@ -747,8 +750,10 @@ fragment float4 polychrome_sprite_fragment(
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
-  float4 color =
-      atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+  // An image drawn bigger than it is samples past its outermost texel centers.
+  float2 tile_position = clamp(input.tile_position, input.tile_texel_centers.xy,
+                               input.tile_texel_centers.zw);
+  float4 color = atlas_texture.sample(atlas_texture_sampler, tile_position);
   if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
     return float4(color.rgb, color.a * input.opacity);
   }
@@ -1135,6 +1140,17 @@ float2 to_tile_position(float2 unit_vertex, AtlasTile tile,
   float2 tile_size = float2(tile.bounds.size.width, tile.bounds.size.height);
   return (tile_origin + unit_vertex * tile_size) /
          float2((float)atlas_size->width, (float)atlas_size->height);
+}
+
+// The texture coordinates of the centers of a tile's first and last texels. Sampling between
+// them never reaches past the tile, so filtering doesn't blend in what's next to it in the atlas.
+float4 tile_texel_centers(AtlasTile tile, constant Size_DevicePixels *atlas_size) {
+  float2 tile_origin = float2(tile.bounds.origin.x, tile.bounds.origin.y);
+  float2 tile_size = float2(tile.bounds.size.width, tile.bounds.size.height);
+  float2 first = tile_origin + 0.5;
+  float2 last = tile_origin + tile_size - 0.5;
+  float2 size = float2((float)atlas_size->width, (float)atlas_size->height);
+  return float4(first / size, last / size);
 }
 
 // Selects corner radius based on quadrant.

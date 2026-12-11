@@ -2943,6 +2943,62 @@ mod tests {
         Ok(())
     }
 
+    /// An image drawn bigger than it is shows only its own pixels, up to its edges, where
+    /// filtering could otherwise blend in the image next to it in the atlas.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_samples_images_only_inside_their_tile() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use gpui::{AtlasKey, AtlasTile, ImageId, RenderImageParams, ScaledPixels};
+        use std::borrow::Cow;
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let atlas = renderer.sprite_atlas();
+        // A 2x2 image of one BGRA color.
+        let insert = |id: usize, bgra: [u8; 4]| -> anyhow::Result<AtlasTile> {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            });
+            atlas
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((device_size(2, 2), Cow::Owned(bgra.repeat(4)))))
+                })?
+                .context("the image wasn't added to the atlas")
+        };
+        let red = insert(1, [0, 0, 255, 255])?;
+        let blue = insert(2, [255, 0, 0, 255])?;
+        assert_eq!(red.texture_id, blue.texture_id);
+
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(64.0),
+            },
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: red,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        for along in [0, 32, 63] {
+            for (x, y) in [(along, 0), (along, 63), (0, along), (63, along)] {
+                assert_pixel(&image, x, y, RED);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(all(target_os = "linux", feature = "bench-support"))]
     #[test]
     fn headless_renderer_measures_each_rendered_frame_on_the_gpu() -> anyhow::Result<()> {
