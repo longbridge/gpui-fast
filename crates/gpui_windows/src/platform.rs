@@ -188,8 +188,7 @@ impl WindowsPlatform {
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
         );
-        crate::fast::winrt_factory::keep_factories_loaded()
-            .context("unable to keep WinRT factories loaded")?;
+        crate::fast::winrt_factory::keep_factories_loaded();
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }

@@ -11,6 +11,10 @@
 //! calls `OleUninitialize`, the process COM apartment count drops to zero,
 //! `combase` unloads `Windows.UI.dll`, and the next `UISettings::new()` dereferences
 //! a dangling vtable pointer in `FactoryCache` (`STATUS_ACCESS_VIOLATION`).
+//!
+//! Per `microsoft/windows-rs#1169`, `windows-rs` intentionally does not unload
+//! `FactoryCache` entries and recommends keeping a process-lifetime MTA via
+//! `CoIncrementMTAUsage`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,21 +26,26 @@ use windows::Win32::System::Com::CoIncrementMTAUsage;
 /// still referenced by `windows-core`'s process-global `FactoryCache` statics.
 ///
 /// The returned MTA usage cookie is deliberately never decremented, matching
-/// `windows-core::imp::factory_cache::load_factory`.
-pub(crate) fn keep_factories_loaded() -> windows::core::Result<()> {
+/// `windows-core::imp::factory_cache::load_factory`. If `CoIncrementMTAUsage`
+/// fails, logs a warning and leaves `PINNED` unset so startup can continue and
+/// a later platform creation can retry.
+pub(crate) fn keep_factories_loaded() {
     static PINNED: AtomicBool = AtomicBool::new(false);
     static LOCK: Mutex<()> = Mutex::new(());
 
     if PINNED.load(Ordering::Acquire) {
-        return Ok(());
+        return;
     }
     let _guard = LOCK.lock();
     if PINNED.load(Ordering::Relaxed) {
-        return Ok(());
+        return;
     }
-    unsafe { CoIncrementMTAUsage() }?;
-    PINNED.store(true, Ordering::Release);
-    Ok(())
+    match unsafe { CoIncrementMTAUsage() } {
+        Ok(_) => PINNED.store(true, Ordering::Release),
+        Err(error) => {
+            log::warn!("unable to keep WinRT factories loaded: {error}");
+        }
+    }
 }
 
 #[cfg(test)]
