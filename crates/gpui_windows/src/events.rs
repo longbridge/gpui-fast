@@ -1008,6 +1008,10 @@ impl WindowsWindowInner {
             return drag_area;
         }
 
+        if let Some(button) = crate::fast::caption_buttons::before_resize_band(drag_area) {
+            return Some(button);
+        }
+
         let dpi = unsafe { GetDpiForWindow(handle) };
         // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
         // We need to calculate the frame thickness ourselves and do the hit test manually.
