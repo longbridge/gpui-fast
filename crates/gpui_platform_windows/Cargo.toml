@@ -22,7 +22,6 @@ d3d11 = ["dep:gpui_renderer_d3d11"]
 bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_d3d11?/bench-support"]
 test-support = ["gpui/test-support", "headless-renderer", "gpui_renderer_d3d11?/test-support"]
 headless-renderer = ["gpui/headless-renderer", "gpui_renderer_d3d11?/headless-renderer"]
-screen-capture = ["gpui/screen-capture", "scap"]
 
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -69,13 +68,6 @@ windows = { workspace = true, features = [
 windows-core.workspace = true
 windows-numerics = "0.3"
 windows-registry.workspace = true
-
-[target.'cfg(target_os = "windows")'.dependencies.scap]
-workspace = true
-optional = true
-
-[package.metadata.cargo-shear]
-ignored = ["scap"]
 
 [package.metadata.docs.rs]
 targets = ["x86_64-pc-windows-msvc"]
