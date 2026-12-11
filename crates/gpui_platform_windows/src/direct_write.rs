@@ -661,15 +661,21 @@ impl DirectWriteState {
                 layout
             };
 
-            let (ascent, descent) = {
-                let mut first_metrics = [DWRITE_LINE_METRICS::default(); 4];
-                let mut line_count = 0u32;
-                text_layout.GetLineMetrics(Some(&mut first_metrics), &mut line_count)?;
-                (
-                    px(first_metrics[0].baseline),
-                    px(first_metrics[0].height - first_metrics[0].baseline),
-                )
-            };
+            // Take the line's ascent and descent from the requested fonts only. DirectWrite's line
+            // metrics also cover fallback fonts, so typing a character drawn with a taller
+            // fallback font would move the whole line's baseline. DirectWrite puts a font's line
+            // gap above the baseline, so the ascent includes it here too.
+            let (ascent, descent) =
+                font_runs
+                    .iter()
+                    .fold((Pixels::ZERO, Pixels::ZERO), |(ascent, descent), run| {
+                        let metrics = self.font_metrics(run.font_id);
+                        let scale = font_size / metrics.units_per_em as f32;
+                        (
+                            ascent.max(scale * (metrics.ascent + metrics.line_gap)),
+                            descent.max(scale * -metrics.descent),
+                        )
+                    });
             let mut break_ligatures = true;
             for run in &font_runs[1..] {
                 let font_info = &self.fonts[run.font_id.0];
@@ -2466,6 +2472,63 @@ mod tests {
         };
         assert_eq!(family_at(0).as_deref(), Some("GpuiTestColor"));
         assert_eq!(family_at(1).as_deref(), Some("Lilex"));
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+        ])?;
+        // GpuiTestColor has ascent 800 / descent 200 (upem 1000) and covers "A" and "m" but
+        // not "b". Lilex is taller (ascent 1025 / descent 275, upem 1000) and covers "b".
+        let primary_id = fonts.font_id(&Font {
+            family: "GpuiTestColor".into(),
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
+            ..Default::default()
+        })?;
+        let fallback_id = fonts.font_id(&Font {
+            family: "Lilex".into(),
+            ..Default::default()
+        })?;
+        let font_size = px(20.);
+
+        for text in ["Am", "Amb", "A\u{2029}b"] {
+            let layout = fonts.layout_line(
+                text,
+                font_size,
+                &[FontRun {
+                    font_id: primary_id,
+                    len: text.len(),
+                }],
+            );
+            assert_eq!(
+                (layout.ascent, layout.descent),
+                (px(16.), px(4.)),
+                "{text:?}"
+            );
+        }
+
+        // A font the caller asks for still counts towards the line's ascent and descent.
+        let layout = fonts.layout_line(
+            "Amb",
+            font_size,
+            &[
+                FontRun {
+                    font_id: primary_id,
+                    len: 2,
+                },
+                FontRun {
+                    font_id: fallback_id,
+                    len: 1,
+                },
+            ],
+        );
+        assert_eq!((layout.ascent, layout.descent), (px(20.5), px(5.5)));
         Ok(())
     }
 
