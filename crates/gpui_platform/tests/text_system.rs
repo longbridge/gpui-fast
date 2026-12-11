@@ -16,6 +16,7 @@ const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVaria
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+const LILEX_BOLD: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf");
 const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
 /// Covers "A" and "m" but not "b", with ascent 800 and descent 200 at 1000 units per em.
 const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
@@ -248,6 +249,125 @@ fn layout_line_with_font_run_straddling_a_separator() -> Result<()> {
 
     assert_eq!(layout.len, text.len());
     assert!(layout.width > Pixels::ZERO);
+    Ok(())
+}
+
+/// Line and paragraph separators draw nothing and take no space in a shaped line: every other
+/// glyph sits where it would without them, and the cursor steps over each separator with zero
+/// width.
+#[test]
+fn separators_take_no_space_in_shaped_lines() -> Result<()> {
+    let platform_text_system = gpui_platform::current_text_system();
+    platform_text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(LILEX_BOLD)])?;
+    let window_text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system)));
+    let regular = font("Lilex");
+    let bold = Font {
+        weight: FontWeight::BOLD,
+        ..regular.clone()
+    };
+
+    for separator in ['\u{2028}', '\u{2029}'] {
+        let without_separators = |text: &str| -> String {
+            text.chars()
+                .filter(|character| *character != separator)
+                .collect()
+        };
+        for text in [
+            ["a", "b", "c", "d", "e", "f"].join(&separator.to_string()),
+            format!("{separator}ab{separator}{separator}cd{separator}"),
+            format!("{separator}{separator}{separator}{separator}{separator}"),
+            format!("é{separator}𐐀{separator}z"),
+        ] {
+            let first_len = text.chars().next().map_or(0, char::len_utf8);
+            for runs in [
+                vec![TextRun {
+                    len: text.len(),
+                    font: regular.clone(),
+                    ..Default::default()
+                }],
+                vec![
+                    TextRun {
+                        len: first_len,
+                        font: regular.clone(),
+                        ..Default::default()
+                    },
+                    TextRun {
+                        len: text.len() - first_len,
+                        font: bold.clone(),
+                        ..Default::default()
+                    },
+                ],
+            ] {
+                let context = format!("{text:?} in {} runs", runs.len());
+                let shaped =
+                    window_text_system.shape_line(text.clone().into(), px(14.), &runs, None);
+
+                let mut offset = 0;
+                let reference_runs: Vec<_> = runs
+                    .iter()
+                    .map(|run| {
+                        let end = offset + run.len;
+                        let len = without_separators(&text[offset..end]).len();
+                        offset = end;
+                        TextRun { len, ..run.clone() }
+                    })
+                    .collect();
+                let reference = window_text_system.shape_line(
+                    without_separators(&text).into(),
+                    px(14.),
+                    &reference_runs,
+                    None,
+                );
+                assert!(
+                    (shaped.width - reference.width).abs() < px(0.001),
+                    "{context}: width {:?}, without separators {:?}",
+                    shaped.width,
+                    reference.width
+                );
+
+                let visible_glyphs: Vec<_> = shaped
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph)))
+                    .filter(|(_, glyph)| !text[glyph.index..].starts_with(separator))
+                    .collect();
+                let reference_glyphs: Vec<_> = reference
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph)))
+                    .collect();
+                assert_eq!(visible_glyphs.len(), reference_glyphs.len(), "{context}");
+                for ((font_id, glyph), (reference_font_id, reference_glyph)) in
+                    visible_glyphs.into_iter().zip(reference_glyphs)
+                {
+                    assert_eq!(font_id, reference_font_id, "{context}");
+                    assert_eq!(glyph.id, reference_glyph.id, "{context}");
+                    let offset = glyph.position - reference_glyph.position;
+                    assert!(
+                        offset.x.abs() < px(0.001) && offset.y.abs() < px(0.001),
+                        "{context}: glyph at {:?}, without separators at {:?}",
+                        glyph.position,
+                        reference_glyph.position
+                    );
+                    assert_eq!(
+                        without_separators(&text[..glyph.index]).len(),
+                        reference_glyph.index,
+                        "{context}"
+                    );
+                }
+
+                let mut cursor = shaped.cursor();
+                for (index, character) in text.char_indices() {
+                    let piece = cursor.take_until(index + character.len_utf8());
+                    assert_eq!(piece.text.as_ref(), character.to_string(), "{context}");
+                    assert_eq!(piece.len(), character.len_utf8(), "{context}");
+                    if character == separator {
+                        assert_eq!(piece.width, px(0.), "{context}");
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
