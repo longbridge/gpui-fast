@@ -3318,6 +3318,7 @@ dependencies = [
  "gpui_platform 0.3.0",
  "gpui_wgpu",
  "gtk",
+ "image",
  "lb-wry",
  "libc",
  "log",
