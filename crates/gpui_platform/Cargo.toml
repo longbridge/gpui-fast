@@ -20,12 +20,14 @@ default = ["multithreaded"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_platform_web builds on stable.
 multithreaded = ["gpui_platform_web/multithreaded"]
-bench-support = ["gpui/bench-support", "gpui_platform_macos/bench-support", "gpui_platform_windows/bench-support", "gpui_renderer_wgpu/bench-support", "text-system"]
+bench-support = ["gpui/bench-support", "gpui_platform_macos/bench-support", "gpui_platform_windows/bench-support", "gpui_renderer_wgpu/bench-support", "headless-renderer", "text-system"]
 font-kit = ["gpui_platform_macos/font-kit"]
+# `current_headless_renderer`: the platform's renderer, drawing into an offscreen texture.
+headless-renderer = ["gpui/headless-renderer", "gpui_platform_macos/headless-renderer", "gpui_platform_windows/headless-renderer", "gpui_renderer_wgpu/headless-renderer"]
 inspector = ["gpui/inspector"]
 # `current_text_system`: the platform's real text system, built without a `Platform`.
 text-system = ["font-kit", "gpui_renderer_wgpu"]
-test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu/test-support", "text-system"]
+test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu/test-support", "headless-renderer", "text-system"]
 screen-capture = ["gpui/screen-capture", "gpui_platform_macos/screen-capture", "gpui_platform_windows/screen-capture", "gpui_platform_linux/screen-capture"]
 runtime_shaders = ["gpui_platform_macos/runtime_shaders", "gpui_platform_ios/runtime_shaders"]
 wayland = ["gpui_platform_linux/wayland"]
@@ -73,10 +75,10 @@ gpui.workspace = true
 [dev-dependencies]
 bench_metrics.workspace = true
 criterion.workspace = true
-# The integration tests use `current_text_system`, and `cargo test --workspace` doesn't enable
-# features on its own. Not `test-support`: benchmarks share dev-dependencies and must not build
-# with it.
-gpui_platform = { workspace = true, features = ["text-system"] }
+# The integration tests use `current_text_system` and `current_headless_renderer`, and
+# `cargo test --workspace` doesn't enable features on its own. Not `test-support`: benchmarks
+# share dev-dependencies and must not build with it.
+gpui_platform = { workspace = true, features = ["headless-renderer", "text-system"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos.workspace = true

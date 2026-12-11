@@ -112,7 +112,7 @@ pub fn current_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
 }
 
 /// Returns a new [`HeadlessRenderer`] for the current platform, if available.
-#[cfg(any(feature = "bench-support", feature = "test-support"))]
+#[cfg(feature = "headless-renderer")]
 pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::PlatformHeadlessRenderer>>>
 {
     cfg_select! {

@@ -17,9 +17,11 @@ doctest = false
 
 [features]
 default = []
-bench-support = ["gpui/bench-support", "dep:image"]
+bench-support = ["gpui/bench-support", "headless-renderer"]
 font-kit = ["dep:font-kit"]
-test-support = ["gpui/test-support", "dep:image"]
+test-support = ["gpui/test-support", "headless-renderer"]
+# A renderer that draws scenes into an offscreen texture and reads them back.
+headless-renderer = ["gpui/headless-renderer", "dep:image"]
 
 [dependencies]
 gpui.workspace = true

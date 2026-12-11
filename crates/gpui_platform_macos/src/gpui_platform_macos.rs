@@ -25,7 +25,7 @@ pub use gpui_platform_apple::AppleTextSystem;
 pub mod metal_renderer {
     pub use gpui_platform_apple::metal_renderer::SurfaceBounds;
 
-    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     pub use gpui_platform_apple::metal_renderer::MetalHeadlessRenderer;
 }
 

@@ -3,7 +3,7 @@
 mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
 
 use std::sync::{
@@ -17,7 +17,7 @@ use windows::Win32::Foundation::HWND;
 
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 pub use directx_renderer::D3D11Renderer;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 pub use headless::D3D11HeadlessRenderer;
 
 /// Text rendering preferences used by the D3D11 glyph shaders.

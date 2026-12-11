@@ -17,8 +17,9 @@ doctest = false
 
 [features]
 default = ["gpui/default"]
-bench-support = ["gpui/bench-support", "gpui_platform_apple/bench-support"]
-test-support = ["gpui/test-support", "gpui_platform_apple/test-support"]
+bench-support = ["gpui/bench-support", "headless-renderer", "gpui_platform_apple/bench-support"]
+test-support = ["gpui/test-support", "headless-renderer", "gpui_platform_apple/test-support"]
+headless-renderer = ["gpui/headless-renderer", "gpui_platform_apple/headless-renderer"]
 runtime_shaders = ["gpui_platform_apple/runtime_shaders"]
 font-kit = ["gpui_platform_apple/font-kit"]
 screen-capture = ["gpui/screen-capture", "dep:objc2-core-media", "dep:objc2-screen-capture-kit"]
