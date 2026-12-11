@@ -1,9 +1,9 @@
 use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
     Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource, SharedString,
-    SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image, decode_static_image,
-    decode_webp_image, px,
+    Interactivity, LayoutId, Length, MAX_DECODED_ANIMATION_FRAME_BYTES, MAX_DECODED_IMAGE_BYTES,
+    ObjectFit, Pixels, RenderImage, Resource, SharedString, SharedUri, StyleRefinement, Styled,
+    Task, Window, decode_gif_image, decode_static_image, decode_webp_image, px,
 };
 use anyhow::{Result, anyhow};
 
@@ -652,9 +652,15 @@ impl Asset for ImageAssetLoader {
 
             if let Ok(format) = image::guess_format(&bytes) {
                 let data = match format {
-                    ImageFormat::Gif => decode_gif_image(&bytes)?,
-                    ImageFormat::WebP => decode_webp_image(&bytes)?,
-                    _ => decode_static_image(&bytes, format)?,
+                    ImageFormat::Gif => {
+                        decode_gif_image(&bytes, MAX_DECODED_ANIMATION_FRAME_BYTES)?
+                    }
+                    ImageFormat::WebP => decode_webp_image(
+                        &bytes,
+                        MAX_DECODED_IMAGE_BYTES,
+                        MAX_DECODED_ANIMATION_FRAME_BYTES,
+                    )?,
+                    _ => decode_static_image(&bytes, format, MAX_DECODED_IMAGE_BYTES)?,
                 };
 
                 Ok(Arc::new(RenderImage::new(data)))
