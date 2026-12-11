@@ -1299,6 +1299,16 @@ impl MacWindow {
             let _: () = msg_send![content_view, addSubview: native_view];
             let _: Bool = msg_send![native_window, makeFirstResponder: native_view];
 
+            // Zoom a window opened maximized before anything orders it front. AppKit
+            // animates `zoom:` only for a visible window.
+            // Position it first, so that it zooms on the right screen and is restored
+            // to the right place.
+            let is_maximized = matches!(window_bounds, WindowBounds::Maximized(_));
+            if is_maximized {
+                let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
+                let _: () = msg_send![native_window, zoom: ptr::null_mut::<AnyObject>()];
+            }
+
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let main_window: *mut AnyObject = msg_send![app, mainWindow];
             let mut sheet_parent = None;
@@ -1398,7 +1408,10 @@ impl MacWindow {
             // Although we already specified the position using `initWithContentRect_styleMask_backing_defer_screen_`,
             // the window position might be incorrect if the main screen (the screen that contains the window that has focus)
             //  is different from the primary screen.
-            let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
+            // A maximized window was positioned before it was zoomed.
+            if !is_maximized {
+                let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
+            }
             {
                 let mut window_state = window.0.lock();
                 window_state.move_traffic_light();

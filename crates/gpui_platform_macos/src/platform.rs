@@ -750,7 +750,7 @@ impl Platform for MacPlatform {
             )
         };
 
-        let window_bounds = options.window_bounds;
+        let is_fullscreen = matches!(options.window_bounds, gpui::WindowBounds::Fullscreen(_));
         let window = MacWindow::open(
             handle,
             options,
@@ -760,10 +760,8 @@ impl Platform for MacPlatform {
             renderer_context,
             self.1,
         )?;
-        match window_bounds {
-            gpui::WindowBounds::Maximized(_) => window.zoom(),
-            gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
-            gpui::WindowBounds::Windowed(_) => {}
+        if is_fullscreen {
+            window.toggle_fullscreen();
         }
         Ok(Box::new(window))
     }
