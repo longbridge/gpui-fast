@@ -42,4 +42,13 @@ pub use platform::WindowsPlatform;
 ))]
 pub use gpui_renderer_d3d11::D3D11HeadlessRenderer;
 
+/// Returns a DirectWrite text system for benchmarks.
+///
+/// A headless [`WindowsPlatform`] shapes no text, so benchmarks build the real text system
+/// directly instead of taking the platform's.
+#[cfg(feature = "bench-support")]
+pub fn bench_text_system() -> anyhow::Result<std::sync::Arc<dyn gpui::PlatformTextSystem>> {
+    Ok(std::sync::Arc::new(DirectWriteTextSystem::new()?))
+}
+
 pub(crate) use windows::Win32::Foundation::HWND;

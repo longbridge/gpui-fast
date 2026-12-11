@@ -84,21 +84,22 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
 /// Returns the current platform's text system for benchmark contexts, built once per
 /// thread and shared by every context on it.
 ///
-/// On Linux, builds [`gpui_renderer_wgpu::CosmicTextSystem`] directly so benchmarks get real text
-/// shaping with `--features bench-support` alone, without requiring `x11`/`wayland` or
-/// spawning a full platform dispatcher.
+/// On Linux and Windows, builds the real text system directly so benchmarks get real text
+/// shaping with `--features bench-support` alone. On Linux that avoids requiring
+/// `x11`/`wayland` or spawning a full platform dispatcher; on Windows the headless platform
+/// shapes no text.
 #[cfg(feature = "bench-support")]
 pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
     thread_local! {
-        static TEXT_SYSTEM: std::sync::Arc<dyn gpui::PlatformTextSystem> = {
-            #[cfg(target_os = "linux")]
-            {
+        static TEXT_SYSTEM: std::sync::Arc<dyn gpui::PlatformTextSystem> = cfg_select! {
+            target_os = "linux" => {
                 std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("IBM Plex Sans"))
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                current_platform(true).text_system()
+            target_os = "windows" => {
+                gpui_platform_windows::bench_text_system()
+                    .expect("failed to create DirectWriteTextSystem")
             }
+            _ => current_platform(true).text_system(),
         };
     }
     TEXT_SYSTEM.with(|text_system| text_system.clone())

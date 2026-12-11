@@ -5,8 +5,8 @@
 //! wraps that *primary* measurement together with any number of *secondary*
 //! measurements taken over the same iterations, whose per-iteration values a
 //! benchmark harness records into a [`MetricReport`]. The measurements here
-//! are process- or thread-scoped counters: Linux hardware performance
-//! counters ([`HardwareCounter`]), `getrusage` statistics
+//! are process- or thread-scoped counters: hardware performance counters
+//! ([`HardwareCounter`]), `getrusage` statistics
 //! ([`ResourceCounter`]), and heap allocations counted by
 //! [`CountingAllocator`] ([`AllocationCounter`]). Nothing in this crate depends on GPUI, so any
 //! Criterion benchmark can use it:
@@ -148,7 +148,8 @@ pub enum HardwareEvent {
     /// regressions are detectable, but blind to waits and memory stalls.
     Instructions,
     /// Userspace CPU cycles. `instructions / cycles` is IPC; a falling IPC with
-    /// flat instructions means worse cache or branch behavior.
+    /// flat instructions means worse cache or branch behavior. On Windows, the
+    /// cycles the scheduler charged, in user and kernel mode; see [`win32`].
     Cycles,
     /// Mispredicted branches. Linux only.
     BranchMisses,
@@ -195,6 +196,9 @@ impl HardwareEvent {
 /// * **macOS** (`proc_pid_rusage` and `thread_selfcounts`): instructions and
 ///   cycles, both scopes, on Apple Silicon without privileges. Intel Macs and
 ///   the cache/branch events are unsupported.
+/// * **Windows** (`QueryProcessCycleTime` and `QueryThreadCycleTime`): cycles
+///   only, both scopes, without privileges. See [`win32`] for how they differ
+///   from the other platforms' cycles.
 ///
 /// Unsupported combinations fail at construction with an actionable error, so
 /// callers can skip them (as [`BenchMeasurement::from_env`] does) rather than
@@ -288,6 +292,9 @@ cfg_select! {
     }
     target_os = "macos" => {
         use darwin as backend;
+    }
+    target_os = "windows" => {
+        use win32 as backend;
     }
     _ => {
         use unsupported as backend;
@@ -862,6 +869,77 @@ pub mod darwin {
     }
 }
 
+/// Windows backend: the CPU cycles the scheduler charged to the process
+/// ([`MetricScope::Process`], `QueryProcessCycleTime`) or to the calling thread
+/// ([`MetricScope::CallingThread`], `QueryThreadCycleTime`).
+///
+/// These count user and kernel mode, unlike the userspace-only cycles on Linux
+/// and macOS, and Windows doesn't document which clock they tick at, so don't
+/// compare them across platforms. They leave out time a thread was descheduled,
+/// which makes them steadier than wall time, but they are not instruction
+/// counts: clock speed, cache and memory behavior still move them. Windows
+/// exposes no user-mode source for instructions or the other events.
+#[cfg(target_os = "windows")]
+pub mod win32 {
+    use super::*;
+    use windows::Win32::System::{
+        Threading::{GetCurrentProcess, GetCurrentThread},
+        WindowsProgramming::{QueryProcessCycleTime, QueryThreadCycleTime},
+    };
+
+    pub(super) struct Counter {
+        scope: MetricScope,
+    }
+
+    #[doc(hidden)]
+    pub struct Snapshot(u64);
+
+    impl Counter {
+        pub(super) fn open(event: HardwareEvent, scope: MetricScope) -> Result<Self> {
+            if event != HardwareEvent::Cycles {
+                return Err(anyhow!(
+                    "{} counters are unavailable on this platform: Windows exposes only cycles \
+                     to user mode",
+                    event.name()
+                ));
+            }
+            let this = Self { scope };
+            this.read()?;
+            Ok(this)
+        }
+
+        fn read(&self) -> Result<u64> {
+            let mut cycles = 0;
+            // SAFETY: the pseudo-handles are always valid for the current process
+            // and thread, and `cycles` outlives the call that writes it.
+            unsafe {
+                match self.scope {
+                    MetricScope::Process => QueryProcessCycleTime(GetCurrentProcess(), &mut cycles),
+                    MetricScope::CallingThread => {
+                        QueryThreadCycleTime(GetCurrentThread(), &mut cycles)
+                    }
+                }
+            }
+            .map_err(|error| {
+                anyhow!("reading cycles for {} failed: {error}", self.scope.label())
+            })?;
+            Ok(cycles)
+        }
+
+        pub(super) fn snapshot(&self) -> Snapshot {
+            Snapshot(self.read().unwrap_or_else(|error| panic!("{error}")))
+        }
+
+        pub(super) fn advanced(&self, before: &Snapshot, after: &Snapshot) -> bool {
+            after.0 > before.0
+        }
+
+        pub(super) fn delta(&self, start: &Snapshot, end: &Snapshot) -> f64 {
+            end.0.saturating_sub(start.0) as f64
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // getrusage statistics
 // ---------------------------------------------------------------------------
@@ -1407,7 +1485,8 @@ impl BenchMeasurement {
     /// * unset: Criterion analyzes wall time; every counter this machine
     ///   supports is a secondary: process and calling-thread instructions,
     ///   cycles, and their ratios where [`HardwareCounter`] has a backend
-    ///   (Linux, Apple Silicon); branch and cache misses on Linux; voluntary
+    ///   (Linux, Apple Silicon; cycles only on Windows); branch and cache
+    ///   misses on Linux; voluntary
     ///   context switches and minor page faults from `getrusage`; heap
     ///   allocations (process-wide and calling-thread) and allocated bytes
     ///   where the binary installs [`CountingAllocator`]. Counters that fail to open are skipped with a
@@ -1417,6 +1496,9 @@ impl BenchMeasurement {
     /// * `foreground-instructions`: Criterion analyzes the benchmark thread's
     ///   retired instructions, which excludes background and driver threads
     ///   and is the tighter regression gate for frame cost.
+    /// * `cycles` and `foreground-cycles`: Criterion analyzes CPU cycles for the
+    ///   process or the benchmark thread. Noisier than instructions, but
+    ///   available on Windows, which has no instruction counts.
     /// * `allocations`: Criterion analyzes process-wide heap allocations.
     /// * `foreground-allocations`: Criterion analyzes the benchmark thread's
     ///   heap allocations, which excludes background workers' timing noise.
@@ -1431,9 +1513,17 @@ impl BenchMeasurement {
                 Ok(measurement.with_default_secondaries(Primary::WallTime))
             }
             Ok("wall-time") => Ok(Self::new(criterion::measurement::WallTime)),
-            Ok("instructions") => Self::with_instructions_primary(MetricScope::Process),
+            Ok("instructions") => {
+                Self::with_hardware_primary(HardwareEvent::Instructions, MetricScope::Process)
+            }
             Ok("foreground-instructions") => {
-                Self::with_instructions_primary(MetricScope::CallingThread)
+                Self::with_hardware_primary(HardwareEvent::Instructions, MetricScope::CallingThread)
+            }
+            Ok("cycles") => {
+                Self::with_hardware_primary(HardwareEvent::Cycles, MetricScope::Process)
+            }
+            Ok("foreground-cycles") => {
+                Self::with_hardware_primary(HardwareEvent::Cycles, MetricScope::CallingThread)
             }
             Ok("allocations") => Self::with_allocations_primary(MetricScope::Process),
             Ok("foreground-allocations") => {
@@ -1441,8 +1531,8 @@ impl BenchMeasurement {
             }
             Ok(value) => Err(anyhow!(
                 "unsupported {BENCH_MEASUREMENT_ENV_VAR} value {value:?}; expected \"wall-time\", \
-                 \"instructions\", \"foreground-instructions\", \"allocations\", or \
-                 \"foreground-allocations\""
+                 \"instructions\", \"foreground-instructions\", \"cycles\", \"foreground-cycles\", \
+                 \"allocations\", or \"foreground-allocations\""
             )),
             Err(error) => Err(anyhow!(
                 "{BENCH_MEASUREMENT_ENV_VAR} is not valid Unicode: {error}"
@@ -1461,15 +1551,11 @@ impl BenchMeasurement {
         })
     }
 
-    fn with_instructions_primary(scope: MetricScope) -> Result<Self> {
-        let instructions = HardwareCounter::new(HardwareEvent::Instructions, scope)?;
-        let name = match scope {
-            MetricScope::Process => "instructions",
-            MetricScope::CallingThread => "foreground instructions",
-        };
-        Ok(Self::new(instructions)
-            .named(name)
-            .with_default_secondaries(Primary::Instructions(scope))
+    fn with_hardware_primary(event: HardwareEvent, scope: MetricScope) -> Result<Self> {
+        let counter = HardwareCounter::new(event, scope)?;
+        Ok(Self::new(counter)
+            .named(hardware_name(event, scope))
+            .with_default_secondaries(Primary::Hardware(event, scope))
             .with_secondary("wall time", criterion::measurement::WallTime))
     }
 
@@ -1484,52 +1570,38 @@ impl BenchMeasurement {
     /// Adds every counter this machine supports, leaving out the one that is
     /// already the primary.
     fn with_default_secondaries(mut self, primary: Primary) -> Self {
-        let primary_instructions = match primary {
-            Primary::Instructions(scope) => Some(scope),
+        let primary_hardware = match primary {
+            Primary::Hardware(event, scope) => Some((event, scope)),
             Primary::WallTime | Primary::Allocations(_) => None,
         };
-        // Every hardware counter needs the same access, so a denial of the
-        // first one is reported once for all of them rather than once per
-        // event. Events a platform lacks are still noted individually.
-        let probe = if primary_instructions.is_some() {
-            Ok(None)
-        } else {
-            HardwareCounter::new(HardwareEvent::Instructions, MetricScope::Process).map(Some)
+        // Every hardware counter needs the same access, so a denial is reported
+        // once for all of them rather than once per event. The probe opens
+        // cycles, which every backend supports. Events a platform lacks are
+        // still noted individually.
+        let probe = match primary_hardware {
+            Some(_) => Ok(()),
+            None => HardwareCounter::new(HardwareEvent::Cycles, MetricScope::Process).map(drop),
         };
         match probe {
             Err(error) => note_unavailable("hardware counters", &error),
-            Ok(instructions) => {
-                if let Some(instructions) = instructions {
-                    self = self.with_secondary("instructions", instructions);
+            Ok(()) => {
+                for (event, scope) in [
+                    (HardwareEvent::Instructions, MetricScope::Process),
+                    (HardwareEvent::Instructions, MetricScope::CallingThread),
+                    (HardwareEvent::Cycles, MetricScope::Process),
+                    (HardwareEvent::Cycles, MetricScope::CallingThread),
+                    (HardwareEvent::BranchMisses, MetricScope::Process),
+                    (HardwareEvent::CacheMisses, MetricScope::Process),
+                ] {
+                    if primary_hardware == Some((event, scope)) {
+                        continue;
+                    }
+                    let name = hardware_name(event, scope);
+                    match HardwareCounter::new(event, scope) {
+                        Ok(counter) => self = self.with_secondary(name, counter),
+                        Err(error) => note_unavailable(name, &error),
+                    }
                 }
-                let hardware =
-                    |this: Self, name, event, scope| match HardwareCounter::new(event, scope) {
-                        Ok(counter) => this.with_secondary(name, counter),
-                        Err(error) => {
-                            note_unavailable(name, &error);
-                            this
-                        }
-                    };
-                // Whichever instruction scope is not the primary is reported
-                // as a secondary, so both are always present for the ratio.
-                let (other_scope, other_name) = match primary_instructions {
-                    Some(MetricScope::CallingThread) => (MetricScope::Process, "instructions"),
-                    _ => (MetricScope::CallingThread, "foreground instructions"),
-                };
-                self = hardware(self, other_name, HardwareEvent::Instructions, other_scope);
-                self = hardware(self, "cycles", HardwareEvent::Cycles, MetricScope::Process);
-                self = hardware(
-                    self,
-                    "branch misses",
-                    HardwareEvent::BranchMisses,
-                    MetricScope::Process,
-                );
-                self = hardware(
-                    self,
-                    "cache misses",
-                    HardwareEvent::CacheMisses,
-                    MetricScope::Process,
-                );
                 self = self.with_ratio("IPC", "instructions", "cycles").with_ratio(
                     "foreground share of instructions",
                     "foreground instructions",
@@ -1587,8 +1659,26 @@ impl BenchMeasurement {
 #[derive(Clone, Copy, PartialEq)]
 enum Primary {
     WallTime,
-    Instructions(MetricScope),
+    Hardware(HardwareEvent, MetricScope),
     Allocations(MetricScope),
+}
+
+/// The report name of a hardware counter, also used to refer to it in ratios.
+fn hardware_name(event: HardwareEvent, scope: MetricScope) -> &'static str {
+    match (event, scope) {
+        (HardwareEvent::Instructions, MetricScope::Process) => "instructions",
+        (HardwareEvent::Instructions, MetricScope::CallingThread) => "foreground instructions",
+        (HardwareEvent::Cycles, MetricScope::Process) => "cycles",
+        (HardwareEvent::Cycles, MetricScope::CallingThread) => "foreground cycles",
+        (HardwareEvent::BranchMisses, MetricScope::Process) => "branch misses",
+        (HardwareEvent::BranchMisses, MetricScope::CallingThread) => "foreground branch misses",
+        (HardwareEvent::CacheMisses, MetricScope::Process) => "cache misses",
+        (HardwareEvent::CacheMisses, MetricScope::CallingThread) => "foreground cache misses",
+        (HardwareEvent::CacheReferences, MetricScope::Process) => "cache references",
+        (HardwareEvent::CacheReferences, MetricScope::CallingThread) => {
+            "foreground cache references"
+        }
+    }
 }
 
 fn allocations_name(scope: MetricScope) -> &'static str {
@@ -2146,10 +2236,10 @@ mod tests {
         }
     }
 
-    /// Returns a closure measuring a background thread spinning `iterations`
-    /// times, or `None` when this machine has no usable hardware counters.
-    fn background_spin_instructions(scope: MetricScope) -> Option<impl Fn(u64) -> f64> {
-        let counter = match HardwareCounter::new(HardwareEvent::Instructions, scope) {
+    /// Returns a closure counting `event` while a background thread spins
+    /// `iterations` times, or `None` when this machine has no such counter.
+    fn background_spin(event: HardwareEvent, scope: MetricScope) -> Option<impl Fn(u64) -> f64> {
+        let counter = match HardwareCounter::new(event, scope) {
             Ok(counter) => counter,
             Err(error) => {
                 let message = error.to_string();
@@ -2178,31 +2268,35 @@ mod tests {
     }
 
     #[test]
-    fn process_instructions_include_threads_spawned_after_open() {
-        let Some(measure) = background_spin_instructions(MetricScope::Process) else {
-            return;
-        };
-        let idle = measure(0);
-        let busy = measure(1_000_000);
-        assert!(
-            busy > idle + 500_000.0,
-            "work on a thread spawned after the counter opened should be counted: \
-             idle={idle}, busy={busy}"
-        );
+    fn process_counters_include_threads_spawned_after_open() {
+        for event in [HardwareEvent::Instructions, HardwareEvent::Cycles] {
+            let Some(measure) = background_spin(event, MetricScope::Process) else {
+                continue;
+            };
+            let idle = measure(0);
+            let busy = measure(1_000_000);
+            assert!(
+                busy > idle + 500_000.0,
+                "{event:?} on a thread spawned after the counter opened should be counted: \
+                 idle={idle}, busy={busy}"
+            );
+        }
     }
 
     #[test]
-    fn calling_thread_instructions_exclude_other_threads() {
-        let Some(measure) = background_spin_instructions(MetricScope::CallingThread) else {
-            return;
-        };
-        let idle = measure(0);
-        let busy = measure(1_000_000);
-        assert!(
-            busy < idle + 100_000.0,
-            "another thread's work should not count toward the calling thread: \
-             idle={idle}, busy={busy}"
-        );
+    fn calling_thread_counters_exclude_other_threads() {
+        for event in [HardwareEvent::Instructions, HardwareEvent::Cycles] {
+            let Some(measure) = background_spin(event, MetricScope::CallingThread) else {
+                continue;
+            };
+            let idle = measure(0);
+            let busy = measure(1_000_000);
+            assert!(
+                busy < idle + 100_000.0,
+                "another thread's {event:?} should not count toward the calling thread: \
+                 idle={idle}, busy={busy}"
+            );
+        }
     }
 
     #[test]

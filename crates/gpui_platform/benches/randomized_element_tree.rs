@@ -1033,9 +1033,6 @@ fn text_shaping_available() -> bool {
     } else if cfg!(all(target_os = "macos", not(feature = "font-kit"))) {
         eprintln!("text benchmarks require font-kit on macOS for production text shaping");
         false
-    } else if cfg!(target_os = "windows") {
-        eprintln!("text benchmarks are unavailable on Windows: headless platforms shape no text");
-        false
     } else {
         true
     }
@@ -1056,11 +1053,12 @@ fn text_panel_updates(panel_count: &usize, cx: &mut BenchAppContext) {
 
 /// A monospace family the text workloads name explicitly, so they measure shaping and
 /// rasterization with one known font rather than whatever the platform's `monospace`
-/// fallback resolves to. Linux machines must install it; macOS ships it.
-#[cfg(target_os = "macos")]
-const INSTALLED_FONT: &str = "Menlo";
-#[cfg(not(target_os = "macos"))]
-const INSTALLED_FONT: &str = "Noto Sans Mono";
+/// fallback resolves to. Linux machines must install it; macOS and Windows ship theirs.
+const INSTALLED_FONT: &str = cfg_select! {
+    target_os = "macos" => "Menlo",
+    target_os = "windows" => "Consolas",
+    _ => "Noto Sans Mono",
+};
 
 /// Fails setup, before anything is measured, if the named font would fall back to another
 /// family: the workload would then measure a different font than its name says.
