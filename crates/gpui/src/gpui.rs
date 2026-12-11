@@ -68,15 +68,6 @@ pub use debug_overlay::*;
 
 #[cfg(gpui_hot_reload)]
 mod hot_reload;
-#[cfg(any(
-    test,
-    target_os = "windows",
-    target_os = "linux",
-    target_os = "freebsd",
-    target_family = "wasm",
-    feature = "test-support",
-    feature = "bench-support"
-))]
 pub mod queue;
 
 #[cfg(any(test, feature = "bench-support"))]
@@ -107,12 +98,6 @@ pub mod private {
     pub use serde_json;
 }
 
-#[cfg(any(
-    target_os = "windows",
-    target_os = "linux",
-    target_os = "freebsd",
-    target_family = "wasm"
-))]
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 
 pub use accesskit::{Action as AccessibleAction, Orientation, Role, Toggled};
