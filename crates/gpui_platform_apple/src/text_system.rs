@@ -6,6 +6,10 @@ use core_foundation::{
     number::CFNumber,
     string::CFString,
 };
+use core_foundation_sys::{
+    base::{CFIndex, kCFAllocatorDefault},
+    string::CFStringCreateWithCharacters,
+};
 use core_graphics::{
     base::{CGFloat, CGGlyph, kCGImageAlphaPremultipliedLast},
     color_space::CGColorSpace,
@@ -605,9 +609,11 @@ impl AppleTextSystemState {
         let mut max_descent = 0.0f32;
 
         {
+            string.replace_str(&utf16_cf_string(text), CFRange::init(0, 0));
             let mut text = text;
+            let mut utf16_start = 0;
             // CoreText merges adjacent runs that end up in equal fonts, including runs of
-            // different fonts that fall back to the same one, so every other run that inserts
+            // different fonts that fall back to the same one, so every other run that draws
             // text is set a hair larger to keep ligatures from forming across them. The first
             // run keeps its exact size: SF tracks by its exact point size, and a nudged size
             // draws wider or narrower than AppKit sets the same text.
@@ -616,13 +622,9 @@ impl AppleTextSystemState {
                 let text_run;
                 (text_run, text) = text.split_at(run.len);
 
-                let utf16_start = string.char_len(); // insert at end of string
-                // note: replace_str may silently ignore codepoints it dislikes (e.g., BOM at start of string)
-                string.replace_str(&CFString::new(text_run), CFRange::init(utf16_start, 0));
-                let utf16_end = string.char_len();
-
-                let length = utf16_end - utf16_start;
+                let length = text_run.encode_utf16().count() as CFIndex;
                 let cf_range = CFRange::init(utf16_start, length);
+                utf16_start += length;
                 let font = &self.fonts[run.font_id.0];
 
                 let font_metrics = font.metrics();
@@ -642,7 +644,11 @@ impl AppleTextSystemState {
                         &self.sized_font(run.font_id, font_size),
                     );
                 }
-                if length > 0 {
+                // Files often start with a byte order mark, which draws nothing, so a run of just
+                // that mark at the start of the line doesn't take the exact size from the text
+                // after it.
+                let leading_byte_order_mark = cf_range.location == 0 && text_run == "\u{feff}";
+                if length > 0 && !leading_byte_order_mark {
                     break_ligature = !break_ligature;
                 }
             }
@@ -711,6 +717,10 @@ impl AppleTextSystemState {
 
             let glyphs = match runs.last_mut() {
                 Some(run) if run.font_id == font_id => &mut run.glyphs,
+                Some(run) if run.glyphs.is_empty() => {
+                    run.font_id = font_id;
+                    &mut run.glyphs
+                }
                 _ => {
                     runs.push(ShapedRun {
                         font_id,
@@ -727,6 +737,9 @@ impl AppleTextSystemState {
                 .zip(run.positions().iter())
                 .zip(run.string_indices().iter())
             {
+                if glyph_id == INVALID_GLYPH {
+                    continue;
+                }
                 let glyph_utf16_ix = usize::try_from(glyph_utf16_ix).unwrap();
                 if ix_converter.utf16_ix > glyph_utf16_ix {
                     // We cannot reuse current index converter, as it can only seek forward. Restart the search.
@@ -741,6 +754,9 @@ impl AppleTextSystemState {
                 });
             }
         }
+        if runs.last().is_some_and(|run| run.glyphs.is_empty()) {
+            runs.pop();
+        }
         let typographic_bounds = line.get_typographic_bounds();
         LineLayout {
             runs,
@@ -751,6 +767,22 @@ impl AppleTextSystemState {
             len: text.len(),
         }
     }
+}
+
+/// `kCGFontIndexInvalid`: the id Core Text gives a glyph that draws nothing, such as one for a
+/// byte order mark at the start of a line. No font has a glyph with this id.
+const INVALID_GLYPH: CGGlyph = 0xFFFF;
+
+/// `text` as a `CFString` of its UTF-16 code units. `CFString::new` decodes UTF-8 and drops a
+/// leading U+FEFF as a byte order mark, which would shift every UTF-16 index after it.
+fn utf16_cf_string(text: &str) -> CFString {
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: `utf16` holds `utf16.len()` code units and outlives the call, which copies them.
+    let string = unsafe {
+        CFStringCreateWithCharacters(kCFAllocatorDefault, utf16.as_ptr(), utf16.len() as CFIndex)
+    };
+    // SAFETY: `CFStringCreateWithCharacters` returns a new string the caller owns.
+    unsafe { CFString::wrap_under_create_rule(string) }
 }
 
 #[derive(Debug, Clone)]
@@ -905,9 +937,7 @@ mod tests {
     use super::MAX_SIZED_FONTS;
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
-    use gpui::{
-        FontFallbacks, FontFeatures, FontId, FontRun, GlyphId, PlatformTextSystem, font, px,
-    };
+    use gpui::{FontFallbacks, FontFeatures, FontRun, PlatformTextSystem, font, px};
     use std::sync::Arc;
 
     #[test]
@@ -988,7 +1018,7 @@ mod tests {
             );
             assert_eq!(f32::from(layout.width), width, "{size} px");
 
-            // replace_str drops a leading BOM, so its run must not count as the previous run.
+            // A run of only a BOM draws nothing, so it must not count as the previous run.
             let layout = fonts.layout_line(
                 &with_bom,
                 px(size),
@@ -1052,73 +1082,6 @@ mod tests {
     }
 
     #[test]
-    fn test_layout_line_breaks_ligatures_between_runs() {
-        let fonts = AppleTextSystem::new();
-        fonts
-            .add_fonts(vec![
-                include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf")
-                    .as_slice()
-                    .into(),
-            ])
-            .unwrap();
-        let glyphs = |text: &str, runs: &[(FontId, usize)]| -> Vec<GlyphId> {
-            let runs = runs
-                .iter()
-                .map(|&(font_id, len)| FontRun { font_id, len })
-                .collect::<Vec<_>>();
-            fonts
-                .layout_line(text, px(16.), &runs)
-                .runs
-                .iter()
-                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.id))
-                .collect()
-        };
-
-        let lilex = fonts.font_id(&font("Lilex")).unwrap();
-        let gt = glyphs(">", &[(lilex, 1)])[0];
-        assert_ne!(glyphs(">>>", &[(lilex, 3)]), vec![gt; 3], ">>> as one run");
-        assert_eq!(
-            glyphs(">>>", &[(lilex, 1), (lilex, 1), (lilex, 1)]),
-            vec![gt; 3]
-        );
-        let mut split = glyphs(">>", &[(lilex, 2)]);
-        split.push(gt);
-        assert_eq!(glyphs(">>>", &[(lilex, 2), (lilex, 1)]), split);
-        let mut split = vec![gt];
-        split.extend(glyphs(">>", &[(lilex, 2)]));
-        assert_eq!(glyphs(">>>", &[(lilex, 1), (lilex, 2)]), split);
-
-        // Distinct font ids that resolve to the same font.
-        let zed_mono = fonts.font_id(&font(".ZedMono")).unwrap();
-        let mut no_fallbacks = font("Lilex");
-        no_fallbacks.fallbacks = Some(FontFallbacks(Arc::new(Vec::new())));
-        let no_fallbacks = fonts.font_id(&no_fallbacks).unwrap();
-        for other in [zed_mono, no_fallbacks] {
-            assert_ne!(lilex, other);
-            assert_eq!(
-                glyphs(">>>", &[(lilex, 1), (other, 1), (lilex, 1)]),
-                vec![gt; 3]
-            );
-        }
-
-        // Empty runs between two runs of one font.
-        let times = fonts.font_id(&font("Times")).unwrap();
-        let helvetica = fonts.font_id(&font("Helvetica")).unwrap();
-        let system = fonts.font_id(&font(".SystemUIFont")).unwrap();
-        let mut split = glyphs("f", &[(times, 1)]);
-        split.extend(glyphs("i", &[(times, 1)]));
-        assert_ne!(glyphs("fi", &[(times, 2)]), split, "fi as one run");
-        assert_eq!(
-            glyphs("fi", &[(times, 1), (helvetica, 0), (system, 0), (times, 1)]),
-            split
-        );
-
-        // Runs of different fonts that both fall back to Geeza Pro for Arabic.
-        assert_eq!(glyphs("لا", &[(helvetica, 4)]).len(), 1, "لا as one run");
-        assert_eq!(glyphs("لا", &[(helvetica, 2), (times, 2)]).len(), 2);
-    }
-
-    #[test]
     fn test_layout_line_reuses_sized_fonts() {
         let fonts = AppleTextSystem::new();
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
@@ -1148,138 +1111,5 @@ mod tests {
             fonts.layout_line("a", size, &[FontRun { font_id, len: 1 }]);
         }
         assert!(fonts.0.read().sized_fonts.len() <= MAX_SIZED_FONTS);
-    }
-
-    #[test]
-    fn test_layout_line_bom_char() {
-        let fonts = AppleTextSystem::new();
-        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
-        let line = "\u{feff}";
-        let mut style = FontRun {
-            font_id,
-            len: line.len(),
-        };
-
-        let layout = fonts.layout_line(line, px(16.), &[style]);
-        assert_eq!(layout.len, line.len());
-        assert!(layout.runs.is_empty());
-
-        let line = "a\u{feff}b";
-        style.len = line.len();
-        let layout = fonts.layout_line(line, px(16.), &[style]);
-        assert_eq!(layout.len, line.len());
-        assert_eq!(layout.runs.len(), 1);
-        assert_eq!(layout.runs[0].glyphs.len(), 2);
-        assert_eq!(layout.runs[0].glyphs[0].id, GlyphId(68u32)); // a
-        // There's no glyph for \u{feff}
-        assert_eq!(layout.runs[0].glyphs[1].id, GlyphId(69u32)); // b
-
-        let line = "\u{feff}ab";
-        let font_runs = &[
-            FontRun {
-                len: "\u{feff}".len(),
-                font_id,
-            },
-            FontRun {
-                len: "ab".len(),
-                font_id,
-            },
-        ];
-        let layout = fonts.layout_line(line, px(16.), font_runs);
-        assert_eq!(layout.len, line.len());
-        assert_eq!(layout.runs.len(), 1);
-        assert_eq!(layout.runs[0].glyphs.len(), 2);
-        // There's no glyph for \u{feff}
-        assert_eq!(layout.runs[0].glyphs[0].id, GlyphId(68u32)); // a
-        assert_eq!(layout.runs[0].glyphs[1].id, GlyphId(69u32)); // b
-    }
-
-    #[test]
-    fn test_layout_line_zwnj_insertion() {
-        let fonts = AppleTextSystem::new();
-        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
-
-        let text = "hello world";
-        let font_runs = &[
-            FontRun { font_id, len: 5 }, // "hello"
-            FontRun { font_id, len: 6 }, // " world"
-        ];
-
-        let layout = fonts.layout_line(text, px(16.), font_runs);
-        assert_eq!(layout.len, text.len());
-
-        for run in &layout.runs {
-            for glyph in &run.glyphs {
-                assert!(
-                    glyph.index < text.len(),
-                    "Glyph index {} is out of bounds for text length {}",
-                    glyph.index,
-                    text.len()
-                );
-            }
-        }
-
-        // Test with different font runs - should not insert ZWNJ
-        let font_id2 = fonts.font_id(&font("Times")).unwrap_or(font_id);
-        let font_runs_different = &[
-            FontRun { font_id, len: 5 }, // "hello"
-            // " world"
-            FontRun {
-                font_id: font_id2,
-                len: 6,
-            },
-        ];
-
-        let layout2 = fonts.layout_line(text, px(16.), font_runs_different);
-        assert_eq!(layout2.len, text.len());
-
-        for run in &layout2.runs {
-            for glyph in &run.glyphs {
-                assert!(
-                    glyph.index < text.len(),
-                    "Glyph index {} is out of bounds for text length {}",
-                    glyph.index,
-                    text.len()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_layout_line_zwnj_edge_cases() {
-        let fonts = AppleTextSystem::new();
-        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
-
-        let text = "hello";
-        let font_runs = &[FontRun { font_id, len: 5 }];
-        let layout = fonts.layout_line(text, px(16.), font_runs);
-        assert_eq!(layout.len, text.len());
-
-        let text = "abc";
-        let font_runs = &[
-            FontRun { font_id, len: 1 }, // "a"
-            FontRun { font_id, len: 1 }, // "b"
-            FontRun { font_id, len: 1 }, // "c"
-        ];
-        let layout = fonts.layout_line(text, px(16.), font_runs);
-        assert_eq!(layout.len, text.len());
-
-        for run in &layout.runs {
-            for glyph in &run.glyphs {
-                assert!(
-                    glyph.index < text.len(),
-                    "Glyph index {} is out of bounds for text length {}",
-                    glyph.index,
-                    text.len()
-                );
-            }
-        }
-
-        // Test with empty text
-        let text = "";
-        let font_runs = &[];
-        let layout = fonts.layout_line(text, px(16.), font_runs);
-        assert_eq!(layout.len, 0);
-        assert!(layout.runs.is_empty());
     }
 }

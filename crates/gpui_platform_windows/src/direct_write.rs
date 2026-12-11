@@ -678,6 +678,9 @@ impl DirectWriteState {
                     });
             let mut break_ligatures = true;
             for run in &font_runs[1..] {
+                if run.len == 0 {
+                    continue;
+                }
                 let font_info = &self.fonts[run.font_id.0];
                 let current_text = &text[utf8_offset..(utf8_offset + run.len)];
                 utf8_offset += run.len;
