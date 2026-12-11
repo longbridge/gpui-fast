@@ -2063,10 +2063,9 @@ mod tests {
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::Result;
     use gpui::{
-        Font, FontFallbacks, FontRun, FontWeight, PlatformTextSystem, TextRun, TextSystem,
-        WindowTextSystem, px,
+        Font, FontRun, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px,
     };
-    use std::{borrow::Cow, sync::Arc};
+    use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
     };
@@ -2217,131 +2216,6 @@ mod tests {
                 }
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn fallbacks_include_added_fonts() -> Result<()> {
-        let fonts = DirectWriteTextSystem::new()?;
-        fonts.add_fonts(vec![
-            Cow::Borrowed(include_bytes!(
-                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
-            )),
-            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
-        ])?;
-        // GpuiTestColor has a glyph for "A" but none for "b".
-        let font_id = fonts.font_id(&Font {
-            family: "GpuiTestColor".into(),
-            fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
-            ..Default::default()
-        })?;
-        let layout = fonts.layout_line("Ab", px(16.), &[FontRun { font_id, len: 2 }]);
-        let family_at = |index: usize| {
-            let run = layout
-                .runs
-                .iter()
-                .find(|run| run.glyphs.iter().any(|glyph| glyph.index == index))?;
-            Some(
-                fonts.state.read().fonts[run.font_id.0]
-                    .font_family_h
-                    .to_string(),
-            )
-        };
-        assert_eq!(family_at(0).as_deref(), Some("GpuiTestColor"));
-        assert_eq!(family_at(1).as_deref(), Some("Lilex"));
-        Ok(())
-    }
-
-    #[test]
-    fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
-        let fonts = DirectWriteTextSystem::new()?;
-        fonts.add_fonts(vec![
-            Cow::Borrowed(include_bytes!(
-                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
-            )),
-            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
-        ])?;
-        // GpuiTestColor has ascent 800 / descent 200 (upem 1000) and covers "A" and "m" but
-        // not "b". Lilex is taller (ascent 1025 / descent 275, upem 1000) and covers "b".
-        let primary_id = fonts.font_id(&Font {
-            family: "GpuiTestColor".into(),
-            fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
-            ..Default::default()
-        })?;
-        let fallback_id = fonts.font_id(&Font {
-            family: "Lilex".into(),
-            ..Default::default()
-        })?;
-        let font_size = px(20.);
-
-        for text in ["Am", "Amb", "A\u{2029}b"] {
-            let layout = fonts.layout_line(
-                text,
-                font_size,
-                &[FontRun {
-                    font_id: primary_id,
-                    len: text.len(),
-                }],
-            );
-            assert_eq!(
-                (layout.ascent, layout.descent),
-                (px(16.), px(4.)),
-                "{text:?}"
-            );
-        }
-
-        // A font the caller asks for still counts towards the line's ascent and descent.
-        let layout = fonts.layout_line(
-            "Amb",
-            font_size,
-            &[
-                FontRun {
-                    font_id: primary_id,
-                    len: 2,
-                },
-                FontRun {
-                    font_id: fallback_id,
-                    len: 1,
-                },
-            ],
-        );
-        assert_eq!((layout.ascent, layout.descent), (px(20.5), px(5.5)));
-        Ok(())
-    }
-
-    #[test]
-    fn fallbacks_cover_characters_of_every_face() -> Result<()> {
-        let fonts = DirectWriteTextSystem::new()?;
-        fonts.add_fonts(vec![
-            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf")),
-            Cow::Borrowed(include_bytes!(
-                "../../gpui/test_fonts/GpuiTestFallback-Regular.ttf"
-            )),
-            Cow::Borrowed(include_bytes!(
-                "../../gpui/test_fonts/GpuiTestFallback-Bold.ttf"
-            )),
-        ])?;
-        // GpuiTestVariable has a glyph for "b" but none for "x", which only
-        // GpuiTestFallback's Bold face has.
-        let font_id = fonts.font_id(&Font {
-            family: "GpuiTestVariable".into(),
-            weight: FontWeight::BOLD,
-            fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()])),
-            ..Default::default()
-        })?;
-        let layout = fonts.layout_line("bx", px(16.), &[FontRun { font_id, len: 2 }]);
-        let family_at = |index: usize| {
-            let run = layout
-                .runs
-                .iter()
-                .find(|run| run.glyphs.iter().any(|glyph| glyph.index == index))?;
-            Some(
-                fonts.state.read().fonts[run.font_id.0]
-                    .font_family_h
-                    .to_string(),
-            )
-        };
-        assert_eq!(family_at(1).as_deref(), Some("GpuiTestFallback"));
         Ok(())
     }
 

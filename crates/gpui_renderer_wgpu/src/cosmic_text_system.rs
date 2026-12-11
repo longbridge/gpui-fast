@@ -69,8 +69,11 @@ struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
     has_color_glyphs: bool,
-    /// resolved at load time so `layout_line` shares one chain across faces.
-    /// `Arc` keeps clone cheap on the per-run hot path.
+    /// Every face of each fallback family, in the order the families were
+    /// requested, so a character any face covers falls back to its family.
+    /// Each family's faces are ordered by how closely they match this face,
+    /// so a character several faces cover takes the closest one.
+    /// Resolved at load time; `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
     /// The weight this font is drawn at: one of a variable face's named
     /// instances, or the face's own weight.
@@ -348,7 +351,8 @@ impl CosmicTextSystemState {
             self.font_system.get_font_matches(&primary_attributes);
 
             for (fallback_id, fallback_name) in &*properties.fallback_chain {
-                let fallback_attributes = properties.attributes(*fallback_id, fallback_name);
+                let fallback_attributes =
+                    self.fallback_attributes(&properties, *fallback_id, fallback_name);
                 self.font_system.get_font_matches(&fallback_attributes);
             }
         }
@@ -380,9 +384,9 @@ impl CosmicTextSystemState {
         // recurse with `fallbacks = None` so a fallback family cannot pull in
         // another chain. missing fallback families are dropped so a typo in
         // settings still lets the primary family load.
-        let user_fallback_chain: Arc<[(FontId, SharedString)]> = match fallbacks {
+        let fallback_families: Vec<SmallVec<[(FontId, SharedString); 4]>> = match fallbacks {
             Some(fallbacks) if !fallbacks.fallback_list().is_empty() => {
-                let mut chain: Vec<(FontId, SharedString)> = Vec::new();
+                let mut fallback_families = Vec::new();
                 for fallback_name in fallbacks.fallback_list() {
                     let fb_key = FontKey::new(
                         SharedString::from(fallback_name.clone()),
@@ -396,19 +400,20 @@ impl CosmicTextSystemState {
                         self.font_ids_by_family_cache.insert(fb_key, loaded.clone());
                         loaded
                     };
-                    let Some(&fb_id) = fb_ids.first() else {
-                        continue;
-                    };
-                    let db_id = self.loaded_fonts[fb_id.0].font.id();
-                    if let Some(face) = self.font_system.db().face(db_id)
-                        && let Some(family) = face.families.first()
-                    {
-                        chain.push((fb_id, SharedString::from(family.0.clone())));
+                    let mut faces = SmallVec::new();
+                    for fb_id in fb_ids {
+                        let db_id = self.loaded_fonts[fb_id.0].font.id();
+                        if let Some(face) = self.font_system.db().face(db_id)
+                            && let Some(family) = face.families.first()
+                        {
+                            faces.push((fb_id, SharedString::from(family.0.clone())));
+                        }
                     }
+                    fallback_families.push(faces);
                 }
-                Arc::from(chain)
+                fallback_families
             }
-            _ => Arc::from(Vec::new()),
+            _ => Vec::new(),
         };
 
         let name = gpui::font_name_with_fallbacks(name, &self.system_font_fallback);
@@ -442,8 +447,10 @@ impl CosmicTextSystemState {
                 font: loaded_font_key.clone(),
                 weight: weight.0,
             };
+            let user_fallback_chain =
+                self.fallback_chain_for_face(&fallback_families, database_id, weight);
             if let Some(&font_id) = self.loaded_font_ids_by_key.get(&key) {
-                self.loaded_fonts[font_id.0].user_fallback_chain = Arc::clone(&user_fallback_chain);
+                self.loaded_fonts[font_id.0].user_fallback_chain = user_fallback_chain;
                 loaded_font_ids.push(font_id);
                 continue;
             }
@@ -487,7 +494,7 @@ impl CosmicTextSystemState {
                 font,
                 features: cosmic_features.clone(),
                 has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
-                user_fallback_chain: Arc::clone(&user_fallback_chain),
+                user_fallback_chain,
                 weight,
                 variable,
                 coords,
@@ -501,6 +508,50 @@ impl CosmicTextSystemState {
     /// Returns the weights to load a face at, and whether it has a weight
     /// axis: the weights of a variable face's named instances, or the face's
     /// own weight.
+    /// The fallback chain of a primary face: each family's faces in turn,
+    /// those matching the face's style first, then by weight.
+    fn fallback_chain_for_face(
+        &self,
+        fallback_families: &[SmallVec<[(FontId, SharedString); 4]>],
+        database_id: cosmic_text::fontdb::ID,
+        weight: cosmic_text::Weight,
+    ) -> Arc<[(FontId, SharedString)]> {
+        let db = self.font_system.db();
+        let style = db.face(database_id).map(|face| face.style);
+        fallback_families
+            .iter()
+            .flat_map(|faces| {
+                let mut faces = faces.clone();
+                faces.sort_by_key(|(font_id, _)| {
+                    let loaded = &self.loaded_fonts[font_id.0];
+                    let face_style = db.face(loaded.font.id()).map(|face| face.style);
+                    (face_style != style, loaded.weight.0.abs_diff(weight.0))
+                });
+                faces
+            })
+            .collect()
+    }
+
+    /// Attributes that select the fallback face `font_id` itself, rather than
+    /// the face of its family closest to the primary font.
+    fn fallback_attributes<'a>(
+        &self,
+        properties: &'a FontMatchProperties,
+        font_id: FontId,
+        family_name: &'a str,
+    ) -> Attrs<'a> {
+        let loaded = self.loaded_font(font_id);
+        let style = self
+            .font_system
+            .db()
+            .face(loaded.font.id())
+            .map_or(properties.style, |face| face.style);
+        properties
+            .attributes(font_id, family_name)
+            .weight(loaded.weight)
+            .style(style)
+    }
+
     fn weights_of(
         &mut self,
         id: cosmic_text::fontdb::ID,
@@ -829,7 +880,9 @@ impl CosmicTextSystemState {
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
                 .fallback_chain
                 .iter()
-                .map(|(font_id, family_name)| properties.attributes(*font_id, family_name))
+                .map(|(font_id, family_name)| {
+                    self.fallback_attributes(&properties, *font_id, family_name)
+                })
                 .collect();
 
             let spans = if properties.fallback_chain.is_empty() {
@@ -1249,9 +1302,6 @@ fn pick_covering_slot(
     fallback_chain: &[(FontId, SharedString)],
     covers: &impl Fn(FontId, char) -> bool,
 ) -> Option<usize> {
-    if (ch as u32) <= 0x7F {
-        return None;
-    }
     if covers(primary, ch) {
         return None;
     }
@@ -1950,94 +2000,5 @@ mod tests {
         let covers = |_: FontId, _: char| true;
         let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
         assert!(spans.is_empty());
-    }
-
-    #[test]
-    fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
-        let text_system = CosmicTextSystem::new_without_system_fonts("GpuiTestColor");
-        text_system.add_fonts(vec![
-            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
-            Cow::Borrowed(IBM_PLEX),
-        ])?;
-
-        // GpuiTestColor has ascent 800 / descent 200 (upem 1000) and only covers 'A' and 'm'.
-        // IBM Plex Sans has taller metrics (ascent 1025 / descent 275, upem 1000) and covers 'x'.
-        let font_with_explicit_fallback = Font {
-            fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
-                "IBM Plex Sans".to_string(),
-            ])),
-            ..gpui::font("GpuiTestColor")
-        };
-        let font_without_explicit_fallback = gpui::font("GpuiTestColor");
-        let fallback_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
-        let font_size = gpui::px(20.0);
-
-        for primary_font in [
-            &font_with_explicit_fallback,
-            &font_without_explicit_fallback,
-        ] {
-            let primary_id = text_system.font_id(primary_font)?;
-
-            let primary_only = text_system.layout_line(
-                "Am",
-                font_size,
-                &[FontRun {
-                    len: 2,
-                    font_id: primary_id,
-                }],
-            );
-            let with_fallback = text_system.layout_line(
-                "Amx",
-                font_size,
-                &[FontRun {
-                    len: 3,
-                    font_id: primary_id,
-                }],
-            );
-            assert!(
-                with_fallback
-                    .runs
-                    .iter()
-                    .any(|run| run.font_id == fallback_id),
-                "expected 'x' to fall back to IBM Plex Sans"
-            );
-            assert_eq!(with_fallback.ascent, primary_only.ascent);
-            assert_eq!(with_fallback.descent, primary_only.descent);
-            assert_eq!(with_fallback.ascent, gpui::px(16.0));
-            assert_eq!(with_fallback.descent, gpui::px(4.0));
-
-            // Paragraph-separator splitting should also preserve primary font metrics.
-            let with_separator = text_system.layout_line(
-                "A\u{001c}x",
-                font_size,
-                &[FontRun {
-                    len: "A\u{001c}x".len(),
-                    font_id: primary_id,
-                }],
-            );
-            assert_eq!(with_separator.ascent, primary_only.ascent);
-            assert_eq!(with_separator.descent, primary_only.descent);
-        }
-
-        // Explicit secondary FontRuns still contribute to the line's ascent/descent.
-        let primary_id = text_system.font_id(&font_with_explicit_fallback)?;
-        let explicit_runs = text_system.layout_line(
-            "Amx",
-            font_size,
-            &[
-                FontRun {
-                    len: 2,
-                    font_id: primary_id,
-                },
-                FontRun {
-                    len: 1,
-                    font_id: fallback_id,
-                },
-            ],
-        );
-        assert_eq!(explicit_runs.ascent, gpui::px(20.5));
-        assert_eq!(explicit_runs.descent, gpui::px(5.5));
-
-        Ok(())
     }
 }

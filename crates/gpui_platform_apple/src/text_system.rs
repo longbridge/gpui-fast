@@ -54,18 +54,19 @@ use {
     std::sync::OnceLock,
 };
 
-use crate::open_type::apply_features_and_fallbacks;
+use crate::open_type::{AddedFace, apply_features_and_fallbacks};
 
 #[allow(non_upper_case_globals)]
 const kCGImageAlphaOnly: u32 = 7;
 
 /// Loads each font in `bytes` as its own handle: the named instances of a
 /// variable font (Regular, Bold, ...), the fonts of a collection, or the one
-/// font of any other font file.
+/// font of any other font file. Each handle comes with the face's descriptor,
+/// which Core Text needs to fall back to the face.
 ///
 /// Loading the data as a single font would offer only a variable font's
 /// default instance and a collection's first font.
-fn fonts_in_data(bytes: Cow<'static, [u8]>) -> Result<Vec<Handle>> {
+fn fonts_in_data(bytes: Cow<'static, [u8]>) -> Result<Vec<(Handle, AddedFace)>> {
     unsafe extern "C" {
         fn CTFontManagerCreateFontDescriptorsFromData(
             data: core_foundation::data::CFDataRef,
@@ -87,11 +88,13 @@ fn fonts_in_data(bytes: Cow<'static, [u8]>) -> Result<Vec<Handle>> {
     Ok(descriptors
         .iter()
         .map(|descriptor| {
-            let font = core_text::font::new_from_descriptor(&descriptor, 16.0);
-            // SAFETY: `font` is a valid Core Text font that keeps its own
+            let native_font = core_text::font::new_from_descriptor(&descriptor, 16.0);
+            let added_face = AddedFace::new(CTFontDescriptor::clone(&descriptor), &native_font);
+            // SAFETY: `native_font` is a valid Core Text font that keeps its own
             // reference to the font data.
-            let font = unsafe { font_kit::loaders::core_text::Font::from_native_font(&font) };
-            Handle::from_native(&font)
+            let font =
+                unsafe { font_kit::loaders::core_text::Font::from_native_font(&native_font) };
+            (Handle::from_native(&font), added_face)
         })
         .collect())
 }
@@ -115,6 +118,7 @@ unsafe impl Sync for TabParagraphStyle {}
 
 struct AppleTextSystemState {
     memory_source: MemSource,
+    added_faces: Vec<AddedFace>,
     system_source: SystemSource,
     fonts: Vec<FontKitFont>,
     font_selections: FxHashMap<Font, FontId>,
@@ -135,6 +139,7 @@ impl AppleTextSystem {
     pub fn new() -> Self {
         Self(RwLock::new(AppleTextSystemState {
             memory_source: MemSource::empty(),
+            added_faces: Vec::new(),
             system_source: SystemSource::new(),
             fonts: Vec::new(),
             font_selections: FxHashMap::default(),
@@ -317,7 +322,10 @@ impl AppleTextSystemState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         let mut handles = Vec::new();
         for bytes in fonts {
-            handles.extend(fonts_in_data(bytes)?);
+            for (handle, added_face) in fonts_in_data(bytes)? {
+                handles.push(handle);
+                self.added_faces.push(added_face);
+            }
         }
         self.memory_source.add_fonts(handles.into_iter())?;
         Ok(())
@@ -340,7 +348,7 @@ impl AppleTextSystemState {
         for font in family.fonts() {
             let mut font = font.load()?;
 
-            apply_features_and_fallbacks(&mut font, features, fallbacks)?;
+            apply_features_and_fallbacks(&mut font, features, fallbacks, &self.added_faces)?;
             // This block contains a precautionary fix to guard against loading fonts
             // that might cause panics due to `.unwrap()`s up the chain.
             {
