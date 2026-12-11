@@ -530,9 +530,7 @@ mod tests {
 
     #[test]
     fn test_remove_clears_stale_keys_from_tiles_by_key() {
-        let Some(atlas) = create_atlas() else {
-            return;
-        };
+        let atlas = create_atlas();
 
         let small = Size {
             width: DevicePixels(64),
@@ -571,9 +569,7 @@ mod tests {
 
     #[test]
     fn test_metal_texture_is_none_after_last_tile_removed() {
-        let Some(atlas) = create_atlas() else {
-            return;
-        };
+        let atlas = create_atlas();
 
         let key = make_image_key(1, 0);
         let tile = insert_tile(
@@ -594,9 +590,7 @@ mod tests {
 
     #[test]
     fn test_remove_deallocates_tile_space_for_reuse() {
-        let Some(atlas) = create_atlas() else {
-            return;
-        };
+        let atlas = create_atlas();
 
         let small = Size {
             width: DevicePixels(64),
@@ -625,18 +619,14 @@ mod tests {
 
     #[test]
     fn test_remove_nonexistent_key_is_noop() {
-        let Some(atlas) = create_atlas() else {
-            return;
-        };
+        let atlas = create_atlas();
         let key = make_image_key(999, 0);
         atlas.remove(&key);
     }
 
     #[test]
     fn test_invalid_upload_does_not_allocate() {
-        let Some(atlas) = create_atlas() else {
-            return;
-        };
+        let atlas = create_atlas();
         let mut state = atlas.state.lock();
         for (kind, short_bytes, short_error) in [
             (
@@ -682,9 +672,7 @@ mod tests {
 
     #[test]
     fn test_texture_upload_preserves_pixel_layout() -> Result<()> {
-        let Some(atlas) = create_atlas() else {
-            return Ok(());
-        };
+        let atlas = create_atlas();
         let mut state = atlas.state.lock();
         for (kind, bytes_per_pixel) in [
             (AtlasTextureKind::Monochrome, 1),
@@ -743,9 +731,7 @@ mod tests {
 
     #[test]
     fn test_oversized_tiles_use_dedicated_exact_size_textures() {
-        let Some(atlas) = create_atlas() else {
-            return;
-        };
+        let atlas = create_atlas();
 
         let wide = size(DevicePixels(1400), DevicePixels(300));
         let small = size(DevicePixels(32), DevicePixels(32));
@@ -774,9 +760,7 @@ mod tests {
 
     #[test]
     fn test_in_flight_packed_tile_deallocation_waits_for_frame_completion() {
-        let Some(atlas) = create_atlas().map(Arc::new) else {
-            return;
-        };
+        let atlas = create_shared_atlas();
 
         let small = size(DevicePixels(64), DevicePixels(64));
         let medium = size(DevicePixels(500), DevicePixels(500));
@@ -804,9 +788,7 @@ mod tests {
 
     #[test]
     fn test_cancelled_frame_does_not_retire_earlier_in_flight_frame() {
-        let Some(atlas) = create_atlas().map(Arc::new) else {
-            return;
-        };
+        let atlas = create_shared_atlas();
 
         let small = size(DevicePixels(64), DevicePixels(64));
         let medium = size(DevicePixels(500), DevicePixels(500));
@@ -836,9 +818,7 @@ mod tests {
 
     #[test]
     fn test_tiny_tile_churn_does_not_overlap_live_tile() {
-        let Some(atlas) = create_atlas() else {
-            return;
-        };
+        let atlas = create_atlas();
 
         let total = 65_535usize;
         let tiny = size(DevicePixels(1), DevicePixels(1));
@@ -899,9 +879,7 @@ mod tests {
 
     #[test]
     fn test_transient_and_small_keeper_cycles_do_not_fragment_pages() {
-        let Some(atlas) = create_atlas() else {
-            return;
-        };
+        let atlas = create_atlas();
 
         for (base_id, transient_side) in [(0usize, 1000i32), (100usize, 500i32)] {
             let transient_size = size(DevicePixels(transient_side), DevicePixels(transient_side));
@@ -927,11 +905,20 @@ mod tests {
         assert_eq!(live_polychrome_textures, 1);
     }
 
-    fn create_atlas() -> Option<MetalAtlas> {
-        let device = MTLCreateSystemDefaultDevice()?;
+    fn create_atlas() -> MetalAtlas {
+        let device = MTLCreateSystemDefaultDevice().expect("no Metal device available");
         let supports_shared_storage =
             cfg!(target_os = "ios") || device.supportsFamily(MTLGPUFamily::Apple1);
-        Some(MetalAtlas::new(device, supports_shared_storage))
+        MetalAtlas::new(device, supports_shared_storage)
+    }
+
+    /// An atlas behind an `Arc`, as [`MetalAtlas::begin_frame`] requires.
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "MetalAtlas::begin_frame requires Arc, not Send or Sync"
+    )]
+    fn create_shared_atlas() -> Arc<MetalAtlas> {
+        Arc::new(create_atlas())
     }
 
     fn make_image_key(image_id: usize, frame_index: usize) -> AtlasKey {

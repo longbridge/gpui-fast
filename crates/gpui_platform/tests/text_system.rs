@@ -1,0 +1,595 @@
+//! Text shaping behavior that every platform's text system must share.
+//!
+//! These tests run against [`gpui_platform::current_text_system`]: CoreText on macOS,
+//! DirectWrite on Windows and cosmic-text on Linux. They load only fonts bundled in the
+//! repository, because system fonts differ between machines.
+
+use anyhow::{Context as _, Result};
+use gpui::{
+    Font, FontFeatures, FontId, FontRun, FontWeight, GlyphId, LineLayout, Pixels,
+    PlatformTextSystem, RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem,
+    font, px,
+};
+use std::{borrow::Cow, sync::Arc};
+
+const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
+const IBM_PLEX: &[u8] =
+    include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
+
+/// Whether a text system applies an OpenType feature when the font doesn't mention it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeatureDefault {
+    /// Applied by default. Some text systems can't turn it off, so setting it to 0 isn't checked.
+    Required,
+    /// Applied by default and turned off by setting it to 0.
+    On,
+    /// Applied only when set to 1.
+    Off,
+}
+
+/// The features `GpuiTestFeatures` implements, each changing only the letter next to it. See
+/// `crates/gpui/test_fonts/make_test_features_font.py`.
+const OPENTYPE_FEATURES: &[(&str, char, FeatureDefault)] = &[
+    ("ccmp", 'a', FeatureDefault::Required),
+    ("locl", 'b', FeatureDefault::Required),
+    ("rlig", 'c', FeatureDefault::Required),
+    ("rvrn", 'd', FeatureDefault::Required),
+    ("calt", 'e', FeatureDefault::On),
+    ("clig", 'f', FeatureDefault::On),
+    ("liga", 'g', FeatureDefault::On),
+    ("rclt", 'h', FeatureDefault::Required),
+    ("dlig", 'i', FeatureDefault::Off),
+    ("smcp", 'j', FeatureDefault::Off),
+    ("ss01", 'k', FeatureDefault::Off),
+    ("salt", 'l', FeatureDefault::Off),
+    ("swsh", 'm', FeatureDefault::Off),
+    ("onum", 'n', FeatureDefault::Off),
+    ("zero", 'o', FeatureDefault::Off),
+    ("kern", 'p', FeatureDefault::Required),
+    ("mark", 'q', FeatureDefault::Required),
+    ("mkmk", 'r', FeatureDefault::Required),
+    ("curs", 's', FeatureDefault::Required),
+    ("dist", 't', FeatureDefault::Required),
+    ("abvm", 'u', FeatureDefault::Required),
+    ("blwm", 'v', FeatureDefault::Required),
+];
+
+/// Every character with Bidi_Class=B, which starts a new bidirectional paragraph.
+const PARAGRAPH_SEPARATORS: &[char] = &[
+    '\u{000a}', '\u{000d}', '\u{001c}', '\u{001d}', '\u{001e}', '\u{0085}', '\u{2029}',
+];
+
+#[test]
+fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(VARIABLE_FONT)])?;
+    let family = "GpuiTestVariable";
+    let regular = text_system.font_id(&font(family))?;
+    let bold = text_system.font_id(&Font {
+        weight: FontWeight::BOLD,
+        ..font(family)
+    })?;
+    assert_ne!(regular, bold);
+
+    let (regular_width, bold_width) = (
+        ink_width(&*text_system, regular, 'l')?,
+        ink_width(&*text_system, bold, 'l')?,
+    );
+    assert!(
+        bold_width > regular_width,
+        "bold stem {bold_width} should be wider than regular stem {regular_width}"
+    );
+
+    let layout = text_system.layout_line(
+        "thin bold",
+        px(16.),
+        &[
+            FontRun {
+                font_id: regular,
+                len: 5,
+            },
+            FontRun {
+                font_id: bold,
+                len: 4,
+            },
+        ],
+    );
+    let font_ids = layout
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|_| run.font_id))
+        .collect::<Vec<_>>();
+    assert_eq!(font_ids[..5], [regular; 5]);
+    assert_eq!(font_ids[5..], [bold; 4]);
+    Ok(())
+}
+
+#[test]
+fn combining_marks_are_positioned_over_their_base() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    let layout = layout_text(&*text_system, "v\u{0304}v")?;
+    let glyphs = layout
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter())
+        .collect::<Vec<_>>();
+    assert_eq!(glyphs.len(), 3);
+    let base = glyphs[0].position;
+    let mark = glyphs[1].position;
+    let next = glyphs[2].position;
+    assert!(mark.x > base.x);
+    assert!(
+        mark.x < next.x,
+        "combining mark positioned after its base: mark.x={:?}, next.x={:?}",
+        mark.x,
+        next.x
+    );
+    Ok(())
+}
+
+/// Mixed-direction text reaching the shaper through `shape_text`, which only splits lines on
+/// `\n`, once crashed cosmic-text.
+#[test]
+fn shape_text_with_mixed_direction_paragraphs() -> Result<()> {
+    let text_system = Arc::new(TextSystem::new(text_system_with_ibm_plex()?));
+    let window_text_system = WindowTextSystem::new(text_system);
+
+    let text: SharedString = "first line\n\u{05d0}\u{001c}A".into();
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("IBM Plex Sans"),
+        ..Default::default()
+    }];
+
+    let lines = window_text_system.shape_text(text, px(14.), &runs, None, None)?;
+
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1].len(), "\u{05d0}\u{001c}A".len());
+    assert!(lines[1].width() > Pixels::ZERO);
+    Ok(())
+}
+
+#[test]
+fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+
+    for separator in PARAGRAPH_SEPARATORS {
+        for text in [
+            format!("\u{05d0}{separator}A"),
+            format!("A{separator}\u{05d0}"),
+        ] {
+            let layout = layout_text(&*text_system, &text)?;
+
+            assert_eq!(layout.len, text.len(), "{text:?}");
+            assert!(layout.width > Pixels::ZERO, "{text:?}");
+            assert!(
+                layout.runs.iter().any(|run| !run.glyphs.is_empty()),
+                "{text:?}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn layout_line_with_separators_at_line_edges() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+
+    for text in [
+        "\u{001c}",
+        "\u{001c}\u{001c}",
+        "\u{001c}\u{05d0}",
+        "\u{05d0}\u{001c}",
+        "\u{05d0}\u{001c}\u{001c}A",
+        "\u{001c}\u{05d0}\u{001c}A\u{001c}",
+    ] {
+        let layout = layout_text(&*text_system, text)?;
+        assert_eq!(layout.len, text.len(), "{text:?}");
+    }
+
+    Ok(())
+}
+
+/// Glyph indices must stay absolute and positions ordered across paragraph boundaries, otherwise
+/// cursor placement and hit testing desync. Uses single-direction text so visual order matches
+/// logical order.
+#[test]
+fn layout_line_keeps_indices_and_positions_ordered_across_paragraphs() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    let text = "ab\u{001c}cd\u{2029}ef";
+    let layout = layout_text(&*text_system, text)?;
+
+    let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
+    assert!(!glyphs.is_empty());
+
+    for glyph in &glyphs {
+        assert!(glyph.index < text.len(), "{:?}", glyph.index);
+        assert!(text.is_char_boundary(glyph.index), "{:?}", glyph.index);
+    }
+    for pair in glyphs.windows(2) {
+        assert!(pair[0].index < pair[1].index);
+        assert!(pair[0].position.x <= pair[1].position.x);
+    }
+
+    // Every paragraph contributes width, so the whole line is wider than its leading paragraph
+    // alone.
+    assert!(layout.width > layout_text(&*text_system, "ab")?.width);
+    Ok(())
+}
+
+/// A font run boundary that does not line up with a paragraph boundary must still be laid out.
+#[test]
+fn layout_line_with_font_run_straddling_a_separator() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
+    let text = "ab\u{001c}\u{05d0}\u{05d1}";
+
+    // The run boundary falls inside the trailing right-to-left paragraph.
+    let runs = [
+        FontRun {
+            len: "ab\u{001c}\u{05d0}".len(),
+            font_id,
+        },
+        FontRun {
+            len: "\u{05d1}".len(),
+            font_id,
+        },
+    ];
+    let layout = text_system.layout_line(text, px(14.), &runs);
+
+    assert_eq!(layout.len, text.len());
+    assert!(layout.width > Pixels::ZERO);
+    Ok(())
+}
+
+/// A tab advances to the next multiple of four times the width of a space in the line's first font,
+/// and cursor movement and hit testing treat it as one character spanning that distance.
+#[test]
+fn tabs_advance_to_the_next_four_space_stop() -> Result<()> {
+    let platform_text_system = gpui_platform::current_text_system();
+    platform_text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX), Cow::Borrowed(LILEX)])?;
+    let text_system =
+        WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
+    for family in ["IBM Plex Sans", "Lilex"] {
+        let font = font(family);
+        for font_size in [px(12.), px(16.), px(24.)] {
+            let tab_interval = tab_interval(
+                &*platform_text_system,
+                platform_text_system.font_id(&font)?,
+                font_size,
+            );
+            for text in [
+                "\t",
+                "\t\t",
+                "\t\tab",
+                "a\tb",
+                "abcd\te",
+                "ab\t",
+                "ab\t\t",
+                "a\tb\tc",
+                "é\t𐐀\tz",
+                "a \tb  ",
+            ] {
+                for split_runs in [false, true] {
+                    let runs_for = |text: &str| {
+                        if split_runs {
+                            text.chars()
+                                .map(|character| TextRun {
+                                    len: character.len_utf8(),
+                                    font: font.clone(),
+                                    ..Default::default()
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            vec![TextRun {
+                                len: text.len(),
+                                font: font.clone(),
+                                ..Default::default()
+                            }]
+                        }
+                    };
+                    let shaped =
+                        text_system.shape_line(text.into(), font_size, &runs_for(text), None);
+                    let mut cursor = shaped.cursor();
+                    let mut expected_x = px(0.);
+                    // The text between two tabs, shaped on its own so kerning within it counts:
+                    // its start index, where it starts in the line, and its layout.
+                    let mut segment = None;
+                    for (index, character) in text.char_indices() {
+                        let end = index + character.len_utf8();
+                        let expected_end = if character == '\t' {
+                            segment = None;
+                            tab_interval * ((expected_x / tab_interval).floor() + 1.)
+                        } else {
+                            let (start, start_x, layout) = segment.get_or_insert_with(|| {
+                                let segment_end = text[index..]
+                                    .find('\t')
+                                    .map_or(text.len(), |offset| index + offset);
+                                let segment_text = &text[index..segment_end];
+                                let layout = text_system.shape_line(
+                                    segment_text.to_string().into(),
+                                    font_size,
+                                    &runs_for(segment_text),
+                                    None,
+                                );
+                                (index, expected_x, layout)
+                            });
+                            *start_x + layout.x_for_index(end - *start)
+                        };
+                        assert!(
+                            (shaped.x_for_index(index) - expected_x).abs() < px(0.01),
+                            "{family}, {font_size:?}, {text:?}, split runs: {split_runs}, \
+                             index {index}: expected x {expected_x:?}, got {:?}",
+                            shaped.x_for_index(index)
+                        );
+                        assert_eq!(
+                            shaped.index_for_x(expected_x + px(0.02)),
+                            Some(index),
+                            "{family}, {font_size:?}, {text:?}, index {index}"
+                        );
+                        let piece = cursor.take_until(end);
+                        assert_eq!(piece.text.as_ref(), character.to_string());
+                        assert!(
+                            (piece.width - (expected_end - expected_x)).abs() < px(0.01),
+                            "{family}, {font_size:?}, {text:?}, index {index}: \
+                             expected width {:?}, got {:?}",
+                            expected_end - expected_x,
+                            piece.width
+                        );
+                        expected_x = expected_end;
+                    }
+                    assert!(
+                        (shaped.width - expected_x).abs() < px(0.01),
+                        "{family}, {font_size:?}, {text:?}: expected width {expected_x:?}, \
+                         got {:?}",
+                        shaped.width
+                    );
+                    assert_eq!(shaped.x_for_index(text.len()), shaped.width);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The tab interval comes from the line's first font, even for tabs in runs of another font,
+/// and line and paragraph separators between tabs take no space.
+///
+/// cosmic-text, used on Linux and the web, measures each tab against the space of the tab's own
+/// font instead, so this holds only for CoreText and DirectWrite.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn tab_stops_use_the_initial_font() -> Result<()> {
+    let platform_text_system = gpui_platform::current_text_system();
+    platform_text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX), Cow::Borrowed(LILEX)])?;
+    let text_system =
+        WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
+    for (initial_family, other_family) in [("Lilex", "IBM Plex Sans"), ("IBM Plex Sans", "Lilex")] {
+        let initial_font = font(initial_family);
+        let other_font = font(other_family);
+        for font_size in [px(12.), px(24.)] {
+            let tab_interval = tab_interval(
+                &*platform_text_system,
+                platform_text_system.font_id(&initial_font)?,
+                font_size,
+            );
+            let letter_width = text_system
+                .shape_line(
+                    "b".into(),
+                    font_size,
+                    &[TextRun {
+                        len: 1,
+                        font: other_font.clone(),
+                        ..Default::default()
+                    }],
+                    None,
+                )
+                .width;
+            for text in ["\t\tb\t", "\t\u{2028}\tb\t", "\t\u{2029}\tb\t"] {
+                let shaped = text_system.shape_line(
+                    text.into(),
+                    font_size,
+                    &[
+                        TextRun {
+                            len: 1,
+                            font: initial_font.clone(),
+                            ..Default::default()
+                        },
+                        TextRun {
+                            len: text.len() - 1,
+                            font: other_font.clone(),
+                            ..Default::default()
+                        },
+                    ],
+                    None,
+                );
+                let second_tab = text.len() - 3;
+                let context =
+                    format!("{initial_family} then {other_family}, {font_size:?}, {text:?}");
+                assert!(
+                    (shaped.x_for_index(second_tab) - tab_interval).abs() < px(0.01),
+                    "{context}: second tab starts at {:?}, expected {tab_interval:?}",
+                    shaped.x_for_index(second_tab)
+                );
+                assert!(
+                    (shaped.x_for_index(second_tab + 1) - tab_interval * 2.).abs() < px(0.01),
+                    "{context}: 'b' starts at {:?}, expected {:?}",
+                    shaped.x_for_index(second_tab + 1),
+                    tab_interval * 2.
+                );
+                assert!(
+                    (shaped.x_for_index(second_tab + 2) - (tab_interval * 2. + letter_width)).abs()
+                        < px(0.01),
+                    "{context}: last tab starts at {:?}, expected {:?}",
+                    shaped.x_for_index(second_tab + 2),
+                    tab_interval * 2. + letter_width
+                );
+                assert!(
+                    (shaped.width - tab_interval * 3.).abs() < px(0.01),
+                    "{context}: width {:?}, expected {:?}",
+                    shaped.width,
+                    tab_interval * 3.
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Features that apply by default apply unless turned off, and the others apply only when turned
+/// on. Reports every feature that disagrees, so one run shows a backend's whole feature set.
+#[test]
+fn opentype_features_apply_by_default_or_on_request() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(FEATURES_FONT)])?;
+    let family = "GpuiTestFeatures";
+    let plain_font_id = text_system.font_id(&font(family))?;
+    let font_size = px(16.);
+
+    let mut mismatches = Vec::new();
+    for &(tag, letter, default) in OPENTYPE_FEATURES {
+        let text = letter.to_string();
+        let unchanged = unchanged_letter(&*text_system, plain_font_id, letter, font_size)?;
+        let applies = |value: Option<u32>| -> Result<bool> {
+            let font_id = match value {
+                Some(value) => text_system.font_id(&Font {
+                    features: FontFeatures(Arc::new(vec![(tag.to_string(), value)])),
+                    ..font(family)
+                })?,
+                None => plain_font_id,
+            };
+            let shaped = shaped_letter(&*text_system, font_id, &text, font_size)?;
+            Ok(shaped.differs_from(&unchanged))
+        };
+        let by_default = ("by default", None, default != FeatureDefault::Off);
+        let set_to_0 = ("set to 0", Some(0), false);
+        let set_to_1 = ("set to 1", Some(1), true);
+        let checks = match default {
+            FeatureDefault::Required => vec![by_default, set_to_1],
+            FeatureDefault::On | FeatureDefault::Off => vec![by_default, set_to_0, set_to_1],
+        };
+        for (setting, value, expected) in checks {
+            let applied = applies(value)?;
+            if applied != expected {
+                let outcome = if applied { "applied" } else { "not applied" };
+                mismatches.push(format!("{tag} {setting}: {outcome}"));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "features that disagree with HarfBuzz's defaults:\n{}",
+        mismatches.join("\n")
+    );
+    Ok(())
+}
+
+/// A shaped letter's glyph and advance, to tell whether a feature changed it.
+#[derive(Debug)]
+struct ShapedLetter {
+    glyph_id: GlyphId,
+    width: Pixels,
+}
+
+impl ShapedLetter {
+    fn differs_from(&self, other: &ShapedLetter) -> bool {
+        let ShapedLetter { glyph_id, width } = self;
+        *glyph_id != other.glyph_id || (*width - other.width).abs() > px(0.01)
+    }
+}
+
+fn shaped_letter(
+    text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+    text: &str,
+    font_size: Pixels,
+) -> Result<ShapedLetter> {
+    let layout = text_system.layout_line(
+        text,
+        font_size,
+        &[FontRun {
+            font_id,
+            len: text.len(),
+        }],
+    );
+    let glyph = layout
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .next()
+        .context("no glyph")?;
+    Ok(ShapedLetter {
+        glyph_id: glyph.id,
+        width: layout.width,
+    })
+}
+
+/// The letter's own glyph at its own advance, as no feature changes it.
+fn unchanged_letter(
+    text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+    letter: char,
+    font_size: Pixels,
+) -> Result<ShapedLetter> {
+    let glyph_id = text_system
+        .glyph_for_char(font_id, letter)
+        .with_context(|| format!("no glyph for {letter:?}"))?;
+    let advance = text_system.advance(font_id, glyph_id)?.width;
+    let units_per_em = text_system.font_metrics(font_id).units_per_em;
+    Ok(ShapedLetter {
+        glyph_id,
+        width: font_size * (advance / units_per_em as f32),
+    })
+}
+
+/// Four times the width of a laid-out space in `font_id` at `font_size`, so a tab lines up with
+/// four typed spaces even where the platform adjusts spacing, as CoreText does with tracking.
+fn tab_interval(
+    text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+    font_size: Pixels,
+) -> Pixels {
+    let space = text_system.layout_line(" ", font_size, &[FontRun { font_id, len: 1 }]);
+    space.width * 4.
+}
+
+fn text_system_with_ibm_plex() -> Result<Arc<dyn PlatformTextSystem>> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+    Ok(text_system)
+}
+
+/// Lays `text` out in a single IBM Plex Sans run at 14px.
+fn layout_text(text_system: &dyn PlatformTextSystem, text: &str) -> Result<LineLayout> {
+    let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
+    let runs = [FontRun {
+        len: text.len(),
+        font_id,
+    }];
+    Ok(text_system.layout_line(text, px(14.), &runs))
+}
+
+/// The width of the ink `character` draws at 64px.
+fn ink_width(
+    text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+    character: char,
+) -> Result<i32> {
+    let glyph_id = text_system
+        .glyph_for_char(font_id, character)
+        .with_context(|| format!("no glyph for {character:?}"))?;
+    let bounds = text_system.glyph_raster_bounds(&RenderGlyphParams {
+        font_id,
+        glyph_id,
+        font_size: px(64.),
+        subpixel_variant: Default::default(),
+        scale_factor: 1.,
+        is_emoji: false,
+        subpixel_rendering: false,
+        dilation: 0,
+    })?;
+    Ok(bounds.size.width.0)
+}

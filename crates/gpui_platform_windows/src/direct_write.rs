@@ -1889,43 +1889,30 @@ fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<F
     })
 }
 
+/// Features that apply unless a font's features turn them off.
+///
+/// A layout given an `IDWriteTypography` applies only the features it lists, besides the ones
+/// DirectWrite always applies, so these are listed explicitly. They match the features CoreText
+/// and HarfBuzz apply to every script; DirectWrite applies `curs`, `abvm` and `blwm` only to some
+/// scripts on its own.
+const DEFAULT_FEATURES: [&str; 7] = ["liga", "clig", "calt", "kern", "curs", "abvm", "blwm"];
+
 // https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ne-dwrite-dwrite_font_feature_tag
 fn apply_font_features(
     direct_write_features: &IDWriteTypography,
     features: &FontFeatures,
 ) -> Result<()> {
     let tag_values = features.tag_value_list();
-
-    // All of these features are enabled by default by DirectWrite.
-    // If you want to (and can) peek into the source of DirectWrite
-    let mut feature_liga = make_direct_write_feature("liga", 1);
-    let mut feature_clig = make_direct_write_feature("clig", 1);
-    let mut feature_calt = make_direct_write_feature("calt", 1);
-
-    for (tag, value) in tag_values {
-        if tag.as_str() == "liga" && *value == 0 {
-            feature_liga.parameter = 0;
-            continue;
-        }
-        if tag.as_str() == "clig" && *value == 0 {
-            feature_clig.parameter = 0;
-            continue;
-        }
-        if tag.as_str() == "calt" && *value == 0 {
-            feature_calt.parameter = 0;
-            continue;
-        }
-
+    let defaults = DEFAULT_FEATURES
+        .into_iter()
+        .filter(|default| !tag_values.iter().any(|(tag, _)| tag == default))
+        .map(|default| (default, 1));
+    let requested = tag_values.iter().map(|(tag, value)| (tag.as_str(), *value));
+    for (tag, value) in requested.chain(defaults) {
         unsafe {
-            direct_write_features.AddFontFeature(make_direct_write_feature(tag, *value))?;
+            direct_write_features.AddFontFeature(make_direct_write_feature(tag, value))?;
         }
     }
-    unsafe {
-        direct_write_features.AddFontFeature(feature_liga)?;
-        direct_write_features.AddFontFeature(feature_clig)?;
-        direct_write_features.AddFontFeature(feature_calt)?;
-    }
-
     Ok(())
 }
 
@@ -2120,216 +2107,6 @@ mod tests {
                     if text == "\t" {
                         assert_eq!(Some(layout.width), interval);
                     }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn tabs_preserve_native_advances_and_cursor() -> Result<()> {
-        let platform_text_system = Arc::new(DirectWriteTextSystem::new()?);
-        let text_system =
-            WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
-        for family in ["Consolas", "Segoe UI"] {
-            let font = Font {
-                family: family.into(),
-                ..Default::default()
-            };
-            let font_id = platform_text_system.font_id(&font)?;
-            for font_size in [px(12.0), px(16.0)] {
-                let format = {
-                    let state = platform_text_system.state.read();
-                    let font = &state.fonts[font_id.0];
-                    unsafe {
-                        platform_text_system.components.factory.CreateTextFormat(
-                            &font.font_family_h,
-                            &font.font_collection,
-                            font.font_face.GetWeight(),
-                            font.font_face.GetStyle(),
-                            DWRITE_FONT_STRETCH_NORMAL,
-                            font_size.as_f32(),
-                            &platform_text_system.components.locale,
-                        )?
-                    }
-                };
-                let tab_interval = text_system
-                    .shape_line(
-                        "    ".into(),
-                        font_size,
-                        &[TextRun {
-                            len: 4,
-                            font: font.clone(),
-                            ..Default::default()
-                        }],
-                        None,
-                    )
-                    .width;
-                unsafe {
-                    format.SetIncrementalTabStop(tab_interval.as_f32())?;
-                }
-                for text in [
-                    "ab",
-                    "\t",
-                    "\t\t",
-                    "\t\tab",
-                    "a\tb",
-                    "abcd\te",
-                    "ab\t",
-                    "ab\t\t",
-                    "a\tb\tc",
-                    "é\t𐐀\tz",
-                    "a \tb  ",
-                ] {
-                    let mut native_metrics = DWRITE_TEXT_METRICS::default();
-                    unsafe {
-                        let layout = platform_text_system.components.factory.CreateTextLayout(
-                            &text.encode_utf16().collect::<Vec<_>>(),
-                            &format,
-                            f32::INFINITY,
-                            f32::INFINITY,
-                        )?;
-                        layout.GetMetrics(&mut native_metrics)?;
-                    }
-                    for split_runs in [false, true] {
-                        let runs = if split_runs {
-                            text.chars()
-                                .map(|character| TextRun {
-                                    len: character.len_utf8(),
-                                    font: font.clone(),
-                                    ..Default::default()
-                                })
-                                .collect::<Vec<_>>()
-                        } else {
-                            vec![TextRun {
-                                len: text.len(),
-                                font: font.clone(),
-                                ..Default::default()
-                            }]
-                        };
-                        let shaped = text_system.shape_line(text.into(), font_size, &runs, None);
-                        let mut cursor = shaped.cursor();
-                        let mut expected_x = px(0.0);
-                        for (index, character) in text.char_indices() {
-                            let end = index + character.len_utf8();
-                            let expected_end = if character == '\t' {
-                                tab_interval * ((expected_x / tab_interval).floor() + 1.0)
-                            } else {
-                                let character_run = TextRun {
-                                    len: character.len_utf8(),
-                                    font: font.clone(),
-                                    ..Default::default()
-                                };
-                                expected_x
-                                    + text_system
-                                        .shape_line(
-                                            character.to_string().into(),
-                                            font_size,
-                                            &[character_run],
-                                            None,
-                                        )
-                                        .width
-                            };
-                            assert!(
-                                (shaped.x_for_index(index) - expected_x).abs() < px(0.001),
-                                "{family}, {font_size:?}, {text:?}, {split_runs}, index={index}: \
-                                 expected {expected_x:?}, got {:?}",
-                                shaped.x_for_index(index)
-                            );
-                            assert_eq!(
-                                shaped.index_for_x(expected_x + px(0.01)),
-                                Some(index),
-                                "{family}, {text:?}, index={index}"
-                            );
-                            let piece = cursor.take_until(end);
-                            assert_eq!(piece.text.as_ref(), character.to_string());
-                            assert!(
-                                (piece.width - (expected_end - expected_x)).abs() < px(0.001),
-                                "{family}, {text:?}, index={index}"
-                            );
-                            expected_x = expected_end;
-                        }
-                        assert!((shaped.width - expected_x).abs() < px(0.001));
-                        assert!(
-                            (shaped.width - px(native_metrics.widthIncludingTrailingWhitespace))
-                                .abs()
-                                < px(0.001)
-                        );
-                        assert_eq!(shaped.x_for_index(text.len()), shaped.width);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn tab_stops_use_the_initial_font() -> Result<()> {
-        let platform_text_system = Arc::new(DirectWriteTextSystem::new()?);
-        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system)));
-        for (initial_family, other_family) in [("Consolas", "Segoe UI"), ("Segoe UI", "Consolas")] {
-            let initial_font = Font {
-                family: initial_family.into(),
-                ..Default::default()
-            };
-            let other_font = Font {
-                family: other_family.into(),
-                ..Default::default()
-            };
-            for font_size in [px(12.0), px(24.0)] {
-                let tab_interval = text_system
-                    .shape_line(
-                        "    ".into(),
-                        font_size,
-                        &[TextRun {
-                            len: 4,
-                            font: initial_font.clone(),
-                            ..Default::default()
-                        }],
-                        None,
-                    )
-                    .width;
-                let letter_width = text_system
-                    .shape_line(
-                        "b".into(),
-                        font_size,
-                        &[TextRun {
-                            len: 1,
-                            font: other_font.clone(),
-                            ..Default::default()
-                        }],
-                        None,
-                    )
-                    .width;
-                for text in ["\t\tb\t", "\t\u{2028}\tb\t", "\t\u{2029}\tb\t"] {
-                    let shaped = text_system.shape_line(
-                        text.into(),
-                        font_size,
-                        &[
-                            TextRun {
-                                len: 1,
-                                font: initial_font.clone(),
-                                ..Default::default()
-                            },
-                            TextRun {
-                                len: text.len() - 1,
-                                font: other_font.clone(),
-                                ..Default::default()
-                            },
-                        ],
-                        None,
-                    );
-                    let second_tab = text.len() - 3;
-                    assert!((shaped.x_for_index(second_tab) - tab_interval).abs() < px(0.001));
-                    assert!(
-                        (shaped.x_for_index(second_tab + 1) - tab_interval * 2.0).abs() < px(0.001)
-                    );
-                    assert!(
-                        (shaped.x_for_index(second_tab + 2) - (tab_interval * 2.0 + letter_width))
-                            .abs()
-                            < px(0.001)
-                    );
-                    assert!((shaped.width - tab_interval * 3.0).abs() < px(0.001));
                 }
             }
         }
@@ -2913,65 +2690,6 @@ mod tests {
         assert_eq!(super::get_name(names, &simplified_chinese)?, "測試字型");
         let names: IDWriteLocalizedStrings = LocalizedNames(Vec::new()).into();
         assert!(super::get_name(names, &simplified_chinese).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn test_variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
-        let fonts = DirectWriteTextSystem::new()?;
-        fonts.add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
-            "../../gpui/test_fonts/GpuiTestVariable.ttf"
-        ))])?;
-        let family = "GpuiTestVariable";
-        let regular = fonts.font_id(&gpui::font(family))?;
-        let bold = fonts.font_id(&Font {
-            weight: FontWeight::BOLD,
-            ..gpui::font(family)
-        })?;
-        assert_ne!(regular, bold);
-
-        let ink_width = |font_id: gpui::FontId| {
-            let glyph_id = fonts.glyph_for_char(font_id, 'l').unwrap();
-            let params = gpui::RenderGlyphParams {
-                font_id,
-                glyph_id,
-                font_size: px(64.),
-                subpixel_variant: Default::default(),
-                scale_factor: 1.,
-                is_emoji: false,
-                subpixel_rendering: false,
-                dilation: 0,
-            };
-            fonts.glyph_raster_bounds(&params).unwrap().size.width.0
-        };
-        assert!(
-            ink_width(bold) > ink_width(regular),
-            "bold stem {} should be wider than regular stem {}",
-            ink_width(bold),
-            ink_width(regular)
-        );
-
-        let layout = fonts.layout_line(
-            "thin bold",
-            px(16.),
-            &[
-                FontRun {
-                    font_id: regular,
-                    len: 5,
-                },
-                FontRun {
-                    font_id: bold,
-                    len: 4,
-                },
-            ],
-        );
-        let font_ids = layout
-            .runs
-            .iter()
-            .flat_map(|run| run.glyphs.iter().map(|_| run.font_id))
-            .collect::<Vec<_>>();
-        assert_eq!(font_ids[..5], [regular; 5]);
-        assert_eq!(font_ids[5..], [bold; 4]);
         Ok(())
     }
 }

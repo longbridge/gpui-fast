@@ -415,7 +415,7 @@ mod tests {
         },
     };
 
-    fn create_atlas() -> Option<DirectXAtlas> {
+    fn create_atlas() -> DirectXAtlas {
         let mut device: Option<ID3D11Device> = None;
         let mut device_context: Option<ID3D11DeviceContext> = None;
         unsafe {
@@ -431,8 +431,11 @@ mod tests {
                 Some(&mut device_context),
             )
         }
-        .ok()?;
-        Some(DirectXAtlas::new(&device?, &device_context?))
+        .expect("failed to create a WARP Direct3D 11 device");
+        DirectXAtlas::new(
+            &device.expect("D3D11CreateDevice returned no device"),
+            &device_context.expect("D3D11CreateDevice returned no device context"),
+        )
     }
 
     fn make_image_key(image_id: usize) -> AtlasKey {
@@ -454,9 +457,7 @@ mod tests {
 
     #[test]
     fn test_remove_deallocates_tile_space_for_reuse() {
-        let Some(atlas) = create_atlas() else {
-            return;
-        };
+        let atlas = create_atlas();
 
         let small = Size {
             width: DevicePixels(64),
@@ -486,9 +487,7 @@ mod tests {
 
     #[test]
     fn test_oversized_tiles_use_dedicated_exact_size_textures() {
-        let Some(atlas) = create_atlas() else {
-            return;
-        };
+        let atlas = create_atlas();
 
         let wide = Size {
             width: DevicePixels(1400),
@@ -513,9 +512,7 @@ mod tests {
 
     #[test]
     fn test_tiny_tile_churn_does_not_overlap_live_tile() {
-        let Some(atlas) = create_atlas() else {
-            return;
-        };
+        let atlas = create_atlas();
 
         let total = 65_535usize;
         let tiny = Size {

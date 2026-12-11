@@ -898,8 +898,7 @@ mod tests {
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use gpui::{
-        FontFallbacks, FontFeatures, FontId, FontRun, FontWeight, GlyphId, PlatformTextSystem,
-        RenderGlyphParams, font, px,
+        FontFallbacks, FontFeatures, FontId, FontRun, GlyphId, PlatformTextSystem, font, px,
     };
     use std::sync::Arc;
 
@@ -922,68 +921,6 @@ mod tests {
         let state = fonts.0.read();
         assert!(!state.is_emoji(monochrome_id));
         assert!(state.is_emoji(color_id));
-    }
-
-    #[test]
-    fn test_variable_font_draws_bold_with_its_bold_instance() {
-        let fonts = AppleTextSystem::new();
-        fonts
-            .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
-                "../../gpui/test_fonts/GpuiTestVariable.ttf"
-            ))])
-            .unwrap();
-        let family = "GpuiTestVariable";
-        let regular = fonts.font_id(&font(family)).unwrap();
-        let bold = fonts
-            .font_id(&gpui::Font {
-                weight: FontWeight::BOLD,
-                ..font(family)
-            })
-            .unwrap();
-        assert_ne!(regular, bold);
-
-        let ink_width = |font_id: FontId| {
-            let glyph_id = fonts.glyph_for_char(font_id, 'l').unwrap();
-            let params = RenderGlyphParams {
-                font_id,
-                glyph_id,
-                font_size: px(64.),
-                subpixel_variant: Default::default(),
-                scale_factor: 1.,
-                is_emoji: false,
-                subpixel_rendering: false,
-                dilation: 0,
-            };
-            fonts.glyph_raster_bounds(&params).unwrap().size.width.0
-        };
-        assert!(
-            ink_width(bold) > ink_width(regular),
-            "bold stem {} should be wider than regular stem {}",
-            ink_width(bold),
-            ink_width(regular)
-        );
-
-        let layout = fonts.layout_line(
-            "thin bold",
-            px(16.),
-            &[
-                FontRun {
-                    font_id: regular,
-                    len: 5,
-                },
-                FontRun {
-                    font_id: bold,
-                    len: 4,
-                },
-            ],
-        );
-        let font_ids = layout
-            .runs
-            .iter()
-            .flat_map(|run| run.glyphs.iter().map(|_| run.font_id))
-            .collect::<Vec<_>>();
-        assert_eq!(font_ids[..5], [regular; 5]);
-        assert_eq!(font_ids[5..], [bold; 4]);
     }
 
     #[test]
@@ -1104,88 +1041,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn test_layout_line_tabs_use_four_space_intervals_at_font_size() {
-        let fonts = AppleTextSystem::new();
-        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
-        for size in [12., 24.] {
-            let space = fonts.layout_line(" ", px(size), &[FontRun { font_id, len: 1 }]);
-            let interval = 4. * f32::from(space.width);
-            let position_after_tabs = |text: &str| {
-                let layout = fonts.layout_line(
-                    text,
-                    px(size),
-                    &[FontRun {
-                        font_id,
-                        len: text.len(),
-                    }],
-                );
-                let marker_index = text.find('X').unwrap();
-                let marker = layout
-                    .runs
-                    .iter()
-                    .flat_map(|run| &run.glyphs)
-                    .find(|glyph| glyph.index == marker_index)
-                    .unwrap();
-                f32::from(marker.position.x)
-            };
-            assert!((position_after_tabs("\tX") - interval).abs() < 0.01);
-            assert!((position_after_tabs("\t\tX") - 2. * interval).abs() < 0.01);
-            assert!((position_after_tabs(" \tX") - interval).abs() < 0.01);
-
-            let trailing = fonts.layout_line("\t\t", px(size), &[FontRun { font_id, len: 2 }]);
-            assert!((f32::from(trailing.width) - 2. * interval).abs() < 0.01);
-        }
-    }
-
-    #[test]
-    fn test_layout_line_tabs_use_initial_font_across_runs() {
-        let fonts = AppleTextSystem::new();
-        let first = fonts.font_id(&font("Helvetica")).unwrap();
-        let second = fonts.font_id(&font("Times")).unwrap();
-        let size = px(18.);
-        let first_space = fonts.layout_line(
-            " ",
-            size,
-            &[FontRun {
-                font_id: first,
-                len: 1,
-            }],
-        );
-        let second_space = fonts.layout_line(
-            " ",
-            size,
-            &[FontRun {
-                font_id: second,
-                len: 1,
-            }],
-        );
-        assert!((f32::from(first_space.width) - f32::from(second_space.width)).abs() > 0.01);
-
-        let text = " \t\tX";
-        let layout = fonts.layout_line(
-            text,
-            size,
-            &[
-                FontRun {
-                    font_id: first,
-                    len: 1,
-                },
-                FontRun {
-                    font_id: second,
-                    len: text.len() - 1,
-                },
-            ],
-        );
-        let marker = layout
-            .runs
-            .iter()
-            .flat_map(|run| &run.glyphs)
-            .find(|glyph| glyph.index == text.find('X').unwrap())
-            .unwrap();
-        assert!((f32::from(marker.position.x) - 8. * f32::from(first_space.width)).abs() < 0.01);
     }
 
     #[test]

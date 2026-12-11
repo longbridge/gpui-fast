@@ -17,6 +17,11 @@ mod screen_capture;
 
 use gpui_platform_apple::metal_renderer as renderer;
 
+/// The CoreText text system, for code that needs one without a [`MacPlatform`], which can only
+/// be created on the main thread.
+#[cfg(feature = "font-kit")]
+pub use gpui_platform_apple::AppleTextSystem;
+
 pub mod metal_renderer {
     pub use gpui_platform_apple::metal_renderer::SurfaceBounds;
 
