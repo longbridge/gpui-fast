@@ -372,7 +372,8 @@ impl Element for Img {
                                             .into(),
                                         )
                                     }
-                                    _ => Length::Definite(image_size.width.into()),
+                                    Length::Definite(DefiniteLength::Fraction(_))
+                                    | Length::Auto => Length::Definite(image_size.width.into()),
                                 };
                             }
 
@@ -386,7 +387,8 @@ impl Element for Img {
                                             .into(),
                                         )
                                     }
-                                    _ => Length::Definite(image_size.height.into()),
+                                    Length::Definite(DefiniteLength::Fraction(_))
+                                    | Length::Auto => Length::Definite(image_size.height.into()),
                                 };
                             }
 

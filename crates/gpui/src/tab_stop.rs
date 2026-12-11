@@ -30,7 +30,7 @@ impl TabStopOperation {
     fn focus_handle(&self) -> Option<&FocusHandle> {
         match self {
             TabStopOperation::Insert(focus_handle) => Some(focus_handle),
-            _ => None,
+            TabStopOperation::Group(_) | TabStopOperation::GroupEnd => None,
         }
     }
 }
@@ -40,7 +40,7 @@ type TabIndex = isize;
 #[derive(Debug, Default, PartialEq, Eq, Clone, Ord, PartialOrd)]
 struct TabStopPath(smallvec::SmallVec<[TabIndex; 6]>);
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 struct TabStopNode {
     /// Path to access the node in the tree
     /// The final node in the list is a leaf node corresponding to an actual focus handle,
@@ -55,11 +55,23 @@ struct TabStopNode {
 
 impl Ord for TabStopNode {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.path
-            .cmp(&other.path)
-            .then(self.node_insertion_index.cmp(&other.node_insertion_index))
+        let Self {
+            path,
+            node_insertion_index,
+            tab_stop: _,
+        } = self;
+        path.cmp(&other.path)
+            .then(node_insertion_index.cmp(&other.node_insertion_index))
     }
 }
+
+impl PartialEq for TabStopNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for TabStopNode {}
 
 impl PartialOrd for TabStopNode {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -387,6 +399,22 @@ mod tests {
                 expected.first().cloned(),
             );
         }
+    }
+
+    #[test]
+    fn test_node_equality_agrees_with_ordering() {
+        let tab_stop = super::TabStopNode {
+            path: super::TabStopPath(smallvec::smallvec![0]),
+            node_insertion_index: 0,
+            tab_stop: true,
+        };
+        let non_tab_stop = super::TabStopNode {
+            tab_stop: false,
+            ..tab_stop.clone()
+        };
+
+        assert_eq!(tab_stop.cmp(&non_tab_stop), std::cmp::Ordering::Equal);
+        assert_eq!(tab_stop, non_tab_stop);
     }
 
     #[test]

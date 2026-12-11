@@ -1028,13 +1028,21 @@ impl Hash for dyn AsCacheKeyRef + '_ {
 
 impl AsCacheKeyRef for CacheKey {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
+        let Self {
+            text,
+            font_size,
+            runs,
+            wrap_width,
+            max_lines,
+            force_width,
+        } = self;
         CacheKeyRef {
-            text: &self.text,
-            font_size: self.font_size,
-            runs: self.runs.as_slice(),
-            wrap_width: self.wrap_width,
-            max_lines: self.max_lines,
-            force_width: self.force_width,
+            text,
+            font_size: *font_size,
+            runs: runs.as_slice(),
+            wrap_width: *wrap_width,
+            max_lines: *max_lines,
+            force_width: *force_width,
         }
     }
 }

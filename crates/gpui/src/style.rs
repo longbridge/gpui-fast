@@ -604,14 +604,23 @@ impl Eq for HighlightStyle {}
 
 impl Hash for HighlightStyle {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.color.hash(state);
-        self.font_weight.hash(state);
-        self.font_style.hash(state);
-        self.background_color.hash(state);
-        self.underline.hash(state);
-        self.strikethrough.hash(state);
+        let Self {
+            color,
+            font_weight,
+            font_style,
+            background_color,
+            underline,
+            strikethrough,
+            fade_out,
+        } = self;
+        color.hash(state);
+        font_weight.hash(state);
+        font_style.hash(state);
+        background_color.hash(state);
+        underline.hash(state);
+        strikethrough.hash(state);
         state.write_u32(u32::from_be_bytes(
-            self.fade_out.map(|f| f.to_be_bytes()).unwrap_or_default(),
+            fade_out.map(|f| f.to_be_bytes()).unwrap_or_default(),
         ));
     }
 }

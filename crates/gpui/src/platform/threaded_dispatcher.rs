@@ -88,7 +88,7 @@ struct TimerEntry {
 
 impl PartialEq for TimerEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.due == other.due && self.seq == other.seq
+        self.cmp(other).is_eq()
     }
 }
 
@@ -104,10 +104,12 @@ impl Ord for TimerEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // Reversed so that the entry with the earliest due time (breaking ties
         // by insertion order) is at the top of the max-heap.
-        other
-            .due
-            .cmp(&self.due)
-            .then_with(|| other.seq.cmp(&self.seq))
+        let Self {
+            due,
+            seq,
+            runnable: _,
+        } = self;
+        other.due.cmp(due).then_with(|| other.seq.cmp(seq))
     }
 }
 

@@ -1267,10 +1267,10 @@ impl StateInner {
         let item_width = bounds.size.width - padding.along(Axis::Horizontal);
         window.transact(|window| {
             match self.measuring_behavior {
-                ListMeasuringBehavior::Measure(has_measured) if !has_measured => {
+                ListMeasuringBehavior::Measure(false) => {
                     self.layout_all_items(item_width, render_item, window, cx);
                 }
-                _ => {}
+                ListMeasuringBehavior::Measure(true) | ListMeasuringBehavior::Visible => {}
             }
 
             let mut layout_response = self.layout_items(

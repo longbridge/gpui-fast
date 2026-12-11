@@ -3249,7 +3249,9 @@ impl Interactivity {
                                             listener(&mouse_click, window, cx);
                                         }
                                     }
-                                    _ => {
+                                    MouseButton::Right
+                                    | MouseButton::Middle
+                                    | MouseButton::Navigate(_) => {
                                         for listener in &aux_click_listeners {
                                             listener(&mouse_click, window, cx);
                                         }
@@ -3492,7 +3494,10 @@ impl Interactivity {
                         {
                             delta.y
                         }
-                        _ => Pixels::ZERO,
+                        Overflow::Visible
+                        | Overflow::Clip
+                        | Overflow::Hidden
+                        | Overflow::Scroll => Pixels::ZERO,
                     };
                     let mut delta_y = match overflow.y {
                         Overflow::Scroll if !delta.y.is_zero() => delta.y,
@@ -3501,7 +3506,10 @@ impl Interactivity {
                         {
                             delta.x
                         }
-                        _ => Pixels::ZERO,
+                        Overflow::Visible
+                        | Overflow::Clip
+                        | Overflow::Hidden
+                        | Overflow::Scroll => Pixels::ZERO,
                     };
                     if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
                         if delta_x.abs() > delta_y.abs() {

@@ -1860,7 +1860,8 @@ impl PendingInputTimeout {
             PendingInputTimeoutState::Running { started_at, task },
         ) {
             PendingInputTimeoutState::Paused { pause } if pause.owner_id == owner_id => true,
-            previous_state => {
+            previous_state @ (PendingInputTimeoutState::Running { .. }
+            | PendingInputTimeoutState::Paused { .. }) => {
                 self.state = previous_state;
                 false
             }
@@ -5755,7 +5756,7 @@ impl Window {
                     TextRenderingMode::PlatformDefault => self
                         .text_system()
                         .recommended_rendering_mode(font_id, font_size),
-                    mode => mode,
+                    mode @ (TextRenderingMode::Subpixel | TextRenderingMode::Grayscale) => mode,
                 } == TextRenderingMode::Subpixel;
         }
         if state.raw_color != Some(color) {

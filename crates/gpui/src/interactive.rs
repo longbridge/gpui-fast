@@ -175,7 +175,7 @@ impl MouseDownEvent {
     pub fn is_focusing(&self) -> bool {
         match self.button {
             MouseButton::Left => true,
-            _ => false,
+            MouseButton::Right | MouseButton::Middle | MouseButton::Navigate(_) => false,
         }
     }
 }
@@ -210,7 +210,7 @@ impl MouseUpEvent {
     pub fn is_focusing(&self) -> bool {
         match self.button {
             MouseButton::Left => true,
-            _ => false,
+            MouseButton::Right | MouseButton::Middle | MouseButton::Navigate(_) => false,
         }
     }
 }
@@ -910,7 +910,20 @@ impl PlatformInput {
     pub fn touch_event(&self) -> Option<&TouchEvent> {
         match self {
             PlatformInput::Touch(event) => Some(event),
-            _ => None,
+            PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_)
+            | PlatformInput::MouseDown(_)
+            | PlatformInput::MouseUp(_)
+            | PlatformInput::MousePressure(_)
+            | PlatformInput::MouseMove(_)
+            | PlatformInput::MouseExited(_)
+            | PlatformInput::Scroll(_)
+            | PlatformInput::Pinch(_)
+            | PlatformInput::LongPress(_)
+            | PlatformInput::TouchDrag(_)
+            | PlatformInput::BackGesture(_)
+            | PlatformInput::FileDrop(_) => None,
         }
     }
 }

@@ -2395,7 +2395,10 @@ impl App {
                     return;
                 }
             }
-            _ => {}
+            Effect::Emit { .. }
+            | Effect::RefreshWindows
+            | Effect::Defer { .. }
+            | Effect::EntityCreated { .. } => {}
         };
 
         self.pending_effects.push_back(effect);

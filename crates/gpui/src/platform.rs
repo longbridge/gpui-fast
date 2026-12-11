@@ -3696,7 +3696,12 @@ impl Global for ImageAssetClaims {}
 
 impl Hash for Image {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.id);
+        let Self {
+            format: _,
+            bytes: _,
+            id,
+        } = self;
+        state.write_u64(*id);
     }
 }
 

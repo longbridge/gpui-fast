@@ -275,13 +275,13 @@ impl TestScheduler {
     ///
     /// This is the public interface for GPUI's TestDispatcher to drive task execution.
     pub fn tick(&self) -> bool {
-        self.step_filtered(false)
+        self.step_filtered(StepFilter::All)
     }
 
     /// Execute one tick, but only run background tasks (no foreground/session tasks).
     /// Returns true if any work was done.
     pub fn tick_background_only(&self) -> bool {
-        self.step_filtered(true)
+        self.step_filtered(StepFilter::BackgroundOnly)
     }
 
     /// Check if there are any pending tasks or timers that could run.
@@ -308,10 +308,10 @@ impl TestScheduler {
     }
 
     fn step(&self) -> bool {
-        self.step_filtered(false)
+        self.step_filtered(StepFilter::All)
     }
 
-    fn step_filtered(&self, background_only: bool) -> bool {
+    fn step_filtered(&self, filter: StepFilter) -> bool {
         let (elapsed_count, runnables_before) = {
             let mut state = self.state.lock();
             let end_ix = state
@@ -348,7 +348,7 @@ impl TestScheduler {
             //   is a candidate (to preserve intra-session ordering)
             // - For background tasks (no session_id), all are candidates
             // - Tasks from blocked sessions are excluded
-            // - If background_only is true, skip foreground tasks entirely
+            // - With `StepFilter::BackgroundOnly`, skip foreground tasks entirely
             let mut seen_sessions = HashSet::new();
             let candidate_indices: Vec<usize> = state
                 .runnables
@@ -356,9 +356,9 @@ impl TestScheduler {
                 .enumerate()
                 .filter(|(_, runnable)| {
                     if let Some(session_id) = runnable.session_id {
-                        // Skip foreground tasks if background_only mode
-                        if background_only {
-                            return false;
+                        match filter {
+                            StepFilter::All => {}
+                            StepFilter::BackgroundOnly => return false,
                         }
                         // Exclude tasks from blocked sessions
                         if state.blocked_sessions.contains(&session_id) {
@@ -769,6 +769,12 @@ impl Default for TestSchedulerConfig {
             timeout_ticks: 1..=1000,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum StepFilter {
+    All,
+    BackgroundOnly,
 }
 
 struct ScheduledRunnable {

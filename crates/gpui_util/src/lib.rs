@@ -34,14 +34,20 @@ pub fn new_std_command(program: impl AsRef<OsStr>) -> std::process::Command {
 }
 
 #[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+enum PwshChannel {
+    Stable,
+    Preview,
+}
+
+#[cfg(target_os = "windows")]
 fn find_pwsh_msix_alias(
     windows_apps_directory: &std::path::Path,
-    find_preview: bool,
+    channel: PwshChannel,
 ) -> Option<std::path::PathBuf> {
-    let executable_name = if find_preview {
-        "pwsh-preview.exe"
-    } else {
-        "pwsh.exe"
+    let executable_name = match channel {
+        PwshChannel::Stable => "pwsh.exe",
+        PwshChannel::Preview => "pwsh-preview.exe",
     };
     // A package-family executable path may not be a valid process entry point.
     let alias_path = windows_apps_directory.join(executable_name);
@@ -52,19 +58,22 @@ fn find_pwsh_msix_alias(
 pub fn get_powershell() -> Option<String> {
     use std::path::PathBuf;
 
-    fn find_pwsh_in_programfiles(find_alternate: bool, find_preview: bool) -> Option<PathBuf> {
-        #[cfg(target_pointer_width = "64")]
-        let env_var = if find_alternate {
-            "ProgramFiles(x86)"
-        } else {
-            "ProgramFiles"
-        };
+    #[derive(Clone, Copy)]
+    enum ProgramFiles {
+        Native,
+        Alternate,
+    }
 
-        #[cfg(target_pointer_width = "32")]
-        let env_var = if find_alternate {
-            "ProgramW6432"
-        } else {
-            "ProgramFiles"
+    fn find_pwsh_in_programfiles(
+        program_files: ProgramFiles,
+        channel: PwshChannel,
+    ) -> Option<PathBuf> {
+        let env_var = match program_files {
+            ProgramFiles::Native => "ProgramFiles",
+            #[cfg(target_pointer_width = "64")]
+            ProgramFiles::Alternate => "ProgramFiles(x86)",
+            #[cfg(target_pointer_width = "32")]
+            ProgramFiles::Alternate => "ProgramW6432",
         };
 
         let install_base_dir = PathBuf::from(std::env::var_os(env_var)?).join("PowerShell");
@@ -77,14 +86,15 @@ pub fn get_powershell() -> Option<String> {
                 let dir_name = entry.file_name();
                 let dir_name = dir_name.to_string_lossy();
 
-                let version = if find_preview {
-                    let dash_index = dir_name.find('-')?;
-                    if &dir_name[dash_index + 1..] != "preview" {
-                        return None;
-                    };
-                    dir_name[..dash_index].parse::<u32>().ok()?
-                } else {
-                    dir_name.parse::<u32>().ok()?
+                let version = match channel {
+                    PwshChannel::Stable => dir_name.parse::<u32>().ok()?,
+                    PwshChannel::Preview => {
+                        let dash_index = dir_name.find('-')?;
+                        if &dir_name[dash_index + 1..] != "preview" {
+                            return None;
+                        };
+                        dir_name[..dash_index].parse::<u32>().ok()?
+                    }
                 };
 
                 let exe_path = entry.path().join("pwsh.exe");
@@ -98,10 +108,10 @@ pub fn get_powershell() -> Option<String> {
             .map(|(_, path)| path)
     }
 
-    fn find_pwsh_in_msix(find_preview: bool) -> Option<PathBuf> {
+    fn find_pwsh_in_msix(channel: PwshChannel) -> Option<PathBuf> {
         let msix_app_dir =
             PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft\\WindowsApps");
-        find_pwsh_msix_alias(&msix_app_dir, find_preview)
+        find_pwsh_msix_alias(&msix_app_dir, channel)
     }
 
     fn find_pwsh_in_scoop() -> Option<PathBuf> {
@@ -128,12 +138,12 @@ pub fn get_powershell() -> Option<String> {
 
     static POWERSHELL: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
         let locations = [
-            || find_pwsh_in_programfiles(false, false),
-            || find_pwsh_in_programfiles(true, false),
-            || find_pwsh_in_msix(false),
-            || find_pwsh_in_programfiles(false, true),
-            || find_pwsh_in_msix(true),
-            || find_pwsh_in_programfiles(true, true),
+            || find_pwsh_in_programfiles(ProgramFiles::Native, PwshChannel::Stable),
+            || find_pwsh_in_programfiles(ProgramFiles::Alternate, PwshChannel::Stable),
+            || find_pwsh_in_msix(PwshChannel::Stable),
+            || find_pwsh_in_programfiles(ProgramFiles::Native, PwshChannel::Preview),
+            || find_pwsh_in_msix(PwshChannel::Preview),
+            || find_pwsh_in_programfiles(ProgramFiles::Alternate, PwshChannel::Preview),
             || find_pwsh_in_scoop(),
             || find_pwsh_in_dotnet_tools(),
             || which::which_global("pwsh.exe").ok(),

@@ -674,7 +674,7 @@ impl TextMeasure {
         let wrap_width = if text_style.white_space == WhiteSpace::Normal {
             known_dimensions.width.or(match available_space.width {
                 crate::AvailableSpace::Definite(x) => Some(x),
-                _ => None,
+                crate::AvailableSpace::MinContent | crate::AvailableSpace::MaxContent => None,
             })
         } else {
             None
@@ -687,7 +687,7 @@ impl TextMeasure {
                         Some(max_lines) => Some(x * max_lines),
                         None => Some(x),
                     },
-                    _ => None,
+                    crate::AvailableSpace::MinContent | crate::AvailableSpace::MaxContent => None,
                 });
 
                 match text_overflow {

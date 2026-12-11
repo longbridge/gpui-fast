@@ -560,7 +560,12 @@ impl PrimitiveKind {
             Self::MonochromeSprite => Self::Underline,
             Self::SubpixelSprite => Self::MonochromeSprite,
             Self::PolychromeSprite => Self::SubpixelSprite,
-            kind => kind,
+            kind @ (Self::Shadow
+            | Self::Quad
+            | Self::Path
+            | Self::Underline
+            | Self::Surface
+            | Self::NativeView) => kind,
         }
     }
 }
@@ -628,7 +633,13 @@ impl Primitive {
         match self {
             Primitive::MonochromeSprite(sprite) => sprite.transformation,
             Primitive::SubpixelSprite(sprite) => sprite.transformation,
-            _ => TransformationMatrix::unit(),
+            Primitive::Shadow(_)
+            | Primitive::Quad(_)
+            | Primitive::Path(_)
+            | Primitive::Underline(_)
+            | Primitive::PolychromeSprite(_)
+            | Primitive::Surface(_)
+            | Primitive::NativeView(_) => TransformationMatrix::unit(),
         }
     }
 

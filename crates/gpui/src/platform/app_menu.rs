@@ -178,7 +178,7 @@ impl MenuItem {
             MenuItem::Action { checked: old, .. } => {
                 *old = checked;
             }
-            _ => {}
+            MenuItem::Separator | MenuItem::Submenu(_) | MenuItem::SystemMenu(_) => {}
         }
         self
     }
@@ -190,7 +190,7 @@ impl MenuItem {
     pub fn is_checked(&self) -> bool {
         match self {
             MenuItem::Action { checked, .. } => *checked,
-            _ => false,
+            MenuItem::Separator | MenuItem::Submenu(_) | MenuItem::SystemMenu(_) => false,
         }
     }
 
@@ -203,7 +203,7 @@ impl MenuItem {
             MenuItem::Submenu(submenu) => {
                 submenu.disabled = disabled;
             }
-            _ => {}
+            MenuItem::Separator | MenuItem::SystemMenu(_) => {}
         }
         self
     }
@@ -216,7 +216,7 @@ impl MenuItem {
         match self {
             MenuItem::Action { disabled, .. } => *disabled,
             MenuItem::Submenu(submenu) => submenu.disabled,
-            _ => false,
+            MenuItem::Separator | MenuItem::SystemMenu(_) => false,
         }
     }
 }

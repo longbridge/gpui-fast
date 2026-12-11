@@ -785,7 +785,12 @@ impl TouchGestureRecognizer {
                     }));
                     self.state = TouchGestureState::TouchDragging(touch);
                 }
-                other => self.state = other,
+                other @ (TouchGestureState::Idle
+                | TouchGestureState::Pending { .. }
+                | TouchGestureState::Panning { .. }
+                | TouchGestureState::Caught(_)
+                | TouchGestureState::LongPressing(_)
+                | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
             TouchPhase::Ended => match mem::replace(&mut self.state, TouchGestureState::Idle) {
                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
@@ -907,7 +912,12 @@ impl TouchGestureRecognizer {
                         position: event.position,
                     }));
                 }
-                other => self.state = other,
+                other @ (TouchGestureState::Idle
+                | TouchGestureState::Pending { .. }
+                | TouchGestureState::Panning { .. }
+                | TouchGestureState::Caught(_)
+                | TouchGestureState::LongPressing(_)
+                | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
             TouchPhase::Cancelled => match mem::replace(&mut self.state, TouchGestureState::Idle) {
                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {}
@@ -934,7 +944,12 @@ impl TouchGestureRecognizer {
                         position: event.position,
                     }));
                 }
-                other => self.state = other,
+                other @ (TouchGestureState::Idle
+                | TouchGestureState::Pending { .. }
+                | TouchGestureState::Panning { .. }
+                | TouchGestureState::Caught(_)
+                | TouchGestureState::LongPressing(_)
+                | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
         }
         recognized
@@ -984,7 +999,12 @@ impl TouchGestureRecognizer {
                 long_press_offered: true,
                 ..
             } => TouchGestureState::LongPressing(touch),
-            other => other,
+            other @ (TouchGestureState::Idle
+            | TouchGestureState::Pending { .. }
+            | TouchGestureState::Panning { .. }
+            | TouchGestureState::Caught(_)
+            | TouchGestureState::LongPressing(_)
+            | TouchGestureState::TouchDragging(_)) => other,
         };
     }
 
@@ -1019,7 +1039,12 @@ impl TouchGestureRecognizer {
                 touch_drag_offered: true,
                 ..
             } => TouchGestureState::TouchDragging(touch),
-            other => other,
+            other @ (TouchGestureState::Idle
+            | TouchGestureState::Pending { .. }
+            | TouchGestureState::Panning { .. }
+            | TouchGestureState::Caught(_)
+            | TouchGestureState::LongPressing(_)
+            | TouchGestureState::TouchDragging(_)) => other,
         };
     }
 

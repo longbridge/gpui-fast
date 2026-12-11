@@ -541,7 +541,10 @@ impl<T> RendezvousReceiver<T> {
     fn is_ready(&self) -> bool {
         match &*self.shared.lock() {
             RendezvousState::Delivered(task) => task.is_ready(),
-            _ => false,
+            RendezvousState::Pending(_)
+            | RendezvousState::Cancelled
+            | RendezvousState::Detached
+            | RendezvousState::Taken => false,
         }
     }
 
@@ -575,7 +578,7 @@ impl<T> Drop for RendezvousReceiver<T> {
             // `Taken`, `Detached`, and `Cancelled` record dispositions that
             // this drop must not overwrite: the receiver is also dropped as a
             // normal side effect of taking or detaching.
-            _ => {}
+            RendezvousState::Cancelled | RendezvousState::Detached | RendezvousState::Taken => {}
         }
     }
 }

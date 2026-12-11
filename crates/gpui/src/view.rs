@@ -329,6 +329,25 @@ struct ViewElementCacheKey {
     opacity: f32,
 }
 
+impl ViewElementCacheKey {
+    /// Opacity is compared by bits so that a NaN opacity still matches itself and the view keeps
+    /// using its cache.
+    fn matches(&self, other: &Self) -> bool {
+        let Self {
+            bounds,
+            content_mask,
+            text_style,
+            rem_size,
+            opacity,
+        } = self;
+        *bounds == other.bounds
+            && *content_mask == other.content_mask
+            && *text_style == other.text_style
+            && *rem_size == other.rem_size
+            && opacity.to_bits() == other.opacity.to_bits()
+    }
+}
+
 #[cfg(not(gpui_hot_reload))]
 #[inline]
 fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -536,19 +555,16 @@ fn prepaint_view(
         window.with_element_state::<ViewElementState, _>(
             global_id.unwrap(),
             |element_state, window| {
-                let content_mask = window.content_mask();
-                let text_style = window.text_style();
-                let rem_size = window.rem_size();
-                let opacity = window.element_opacity();
+                let cache_key = ViewElementCacheKey {
+                    bounds,
+                    content_mask: window.content_mask(),
+                    text_style: window.text_style(),
+                    rem_size: window.rem_size(),
+                    opacity: window.element_opacity(),
+                };
 
-                // Opacity is compared by bits so that a NaN opacity still matches itself
-                // and the view keeps using its cache.
                 if let Some(mut element_state) = element_state
-                    && element_state.cache_key.bounds == bounds
-                    && element_state.cache_key.content_mask == content_mask
-                    && element_state.cache_key.text_style == text_style
-                    && element_state.cache_key.rem_size == rem_size
-                    && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                    && element_state.cache_key.matches(&cache_key)
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                 {
@@ -580,13 +596,7 @@ fn prepaint_view(
                         accessed_entities,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
-                        cache_key: ViewElementCacheKey {
-                            bounds,
-                            content_mask,
-                            text_style,
-                            rem_size,
-                            opacity,
-                        },
+                        cache_key,
                     },
                 )
             },
