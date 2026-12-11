@@ -1852,7 +1852,11 @@ impl App {
         self.platform.displays()
     }
 
-    /// Returns the primary display that will be used for new windows.
+    /// Returns the platform's primary display, if available.
+    ///
+    /// On Wayland, this always returns `None`, even when displays are connected.
+    /// Use [`Window::display`] to query an existing window's display or
+    /// [`Self::displays`] to enumerate the active displays.
     pub fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         self.platform.primary_display()
     }
