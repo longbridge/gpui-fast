@@ -245,7 +245,10 @@ impl WindowsWindowInner {
         let new_size = size(DevicePixels(width), DevicePixels(height));
 
         let scale_factor = self.state.scale_factor.get();
-        let should_resize_renderer = crate::fast::minimize_restore::on_restored(self);
+        let Some(should_resize_renderer) = crate::fast::minimize_restore::on_restored(self, wparam)
+        else {
+            return Some(0);
+        };
 
         self.handle_size_change(new_size, scale_factor, should_resize_renderer);
         Some(0)
