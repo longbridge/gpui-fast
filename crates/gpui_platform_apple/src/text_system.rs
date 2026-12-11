@@ -36,10 +36,11 @@ use font_kit::{
     sources::mem::MemSource,
 };
 use gpui::{
-    Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
-    FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams,
-    Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size,
-    TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
+    Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
+    FontMetrics, FontRun, FontStyle, FontWeight, GlyphId, LineLayout, MissingGlyph,
+    MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X,
+    ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size, TextRenderingMode, point, px, size,
+    swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier};
@@ -133,6 +134,7 @@ struct AppleTextSystemState {
     /// CoreText rebuilds its glyph advance cache for every new `CTFont`, so `layout_line`
     /// keeps the fonts it sets instead of making a fresh one for each run of each line.
     sized_fonts: FxHashMap<(FontId, u32), CTFont>,
+    missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
@@ -152,6 +154,7 @@ impl AppleTextSystem {
             has_color_glyphs: Vec::new(),
             tab_paragraph_styles: FxHashMap::default(),
             sized_fonts: FxHashMap::default(),
+            missing_glyph_sink: None,
         }))
     }
 }
@@ -269,6 +272,10 @@ impl PlatformTextSystem for AppleTextSystem {
         raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
         self.0.read().rasterize_glyph(glyph_id, raster_bounds)
+    }
+
+    fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn MissingGlyphSink>>) {
+        self.0.write().missing_glyph_sink = sink;
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
@@ -466,6 +473,14 @@ impl AppleTextSystemState {
             self.has_color_glyphs.push(has_color_glyphs(&font));
             self.fonts.push(font);
             font_id
+        }
+    }
+
+    fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
+        if self.fonts[font_id.0].is_monospace() {
+            FallbackFontClass::Monospace
+        } else {
+            FallbackFontClass::Proportional
         }
     }
 
@@ -705,6 +720,7 @@ impl AppleTextSystemState {
         let glyph_runs = line.glyph_runs();
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
         let mut ix_converter = StringIndexConverter::new(text);
+        let mut missing_text_indices = Vec::new();
         for run in glyph_runs.into_iter() {
             let attributes = run.attributes().unwrap();
             let font = unsafe {
@@ -713,6 +729,8 @@ impl AppleTextSystemState {
                     .downcast::<CTFont>()
                     .unwrap()
             };
+            let is_last_resort = self.missing_glyph_sink.is_some()
+                && font.postscript_name() == LAST_RESORT_POSTSCRIPT_NAME;
             let font_id = self.id_for_native_font(font);
 
             let glyphs = match runs.last_mut() {
@@ -746,6 +764,9 @@ impl AppleTextSystemState {
                     ix_converter = StringIndexConverter::new(text);
                 }
                 ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
+                if is_last_resort || glyph_id == 0 {
+                    missing_text_indices.push(ix_converter.utf8_ix);
+                }
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
                     position: point(position.x as f32, position.y as f32).map(px),
@@ -756,6 +777,15 @@ impl AppleTextSystemState {
         }
         if runs.last().is_some_and(|run| run.glyphs.is_empty()) {
             runs.pop();
+        }
+        if let Some(sink) = &self.missing_glyph_sink {
+            let missing_glyphs =
+                MissingGlyph::for_text_indices(text, font_runs, missing_text_indices, |font_id| {
+                    self.fallback_font_class(font_id)
+                });
+            if !missing_glyphs.is_empty() {
+                sink.report(missing_glyphs);
+            }
         }
         let typographic_bounds = line.get_typographic_bounds();
         LineLayout {
@@ -768,6 +798,10 @@ impl AppleTextSystemState {
         }
     }
 }
+
+/// The font Core Text falls back to once no other font covers a character. It draws a placeholder
+/// for every character, so its glyphs aren't missing by id.
+const LAST_RESORT_POSTSCRIPT_NAME: &str = "LastResort";
 
 /// `kCGFontIndexInvalid`: the id Core Text gives a glyph that draws nothing, such as one for a
 /// byte order mark at the start of a line. No font has a glyph with this id.

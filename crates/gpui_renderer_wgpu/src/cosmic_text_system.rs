@@ -1030,61 +1030,12 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
         missing_text_indices: impl IntoIterator<Item = usize>,
     ) -> Vec<MissingGlyph> {
-        let mut missing_text_indices = missing_text_indices.into_iter().peekable();
-        if missing_text_indices.peek().is_none() {
-            return Vec::new();
-        }
-        let mut missing_text_indices = missing_text_indices.collect::<Vec<_>>();
-        missing_text_indices.sort_unstable();
-        missing_text_indices.dedup();
-
-        let mut font_run_index = 0;
-        let mut font_run_end = font_runs.first().map_or(0, |font_run| font_run.len);
-        let mut missing_glyphs = Vec::new();
-        let mut missing_index = 0;
-        for (grapheme_start, grapheme) in text.grapheme_indices(true) {
-            let grapheme_end = grapheme_start + grapheme.len();
-            while missing_text_indices
-                .get(missing_index)
-                .is_some_and(|text_index| *text_index < grapheme_start)
-            {
-                missing_index += 1;
-            }
-            let Some(&text_index) = missing_text_indices.get(missing_index) else {
-                break;
-            };
-            if text_index >= grapheme_end {
-                continue;
-            }
-
-            while font_run_end <= text_index && font_run_index + 1 < font_runs.len() {
-                font_run_index += 1;
-                let Some(font_run) = font_runs.get(font_run_index) else {
-                    break;
-                };
-                font_run_end += font_run.len;
-            }
-            let font_class = self.fallback_font_class(
-                font_runs
-                    .get(font_run_index)
-                    .or_else(|| font_runs.last())
-                    .map(|font_run| font_run.font_id),
-            );
-            missing_glyphs.push(MissingGlyph::new(grapheme.into(), font_class));
-            while missing_text_indices
-                .get(missing_index)
-                .is_some_and(|text_index| *text_index < grapheme_end)
-            {
-                missing_index += 1;
-            }
-        }
-        missing_glyphs
+        MissingGlyph::for_text_indices(text, font_runs, missing_text_indices, |font_id| {
+            self.fallback_font_class(font_id)
+        })
     }
 
-    fn fallback_font_class(&self, font_id: Option<FontId>) -> FallbackFontClass {
-        let Some(font_id) = font_id else {
-            return FallbackFontClass::Proportional;
-        };
+    fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
         let loaded_font = self.loaded_font(font_id);
         let is_monospace = self
             .font_system
@@ -1391,8 +1342,6 @@ fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb:
 mod tests {
     use super::*;
 
-    #[cfg(feature = "test-support")]
-    use std::{cell::RefCell, rc::Rc};
     use std::{
         sync::mpsc,
         thread,
@@ -1616,65 +1565,8 @@ mod tests {
         Ok(text_system.layout_line(text, gpui::px(14.0), &runs))
     }
 
-    #[cfg(feature = "test-support")]
     #[test]
-    fn reports_graphemes_that_exhaust_font_fallback() -> Result<()> {
-        let platform_text_system = Arc::new(text_system()?);
-        let dispatcher = gpui::TestDispatcher::new(0);
-        let cx =
-            gpui::TestAppContext::build_with_text_system(dispatcher, None, platform_text_system);
-        let observed = Rc::new(RefCell::new(Vec::new()));
-        let _subscription = cx.update(|cx| {
-            let observed = observed.clone();
-            cx.on_missing_glyphs(move |missing_glyphs, _| {
-                observed.borrow_mut().extend_from_slice(missing_glyphs);
-            })
-        });
-        let text: SharedString = "界".into();
-
-        cx.update(|cx| {
-            let text_system = gpui::WindowTextSystem::new(cx.text_system().clone());
-            let runs = [gpui::TextRun {
-                len: text.len(),
-                font: gpui::font("IBM Plex Sans"),
-                ..Default::default()
-            }];
-            text_system.shape_line(text, gpui::px(14.0), &runs, None);
-        });
-        cx.run_until_parked();
-
-        let observed = observed.borrow();
-        assert_eq!(observed.len(), 1);
-        assert_eq!(observed[0].grapheme(), "界");
-        assert_eq!(
-            observed[0].font_class(),
-            gpui::FallbackFontClass::Proportional
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn combines_missing_glyphs_from_one_grapheme() -> Result<()> {
-        let text_system = text_system()?;
-        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
-        let text = "x\u{0301}";
-        let runs = [FontRun {
-            len: text.len(),
-            font_id,
-        }];
-
-        let missing_glyphs = text_system
-            .0
-            .read()
-            .missing_glyphs(text, &runs, [0, "x".len()]);
-
-        assert_eq!(missing_glyphs.len(), 1);
-        assert_eq!(missing_glyphs[0].grapheme(), text);
-        Ok(())
-    }
-
-    #[test]
-    fn adding_fonts_invalidates_cached_line_layouts() -> Result<()> {
+    fn adding_fonts_does_not_reload_loaded_fonts() -> Result<()> {
         let platform_text_system = Arc::new(text_system()?);
         let text_system = Arc::new(gpui::TextSystem::new(platform_text_system.clone()));
         let window_text_system = gpui::WindowTextSystem::new(text_system.clone());
@@ -1685,22 +1577,12 @@ mod tests {
             ..Default::default()
         }];
 
-        let first_layout = window_text_system.shape_line(text.clone(), gpui::px(14.0), &runs, None);
-        let cached_layout =
-            window_text_system.shape_line(text.clone(), gpui::px(14.0), &runs, None);
-        assert!(std::ptr::eq::<LineLayout>(
-            &**first_layout,
-            &**cached_layout
-        ));
+        window_text_system.shape_line(text.clone(), gpui::px(14.0), &runs, None);
         let loaded_font_count = platform_text_system.0.read().loaded_fonts.len();
 
         text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        window_text_system.shape_line(text, gpui::px(14.0), &runs, None);
 
-        let refreshed_layout = window_text_system.shape_line(text, gpui::px(14.0), &runs, None);
-        assert!(!std::ptr::eq::<LineLayout>(
-            &**first_layout,
-            &**refreshed_layout
-        ));
         assert_eq!(
             platform_text_system.0.read().loaded_fonts.len(),
             loaded_font_count
@@ -1725,50 +1607,6 @@ mod tests {
             assert!(layout.width > Pixels::ZERO, "{text:?}");
         }
 
-        Ok(())
-    }
-
-    /// cosmic-text sums word widths to get a line's width but accumulates glyph
-    /// advances to position glyphs, so a trailing zero-advance glyph (here a
-    /// zero-width space) can land a few ulps past the width. When that glyph is a
-    /// wrap boundary, the row before it extends past the line's width, and hit
-    /// testing in that sliver used to panic (ZED-BW8, ZED-75K, ZED-81Z).
-    #[test]
-    fn index_for_position_past_line_width() -> Result<()> {
-        let text_system = Arc::new(gpui::TextSystem::new(Arc::new(text_system()?)));
-        let window_text_system = gpui::WindowTextSystem::new(text_system);
-        let text: SharedString = "Warning: this will delete files\u{200b}".into();
-        let runs = [gpui::TextRun {
-            len: text.len(),
-            font: gpui::font("IBM Plex Sans"),
-            ..Default::default()
-        }];
-        let lines =
-            window_text_system.shape_text(text, gpui::px(14.), &runs, Some(gpui::px(4.)), None)?;
-        let line = &lines[0];
-        let width = line.unwrapped_layout.width;
-        let boundary_glyph = |row: usize| {
-            let boundary = line.wrap_boundaries()[row];
-            &line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix]
-        };
-        let row = (1..line.wrap_boundaries().len())
-            .find(|row| boundary_glyph(*row).position.x > width)
-            .expect("trailing zero-width space should be a wrap boundary past the line width");
-        let row_start_x = f32::from(boundary_glyph(row - 1).position.x);
-        let row_end = boundary_glyph(row);
-
-        let mut x = f32::from(width) - row_start_x;
-        while x + row_start_x < f32::from(width) {
-            x = x.next_up();
-        }
-        assert!(gpui::px(x + row_start_x) < row_end.position.x);
-
-        let line_height = gpui::px(20.);
-        let position = gpui::point(gpui::px(x), line_height * row as f32 + gpui::px(1.));
-        assert_eq!(
-            line.index_for_position(position, line_height),
-            Err(row_end.index)
-        );
         Ok(())
     }
 

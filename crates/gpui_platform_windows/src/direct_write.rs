@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     ffi::{c_uint, c_void},
     mem::ManuallyDrop,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, Result};
@@ -113,6 +113,7 @@ struct DirectWriteState {
     glyph_utf16_starts_scratch: Vec<usize>,
     run_order_scratch: Vec<(f32, usize)>,
     index_converter: StringIndexConverter,
+    missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
 impl DirectWriteTextSystem {
@@ -168,6 +169,7 @@ impl DirectWriteTextSystem {
                 glyph_utf16_starts_scratch: Vec::new(),
                 run_order_scratch: Vec::new(),
                 index_converter: StringIndexConverter::default(),
+                missing_glyph_sink: None,
             }),
         })
     }
@@ -226,15 +228,21 @@ impl PlatformTextSystem for DirectWriteTextSystem {
             .rasterize_glyph(&self.components, params, raster_bounds)
     }
 
+    fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn MissingGlyphSink>>) {
+        self.state.write().missing_glyph_sink = sink;
+    }
+
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        self.state
-            .write()
+        let mut state = self.state.write();
+        let layout = state
             .layout_line(&self.components, text, font_size, runs)
             .log_err()
             .unwrap_or(LineLayout {
                 font_size,
                 ..Default::default()
-            })
+            });
+        state.report_missing_glyphs(text, runs, &layout);
+        layout
     }
 
     fn recommended_rendering_mode(
@@ -251,6 +259,37 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 }
 
 impl DirectWriteState {
+    /// Reports the graphemes of `layout` that fell back to the `.notdef` glyph, which DirectWrite
+    /// shapes once no font in the fallback chain covers a character.
+    fn report_missing_glyphs(&self, text: &str, font_runs: &[FontRun], layout: &LineLayout) {
+        let Some(sink) = &self.missing_glyph_sink else {
+            return;
+        };
+        let missing_text_indices = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .filter(|glyph| glyph.id == GlyphId(0))
+            .map(|glyph| glyph.index);
+        let missing_glyphs =
+            MissingGlyph::for_text_indices(text, font_runs, missing_text_indices, |font_id| {
+                self.fallback_font_class(font_id)
+            });
+        if !missing_glyphs.is_empty() {
+            sink.report(missing_glyphs);
+        }
+    }
+
+    fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
+        // SAFETY: `font_face` is a valid font face this state owns.
+        let is_monospace = unsafe { self.fonts[font_id.0].font_face.IsMonospacedFont() };
+        if is_monospace.as_bool() {
+            FallbackFontClass::Monospace
+        } else {
+            FallbackFontClass::Proportional
+        }
+    }
+
     fn select_and_cache_font(
         &mut self,
         components: &DirectWriteComponents,

@@ -6,11 +6,15 @@
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontWeight, GlyphId,
-    LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams, SharedString, TextRun, TextSystem,
-    WindowTextSystem, font, px,
+    FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontWeight,
+    GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
+    RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem, font, px,
 };
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    mem,
+    sync::{Arc, Mutex},
+};
 
 const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
 const IBM_PLEX: &[u8] =
@@ -1031,6 +1035,74 @@ impl FaceGlyph {
     }
 }
 
+/// Shaping a line again after adding fonts lays it out afresh instead of returning the layout
+/// cached before, because the added fonts can change which font a run resolves to.
+#[test]
+fn adding_fonts_invalidates_cached_line_layouts() -> Result<()> {
+    let text_system = Arc::new(TextSystem::new(text_system_with_ibm_plex()?));
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let text: SharedString = "cached text".into();
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("IBM Plex Sans"),
+        ..Default::default()
+    }];
+
+    let first_layout = window_text_system.shape_line(text.clone(), px(14.), &runs, None);
+    let cached_layout = window_text_system.shape_line(text.clone(), px(14.), &runs, None);
+    assert!(std::ptr::eq::<LineLayout>(
+        &**first_layout,
+        &**cached_layout
+    ));
+
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+
+    let refreshed_layout = window_text_system.shape_line(text, px(14.), &runs, None);
+    assert!(!std::ptr::eq::<LineLayout>(
+        &**first_layout,
+        &**refreshed_layout
+    ));
+    Ok(())
+}
+
+/// A grapheme no font covers is reported whole to the missing-glyph sink, with the spacing class
+/// of the font its run asked for, and nothing is reported once the sink is removed.
+#[test]
+fn graphemes_no_font_covers_are_reported() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX), Cow::Borrowed(LILEX)])?;
+    let sink = Arc::new(CollectedMissingGlyphs::default());
+    text_system.set_missing_glyph_sink(Some(sink.clone()));
+    let uncovered = UNCOVERED_GRAPHEME;
+    let text = format!("a{uncovered}b");
+    for (family, font_class) in [
+        ("IBM Plex Sans", FallbackFontClass::Proportional),
+        ("Lilex", FallbackFontClass::Monospace),
+    ] {
+        let font_id = text_system.font_id(&font(family))?;
+        let runs = [FontRun {
+            font_id,
+            len: text.len(),
+        }];
+        text_system.layout_line(&text, px(16.), &runs);
+        assert_eq!(
+            sink.take(),
+            [MissingGlyph::new(uncovered.into(), font_class)],
+            "{family}"
+        );
+    }
+
+    text_system.set_missing_glyph_sink(None);
+    let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
+    let runs = [FontRun {
+        font_id,
+        len: text.len(),
+    }];
+    text_system.layout_line(&text, px(16.), &runs);
+    assert_eq!(sink.take(), []);
+    Ok(())
+}
+
 /// The glyph shaped for the character at `index`.
 fn shaped_glyph_at(
     text_system: &dyn PlatformTextSystem,
@@ -1177,4 +1249,27 @@ fn ink_width(
         dilation: 0,
     })?;
     Ok(bounds.size.width.0)
+}
+
+/// A grapheme no font has a glyph for: a noncharacter, which fonts don't map, followed by a
+/// combining mark that most fonts do map.
+const UNCOVERED_GRAPHEME: &str = "\u{10FFFF}\u{0301}";
+
+/// Missing glyphs reported to the sink since the last [`CollectedMissingGlyphs::take`].
+#[derive(Default)]
+struct CollectedMissingGlyphs(Mutex<Vec<MissingGlyph>>);
+
+impl CollectedMissingGlyphs {
+    fn take(&self) -> Vec<MissingGlyph> {
+        mem::take(&mut *self.0.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+}
+
+impl MissingGlyphSink for CollectedMissingGlyphs {
+    fn report(&self, missing_glyphs: Vec<MissingGlyph>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .extend(missing_glyphs);
+    }
 }

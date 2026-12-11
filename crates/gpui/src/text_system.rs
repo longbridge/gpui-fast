@@ -39,6 +39,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use unicode_segmentation::UnicodeSegmentation as _;
 
 /// An opaque identifier for a specific font.
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
@@ -99,6 +100,67 @@ impl MissingGlyph {
     /// Returns the spacing behavior required of a fallback font.
     pub fn font_class(&self) -> FallbackFontClass {
         self.font_class
+    }
+
+    /// Reports each grapheme cluster of `text` that contains one of `missing_text_indices`, the
+    /// byte indices of glyphs that exhausted font fallback, once.
+    ///
+    /// A cluster's class is `font_class` of the font run the cluster's first missing glyph is in.
+    pub fn for_text_indices(
+        text: &str,
+        font_runs: &[FontRun],
+        missing_text_indices: impl IntoIterator<Item = usize>,
+        font_class: impl Fn(FontId) -> FallbackFontClass,
+    ) -> Vec<Self> {
+        let mut missing_text_indices = missing_text_indices.into_iter().peekable();
+        if missing_text_indices.peek().is_none() {
+            return Vec::new();
+        }
+        let mut missing_text_indices = missing_text_indices.collect::<Vec<_>>();
+        missing_text_indices.sort_unstable();
+        missing_text_indices.dedup();
+
+        let mut font_run_index = 0;
+        let mut font_run_end = font_runs.first().map_or(0, |font_run| font_run.len);
+        let mut missing_glyphs = Vec::new();
+        let mut missing_index = 0;
+        for (grapheme_start, grapheme) in text.grapheme_indices(true) {
+            let grapheme_end = grapheme_start + grapheme.len();
+            while missing_text_indices
+                .get(missing_index)
+                .is_some_and(|text_index| *text_index < grapheme_start)
+            {
+                missing_index += 1;
+            }
+            let Some(&text_index) = missing_text_indices.get(missing_index) else {
+                break;
+            };
+            if text_index >= grapheme_end {
+                continue;
+            }
+
+            while font_run_end <= text_index && font_run_index + 1 < font_runs.len() {
+                font_run_index += 1;
+                let Some(font_run) = font_runs.get(font_run_index) else {
+                    break;
+                };
+                font_run_end += font_run.len;
+            }
+            let class = font_runs
+                .get(font_run_index)
+                .or_else(|| font_runs.last())
+                .map_or(FallbackFontClass::Proportional, |font_run| {
+                    font_class(font_run.font_id)
+                });
+            missing_glyphs.push(Self::new(grapheme.to_owned().into(), class));
+            while missing_text_indices
+                .get(missing_index)
+                .is_some_and(|text_index| *text_index < grapheme_end)
+            {
+                missing_index += 1;
+            }
+        }
+        missing_glyphs
     }
 }
 
@@ -1621,6 +1683,40 @@ mod missing_glyph_tests {
 
         assert!(reporter.sender.is_closed());
         assert!(reporter.sender.is_empty());
+    }
+
+    #[test]
+    fn missing_glyphs_are_reported_once_per_grapheme_with_their_run_class() {
+        let text = "x\u{0301}ab\u{0301}";
+        let runs = [
+            FontRun {
+                len: "x\u{0301}".len(),
+                font_id: FontId(0),
+            },
+            FontRun {
+                len: "ab\u{0301}".len(),
+                font_id: FontId(1),
+            },
+        ];
+        let font_class = |font_id| {
+            if font_id == FontId(1) {
+                FallbackFontClass::Monospace
+            } else {
+                FallbackFontClass::Proportional
+            }
+        };
+        let b_mark = "x\u{0301}ab".len();
+
+        let missing_glyphs =
+            MissingGlyph::for_text_indices(text, &runs, [b_mark, 0, "x".len(), b_mark], font_class);
+
+        assert_eq!(
+            missing_glyphs,
+            [
+                MissingGlyph::new("x\u{0301}".into(), FallbackFontClass::Proportional),
+                MissingGlyph::new("b\u{0301}".into(), FallbackFontClass::Monospace),
+            ]
+        );
     }
 
     fn missing_glyph_channel() -> (MissingGlyphReporter, MissingGlyphReceiver) {
