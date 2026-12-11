@@ -369,6 +369,10 @@ No application-specific timeline policy belongs here.
   the popups could not see. `WaylandWindow::popup_host`, one line in
   `set_focused` and `request_redraw` made `pub(crate)` connect it.
 
+- `ScrollDelta::Pages` carries Windows' page-wheel detents, including fractional
+  detents, across the platform boundary. `ScrollDelta::pixel_delta_for_viewport`
+  lets built-in and custom scroll containers resolve them in their own viewport.
+
 When the check fails, move the change into a `fast/` module and leave a hook
 behind that names it; use `git diff <import_commit> -- <file>` to see what
 differs.

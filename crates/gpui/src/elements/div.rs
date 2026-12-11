@@ -3534,7 +3534,13 @@ impl Interactivity {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
+                    let mut delta = crate::fast::page_wheel::div_delta(
+                        event.delta,
+                        line_height,
+                        hitbox.bounds.size,
+                        overflow,
+                        restrict_scroll_to_axis,
+                    );
 
                     if restrict_scroll_to_axis
                         && event.delta.precise()
@@ -3577,8 +3583,12 @@ impl Interactivity {
                     ) {
                         return;
                     }
-                    scroll_offset.y += delta_y;
-                    scroll_offset.x += delta_x;
+                    *scroll_offset = crate::fast::page_wheel::div_offset(
+                        *scroll_offset,
+                        event.delta,
+                        point(delta_x, delta_y),
+                        fast_scroll_max,
+                    );
                     if *scroll_offset != old_scroll_offset {
                         crate::fast::retained::invalidate_retained_subtrees(window, &subtrees);
                         crate::fast::layers::invalidate::note_scrolled(window, &fast_container);

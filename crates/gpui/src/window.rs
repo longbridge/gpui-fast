@@ -8304,16 +8304,10 @@ impl Window {
                 }
             });
         } else if let Some(event) = event.downcast_ref::<crate::ScrollEvent>() {
-            // This should be kept in sync with SCROLL_LINES in x11 platform.
-            const SCROLL_LINES: f32 = 3.0;
-            const SCROLL_PIXELS_PER_LAYER: f32 = 36.0;
-            let delta_y = event
-                .delta
-                .pixel_delta(px(SCROLL_PIXELS_PER_LAYER / SCROLL_LINES))
-                .y;
+            let fast_depth_delta = crate::fast::page_wheel::inspector_depth_delta(event.delta);
             inspector.update(cx, |inspector, _cx| {
                 if let Some(depth) = inspector.pick_depth.as_mut() {
-                    *depth += f32::from(delta_y) / SCROLL_PIXELS_PER_LAYER;
+                    *depth += fast_depth_delta;
                     let max_depth = self.mouse_hit_test.ids.len() as f32 - 0.5;
                     if *depth < 0.0 {
                         *depth = 0.0;

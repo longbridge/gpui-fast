@@ -10,8 +10,8 @@
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollDelta, ScrollEvent, Size, Style, StyleRefinement, Styled,
-    Window, point, px, size,
+    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px,
+    size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -896,24 +896,30 @@ impl StateInner {
     fn scroll(
         &mut self,
         scroll_top: &ListOffset,
-        height: Pixels,
-        delta: Point<Pixels>,
+        fast_viewport: Size<Pixels>,
+        fast_wheel: &mut crate::fast::page_wheel::ListWheelScroll,
         current_view: EntityId,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let fast_delta_y =
+            crate::fast::page_wheel::ListWheelScroll::pixel_delta(fast_wheel, fast_viewport);
         // Drop scroll events after a reset, since we can't calculate
         // the new logical scroll top without the item heights
-        if self.reset || delta.y == px(0.) {
+        if self.reset || fast_delta_y == px(0.) {
             return;
         }
 
+        let height = fast_viewport.height;
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta.y)
-            .max(px(0.))
-            .min(scroll_max);
+        let new_scroll_top = crate::fast::page_wheel::ListWheelScroll::scroll_top(
+            fast_wheel,
+            fast_delta_y,
+            scroll_max,
+            || self.scroll_top(scroll_top),
+        );
 
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.set_scroll_anchor(None);
@@ -921,7 +927,7 @@ impl StateInner {
             self.set_scroll_anchor(Some(self.list_offset_at_y(new_scroll_top)));
         }
 
-        if delta.y > px(0.) {
+        if fast_delta_y > px(0.) {
             self.follow_state.stop_following();
         }
 
@@ -1723,18 +1729,17 @@ impl Element for List {
         // to prevent the list from scrolling. This matches the ordering of
         // div-based scroll containers.
         let list_state = self.state.clone();
-        let height = bounds.size.height;
+        let fast_viewport = bounds.size;
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
-        let mut accumulated_scroll_delta = ScrollDelta::default();
+        let mut fast_wheel = crate::fast::page_wheel::ListWheelScroll::default();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
-                let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
+                crate::fast::page_wheel::ListWheelScroll::accumulate(&mut fast_wheel, event.delta);
                 list_state.0.borrow_mut().scroll(
                     &scroll_top,
-                    height,
-                    pixel_delta,
+                    fast_viewport,
+                    &mut fast_wheel,
                     current_view,
                     window,
                     cx,
