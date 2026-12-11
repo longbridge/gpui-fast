@@ -694,11 +694,11 @@ impl WindowsWindowInner {
         }
     }
 
-    fn update_ime_enabled(&self, handle: HWND) {
+    pub(crate) fn update_ime_enabled(&self, handle: HWND) {
         let ime_enabled = self
             .with_input_handler(|input_handler| input_handler.query_accepts_text_input())
             .unwrap_or(false);
-        if ime_enabled == self.state.ime_enabled.get() {
+        if !crate::fast::teardown::should_update_ime(self, ime_enabled) {
             return;
         }
         self.state.ime_enabled.set(ime_enabled);
@@ -717,9 +717,7 @@ impl WindowsWindowInner {
                         .ok()
                         .log_err();
                 }
-                ImmAssociateContextEx(handle, HIMC::default(), 0)
-                    .ok()
-                    .log_err();
+                crate::fast::teardown::disassociate_ime(self, handle);
             }
         }
     }
@@ -1423,7 +1421,7 @@ impl WindowsWindowInner {
         });
 
         self.state.callbacks.request_frame.set(Some(request_frame));
-        self.update_ime_enabled(handle);
+        crate::fast::teardown::update_ime_enabled(self, handle);
         #[cfg(test)]
         crate::fast::native_tests::paint_done(handle);
 

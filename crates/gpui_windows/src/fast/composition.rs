@@ -10,6 +10,11 @@ use crate::WindowsWindow;
 
 /// Forwarded to by `WindowsWindow::draw_composed`.
 pub(crate) fn draw_composed(window: &WindowsWindow, scene: ComposedScene<'_>) {
+    if window.state.fast_teardown.destroyed() {
+        return;
+    }
+    #[cfg(test)]
+    super::native_tests::about_to_draw(window);
     let background_appearance = window.state.background_appearance.get();
     gpui_d3d11::fast::composition::draw_composed(
         &mut window.state.renderer.borrow_mut(),
