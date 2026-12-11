@@ -100,6 +100,10 @@ impl WindowsDisplay {
         self.scale_factor
     }
 
+    pub(crate) fn dpi(&self) -> u32 {
+        (self.scale_factor * USER_DEFAULT_SCREEN_DPI as f32).round() as u32
+    }
+
     /// Check if the center point of given bounds is inside this monitor
     pub fn check_given_bounds(&self, bounds: Bounds<Pixels>) -> bool {
         let center = bounds.center();

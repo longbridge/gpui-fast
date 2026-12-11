@@ -2902,7 +2902,9 @@ pub struct WindowOptions {
 )]
 #[allow(missing_docs)]
 pub struct WindowParams {
-    pub bounds: Bounds<Pixels>,
+    /// Whether the window opens windowed, maximized or fullscreen, and its
+    /// bounds when windowed or restored.
+    pub window_bounds: WindowBounds,
 
     /// The titlebar configuration of the window
     #[cfg_attr(feature = "wayland", allow(dead_code))]

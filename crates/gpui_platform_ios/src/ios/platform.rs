@@ -259,8 +259,14 @@ impl Platform for IosPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        let window_bounds = options.window_bounds;
         let window = Box::new(IosWindow::new(handle, options, &self.0)?);
         window.register();
+        match window_bounds {
+            gpui::WindowBounds::Maximized(_) => window.zoom(),
+            gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
+            gpui::WindowBounds::Windowed(_) => {}
+        }
         Ok(window)
     }
 

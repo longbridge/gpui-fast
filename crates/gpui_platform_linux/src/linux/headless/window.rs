@@ -48,7 +48,7 @@ impl raw_window_handle::HasDisplayHandle for HeadlessWindow {
 impl HeadlessWindow {
     pub(crate) fn new(params: WindowParams, lease: Rc<()>) -> Self {
         Self(Rc::new(RefCell::new(HeadlessWindowState {
-            bounds: params.bounds,
+            bounds: params.window_bounds.get_bounds(),
             _lease: lease,
             input_handler: None,
             title: None,

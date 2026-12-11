@@ -422,6 +422,7 @@ impl Platform for WebPlatform {
         let canvas = prepared_window.canvas;
         let canvas_for_cleanup = canvas.clone();
 
+        let window_bounds = params.window_bounds;
         let window = WebWindow::new(
             handle,
             params,
@@ -436,6 +437,11 @@ impl Platform for WebPlatform {
             Ok(window) => {
                 self.window_lifecycle.set(WebWindowLifecycle::Open);
                 *self.active_window.borrow_mut() = Some(handle);
+                match window_bounds {
+                    gpui::WindowBounds::Maximized(_) => window.zoom(),
+                    gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
+                    gpui::WindowBounds::Windowed(_) => {}
+                }
                 Ok(Box::new(window))
             }
             Err(error) => {

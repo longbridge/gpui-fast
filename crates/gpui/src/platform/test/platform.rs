@@ -610,6 +610,7 @@ impl Platform for TestPlatform {
             Some(factory) => factory()?,
             None => None,
         };
+        let window_bounds = params.window_bounds;
         let window = TestWindow::new(
             handle,
             params,
@@ -618,6 +619,11 @@ impl Platform for TestPlatform {
                 .unwrap_or_else(|| Rc::new(TestDisplay::new())),
             renderer,
         );
+        match window_bounds {
+            crate::WindowBounds::Maximized(_) => crate::PlatformWindow::zoom(&window),
+            crate::WindowBounds::Fullscreen(_) => crate::PlatformWindow::toggle_fullscreen(&window),
+            crate::WindowBounds::Windowed(_) => {}
+        }
         Ok(Box::new(window))
     }
 

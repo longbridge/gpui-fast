@@ -121,7 +121,7 @@ impl TestWindow {
         };
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
-            bounds: params.bounds,
+            bounds: params.window_bounds.get_bounds(),
             display,
             platform,
             handle,

@@ -199,7 +199,11 @@ impl WaylandSurfaceState {
             }
 
             return Ok(WaylandSurfaceState::LayerShell(
-                WaylandLayerSurfaceState::new(layer_surface, options.anchor, params.bounds.size),
+                WaylandLayerSurfaceState::new(
+                    layer_surface,
+                    options.anchor,
+                    params.window_bounds.get_bounds().size,
+                ),
             ));
         }
 
@@ -211,7 +215,7 @@ impl WaylandSurfaceState {
             let positioner = build_popup_positioner(
                 globals,
                 options,
-                params.bounds.size,
+                params.window_bounds.get_bounds().size,
                 parent.window_geometry(),
             );
 
@@ -600,7 +604,7 @@ impl WaylandWindowState {
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
     ) -> anyhow::Result<Self> {
-        let mut bounds = options.bounds;
+        let mut bounds = options.window_bounds.get_bounds();
         if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
             // Zero is a protocol request for layer-shell, but not a valid drawable dimension.
             bounds.size = bounds

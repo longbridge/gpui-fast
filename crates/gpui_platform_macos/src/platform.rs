@@ -767,7 +767,8 @@ impl Platform for MacPlatform {
             )
         };
 
-        Ok(Box::new(MacWindow::open(
+        let window_bounds = options.window_bounds;
+        let window = MacWindow::open(
             handle,
             options,
             cursor_visible,
@@ -775,7 +776,13 @@ impl Platform for MacPlatform {
             background_executor,
             renderer_context,
             self.1,
-        )?))
+        )?;
+        match window_bounds {
+            gpui::WindowBounds::Maximized(_) => window.zoom(),
+            gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
+            gpui::WindowBounds::Windowed(_) => {}
+        }
+        Ok(Box::new(window))
     }
 
     fn window_appearance(&self) -> WindowAppearance {
