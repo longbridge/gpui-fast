@@ -77,3 +77,4 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+gpui_d3d11 = { workspace = true, features = ["test-support"] }

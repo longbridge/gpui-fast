@@ -81,6 +81,7 @@ pub fn release_dynamic_texture_device() {
 
 /// The current back-buffer dimensions reported by the window's DXGI swap chain,
 /// for `gpui_windows` tests verifying swap-chain resizes.
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn swap_chain_size(renderer: &crate::D3D11Renderer) -> Option<(u32, u32)> {
     let resources = renderer.resources.as_ref()?;
