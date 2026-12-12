@@ -1,4 +1,4 @@
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 mod desktop {
     use anyhow::Context as _;
     use gpui::{
@@ -16,7 +16,7 @@ mod desktop {
     }
 
     pub fn run() -> anyhow::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let expected_compositor =
             std::env::var("GPUI_SMOKE_COMPOSITOR").context("Reading GPUI_SMOKE_COMPOSITOR")?;
 
@@ -26,7 +26,7 @@ mod desktop {
             .run({
                 let outcome = outcome.clone();
                 move |cx: &mut App| {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     if cx.compositor_name() != expected_compositor {
                         *outcome.borrow_mut() = Some(Err(anyhow::anyhow!(
                             "Expected {expected_compositor}, got {}",
@@ -77,7 +77,7 @@ mod desktop {
 
 fn main() -> anyhow::Result<()> {
     cfg_select! {
-        any(target_os = "linux", target_os = "windows") => desktop::run(),
-        _ => anyhow::bail!("This smoke example requires Linux or Windows"),
+        any(target_os = "linux", target_os = "freebsd", target_os = "windows") => desktop::run(),
+        _ => anyhow::bail!("This smoke example requires Linux, FreeBSD, or Windows"),
     }
 }

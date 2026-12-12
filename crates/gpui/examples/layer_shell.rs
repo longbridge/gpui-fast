@@ -1,11 +1,10 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
 fn run_example() {
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    example::main();
-
-    #[cfg(not(all(target_os = "linux", feature = "wayland")))]
-    panic!("This example requires the `wayland` feature and a linux system.");
+    cfg_select! {
+        all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland") => example::main(),
+        _ => panic!("This example requires the `wayland` feature on Linux or FreeBSD."),
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -20,7 +19,7 @@ pub fn start() {
     run_example();
 }
 
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 mod example {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
