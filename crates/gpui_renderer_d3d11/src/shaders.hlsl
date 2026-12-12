@@ -1187,7 +1187,7 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
 
 struct Underline {
     uint order;
-    uint pad;
+    float wave_thickness;
     Bounds bounds;
     Bounds content_mask;
     Hsla color;
@@ -1231,8 +1231,8 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
     float2 origin = underline.bounds.origin;
 
     float2 st = ((input.position.xy - origin) / underline.bounds.size.y) - float2(0., 0.5);
-    float frequency = (M_PI_F * WAVE_FREQUENCY * underline.thickness) / underline.bounds.size.y;
-    float amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
+    float frequency = (M_PI_F * WAVE_FREQUENCY * underline.wave_thickness) / underline.bounds.size.y;
+    float amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
 
     float sine = sin(st.x * frequency) * amplitude;
     float dSine = cos(st.x * frequency) * amplitude * frequency;

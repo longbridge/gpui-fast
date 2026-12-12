@@ -988,7 +988,10 @@ impl From<Quad> for Primitive {
 #[expect(missing_docs)]
 pub struct Underline {
     pub order: DrawOrder,
-    pub pad: u32, // align to 8 bytes
+    /// The requested thickness in device pixels, before `thickness` is rounded to whole device
+    /// pixels. A wavy underline's period and amplitude scale with it, so the wave keeps its
+    /// logical size at every scale factor.
+    pub wave_thickness: ScaledPixels,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
@@ -1437,7 +1440,7 @@ mod tests {
     fn underline(x: f32) -> Underline {
         Underline {
             order: 0,
-            pad: 0,
+            wave_thickness: ScaledPixels(1.),
             bounds: square(x),
             content_mask: ContentMask { bounds: square(x) },
             color: Hsla::default(),

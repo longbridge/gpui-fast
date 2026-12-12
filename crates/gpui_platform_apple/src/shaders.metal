@@ -651,8 +651,8 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
 
   float2 st = ((input.position.xy - origin) / underline.bounds.size.height) -
               float2(0., 0.5);
-  float frequency = (M_PI_F * WAVE_FREQUENCY * underline.thickness) / underline.bounds.size.height;
-  float amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.height;
+  float frequency = (M_PI_F * WAVE_FREQUENCY * underline.wave_thickness) / underline.bounds.size.height;
+  float amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.height;
 
   float sine = sin(st.x * frequency) * amplitude;
   float dSine = cos(st.x * frequency) * amplitude * frequency;
