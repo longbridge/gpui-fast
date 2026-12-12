@@ -901,6 +901,8 @@ impl WindowButtonLayout {
                     "minimize" => Some(WindowButton::Minimize),
                     "maximize" => Some(WindowButton::Maximize),
                     "close" => Some(WindowButton::Close),
+                    // Valid GNOME and GTK names that GPUI doesn't draw.
+                    "appmenu" | "menu" | "icon" | "spacer" => None,
                     other => {
                         unrecognized.push(other.to_string());
                         None
@@ -4438,5 +4440,21 @@ mod tests {
     #[test]
     fn test_window_button_layout_parse_all_invalid() {
         assert!(WindowButtonLayout::parse("asdfghjkl").is_err());
+    }
+
+    #[test]
+    fn test_window_button_layout_parse_only_undrawn_gnome_buttons() {
+        for case in ["appmenu:", "menu:spacer", "icon:appmenu"] {
+            let layout = WindowButtonLayout::parse(case).unwrap();
+            assert_eq!(layout.left, [None, None, None], "{case}");
+            assert_eq!(layout.right, [None, None, None], "{case}");
+        }
+    }
+
+    #[test]
+    fn test_window_button_layout_parse_undrawn_left_with_drawn_right() {
+        let layout = WindowButtonLayout::parse("appmenu:close").unwrap();
+        assert_eq!(layout.left, [None, None, None]);
+        assert_eq!(layout.right, [Some(WindowButton::Close), None, None]);
     }
 }
