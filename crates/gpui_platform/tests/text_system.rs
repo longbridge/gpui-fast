@@ -874,7 +874,7 @@ fn opentype_features_apply_by_default_or_on_request() -> Result<()> {
         let applies = |value: Option<u32>| -> Result<bool> {
             let font_id = match value {
                 Some(value) => text_system.font_id(&Font {
-                    features: FontFeatures(Arc::new(vec![(tag.to_string(), value)])),
+                    features: FontFeatures::new([(tag.parse()?, value)]),
                     ..font(family)
                 })?,
                 None => plain_font_id,

@@ -119,7 +119,7 @@ fn generate_feature_array(features: &FontFeatures) -> CFMutableArrayRef {
                 kCTFontOpenTypeFeatureTag as *const _,
                 kCTFontOpenTypeFeatureValue as *const _,
             ];
-            let tag = CFString::new(tag);
+            let tag = CFString::new(tag.as_ref());
             let value = CFNumber::from(*value as i32);
             let values = [tag.as_CFTypeRef(), value.as_CFTypeRef()];
             let dict = CFDictionaryCreate(

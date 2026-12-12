@@ -72,6 +72,7 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
 struct FontInfo {
     font_family_h: HSTRING,
     font_face: IDWriteFontFace3,
+    face_info: FontFaceInfo,
     features: IDWriteTypography,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
@@ -281,13 +282,7 @@ impl DirectWriteState {
     }
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
-        // SAFETY: `font_face` is a valid font face this state owns.
-        let is_monospace = unsafe { self.fonts[font_id.0].font_face.IsMonospacedFont() };
-        if is_monospace.as_bool() {
-            FallbackFontClass::Monospace
-        } else {
-            FallbackFontClass::Proportional
-        }
+        self.fonts[font_id.0].face_info.fallback_class()
     }
 
     fn select_and_cache_font(
@@ -524,6 +519,7 @@ impl DirectWriteState {
                 });
                 let font_info = FontInfo {
                     font_family_h: font_family_h.clone(),
+                    face_info: font_face_info(&font_face),
                     font_face,
                     features: direct_write_features,
                     fallbacks,
@@ -1562,8 +1558,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 context.push_run(run_left, ShapedRun { font_id, glyphs });
             }
         } else {
-            let color_font = unsafe { font_face.IsColorFont().as_bool() };
-
+            let face_info = &context.text_system.fonts[font_id.0].face_info;
             let glyph_ids = unsafe {
                 slice_from_nullable(
                     glyphrun.glyphIndices,
@@ -1603,8 +1598,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             let mut advance = 0.0;
             let glyphs = glyph_ids.iter().enumerate().map(|(glyph_idx, glyph_id)| {
                 let id = GlyphId(*glyph_id as u32);
-                let is_emoji =
-                    color_font && is_color_glyph(font_face, id, &context.components.factory);
+                let is_emoji = face_info.is_color_glyph(id);
                 let glyph_advance = glyph_advances[glyph_idx];
                 let offset = glyph_offsets[glyph_idx];
                 let x = if is_rtl {
@@ -1932,7 +1926,15 @@ fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<F
 /// DirectWrite always applies, so these are listed explicitly. They match the features CoreText
 /// and HarfBuzz apply to every script; DirectWrite applies `curs`, `abvm` and `blwm` only to some
 /// scripts on its own.
-const DEFAULT_FEATURES: [&str; 7] = ["liga", "clig", "calt", "kern", "curs", "abvm", "blwm"];
+const DEFAULT_FEATURES: [FontFeatureTag; 7] = [
+    FontFeatureTag::expect_valid(*b"liga"),
+    FontFeatureTag::expect_valid(*b"clig"),
+    FontFeatureTag::CALT,
+    FontFeatureTag::expect_valid(*b"kern"),
+    FontFeatureTag::expect_valid(*b"curs"),
+    FontFeatureTag::expect_valid(*b"abvm"),
+    FontFeatureTag::expect_valid(*b"blwm"),
+];
 
 // https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ne-dwrite-dwrite_font_feature_tag
 fn apply_font_features(
@@ -1944,34 +1946,15 @@ fn apply_font_features(
         .into_iter()
         .filter(|default| !tag_values.iter().any(|(tag, _)| tag == default))
         .map(|default| (default, 1));
-    let requested = tag_values.iter().map(|(tag, value)| (tag.as_str(), *value));
-    for (tag, value) in requested.chain(defaults) {
-        unsafe {
-            direct_write_features.AddFontFeature(make_direct_write_feature(tag, value))?;
-        }
+    for (tag, value) in tag_values.iter().copied().chain(defaults) {
+        let feature = DWRITE_FONT_FEATURE {
+            nameTag: DWRITE_FONT_FEATURE_TAG(u32::from_le_bytes(tag.to_bytes())),
+            parameter: value,
+        };
+        // SAFETY: `feature` is a plain value DirectWrite copies.
+        unsafe { direct_write_features.AddFontFeature(feature)? };
     }
     Ok(())
-}
-
-#[inline]
-const fn make_direct_write_feature(feature_name: &str, parameter: u32) -> DWRITE_FONT_FEATURE {
-    let tag = make_direct_write_tag(feature_name);
-    DWRITE_FONT_FEATURE {
-        nameTag: tag,
-        parameter,
-    }
-}
-
-#[inline]
-const fn make_open_type_tag(tag_name: &str) -> u32 {
-    let bytes = tag_name.as_bytes();
-    debug_assert!(bytes.len() == 4);
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-
-#[inline]
-const fn make_direct_write_tag(tag_name: &str) -> DWRITE_FONT_FEATURE_TAG {
-    DWRITE_FONT_FEATURE_TAG(make_open_type_tag(tag_name))
 }
 
 #[inline]
@@ -2047,42 +2030,47 @@ fn get_system_ui_font_name() -> SharedString {
     }
 }
 
-// One would think that with newer DirectWrite method: IDWriteFontFace4::GetGlyphImageFormats
-// but that doesn't seem to work for some glyphs, say ❤
-fn is_color_glyph(
-    font_face: &IDWriteFontFace3,
-    glyph_id: GlyphId,
-    factory: &IDWriteFactory5,
-) -> bool {
-    let glyph_run = DWRITE_GLYPH_RUN {
-        fontFace: ManuallyDrop::new(Some(unsafe { std::ptr::read(&****font_face) })),
-        fontEmSize: 14.0,
-        glyphCount: 1,
-        glyphIndices: &(glyph_id.0 as u16),
-        glyphAdvances: &0.0,
-        glyphOffsets: &DWRITE_GLYPH_OFFSET {
-            advanceOffset: 0.0,
-            ascenderOffset: 0.0,
-        },
-        isSideways: BOOL(0),
-        bidiLevel: 0,
-    };
+/// The glyphs DirectWrite draws in color: `color_layers` asks it only for `COLR` version 0
+/// layers.
+const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
+    colr: ColrSupport::Layers,
+    bitmaps: ColorBitmapSupport::NotDrawn,
+};
+
+fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
+    FontFaceInfo::from_tables(|tag| font_table(font_face, tag), COLOR_GLYPH_SUPPORT)
+}
+
+/// A copy of the font table with the given tag, if the face has it.
+fn font_table(font_face: &IDWriteFontFace3, tag: [u8; 4]) -> Option<Vec<u8>> {
+    let mut data = std::ptr::null_mut();
+    let mut size = 0;
+    let mut table_context = std::ptr::null_mut();
+    let mut exists = BOOL(0);
+    // SAFETY: the out pointers are valid for the duration of the call.
     unsafe {
-        factory.TranslateColorGlyphRun(
-            Vector2::default(),
-            &glyph_run as _,
-            None,
-            DWRITE_GLYPH_IMAGE_FORMATS_COLR
-                | DWRITE_GLYPH_IMAGE_FORMATS_SVG
-                | DWRITE_GLYPH_IMAGE_FORMATS_PNG
-                | DWRITE_GLYPH_IMAGE_FORMATS_JPEG
-                | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8,
-            DWRITE_MEASURING_MODE_NATURAL,
-            None,
-            0,
+        font_face.TryGetFontTable(
+            u32::from_le_bytes(tag),
+            &mut data,
+            &mut size,
+            &mut table_context,
+            &mut exists,
         )
     }
-    .is_ok()
+    .log_err()?;
+    if !exists.as_bool() {
+        return None;
+    }
+    let table = if data.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: DirectWrite keeps the `size` bytes at `data` alive until the table context is
+        // released below.
+        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec()
+    };
+    // SAFETY: `table_context` came from the `TryGetFontTable` call above and is released once.
+    unsafe { font_face.ReleaseFontTable(table_context) };
+    Some(table)
 }
 
 const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
@@ -2099,7 +2087,7 @@ mod tests {
     };
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::Result;
-    use gpui::{Font, FontRun, FontWeight, PlatformTextSystem, px};
+    use gpui::{Font, FontRun, FontWeight, GlyphId, PlatformTextSystem, RenderGlyphParams, px};
     use windows::Win32::Graphics::DirectWrite::{
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
     };
@@ -2491,6 +2479,85 @@ mod tests {
         assert_eq!(super::get_name(names, &simplified_chinese)?, "測試字型");
         let names: IDWriteLocalizedStrings = LocalizedNames(Vec::new()).into();
         assert!(super::get_name(names, &simplified_chinese).is_err());
+        Ok(())
+    }
+
+    /// Glyphs are shaped as emoji exactly when `color_layers`, which draws them, finds `COLR`
+    /// layers for them. Checks every glyph of the system emoji font, whose `COLR` table also
+    /// has version 1 paint graphs.
+    #[test]
+    fn emoji_font_color_glyphs_are_the_glyphs_drawn_in_color() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&Font {
+            family: "Segoe UI Emoji".into(),
+            ..Default::default()
+        })?;
+        let state = fonts.state.read();
+        let font = &state.fonts[font_id.0];
+        assert_eq!(font.font_family_h, "Segoe UI Emoji");
+        // SAFETY: `font_face` is a valid font face the state owns.
+        let glyph_count = unsafe { font.font_face.GetGlyphCount() };
+        let mut mismatches = Vec::new();
+        let mut color_glyph_count = 0;
+        for glyph_id in (0..u32::from(glyph_count)).map(GlyphId) {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(16.),
+                subpixel_variant: Default::default(),
+                scale_factor: 1.,
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let drawn_in_color = !state.color_layers(&fonts.components, &params)?.is_empty();
+            let is_color_glyph = font.face_info.is_color_glyph(glyph_id);
+            color_glyph_count += usize::from(is_color_glyph);
+            if drawn_in_color != is_color_glyph {
+                mismatches.push((glyph_id, is_color_glyph));
+            }
+        }
+        assert!(color_glyph_count > 1000, "{color_glyph_count} color glyphs");
+        assert_eq!(mismatches, []);
+        Ok(())
+    }
+
+    /// The old per-glyph check didn't find `❤` with `IDWriteFontFace4::GetGlyphImageFormats`,
+    /// so cover it and other emoji DirectWrite picks the emoji font for, in text and emoji
+    /// presentation.
+    #[test]
+    fn emoji_are_shaped_as_color_glyphs() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        for family in ["Segoe UI", "Consolas"] {
+            let font_id = fonts.font_id(&Font {
+                family: family.into(),
+                ..Default::default()
+            })?;
+            for text in [
+                "\u{2764}",
+                "\u{2764}\u{FE0F}",
+                "\u{1F600}",
+                "\u{1F44D}\u{1F3FD}",
+            ] {
+                let layout = fonts.layout_line(
+                    text,
+                    px(16.),
+                    &[FontRun {
+                        font_id,
+                        len: text.len(),
+                    }],
+                );
+                let glyphs = layout
+                    .runs
+                    .iter()
+                    .flat_map(|run| &run.glyphs)
+                    .collect::<Vec<_>>();
+                let [glyph] = glyphs[..] else {
+                    panic!("expected one glyph for {text:?} in {family}, got {glyphs:?}");
+                };
+                assert!(glyph.is_emoji, "{text:?} in {family} isn't an emoji");
+            }
+        }
         Ok(())
     }
 }

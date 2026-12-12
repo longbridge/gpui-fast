@@ -4,10 +4,11 @@ use cosmic_text::{
     FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
 };
 use gpui::{
-    Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
-    FontMetrics, FontRun, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
-    PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
-    ShapedRun, SharedString, Size, TextRenderingMode, point, size,
+    Bounds, ColorBitmapSupport, ColorGlyphSupport, ColrSupport, DevicePixels, FallbackFontClass,
+    Font, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, GlyphId,
+    IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
+    RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph, ShapedRun,
+    SharedString, Size, TextRenderingMode, point, size,
 };
 
 use gpui_util::collections::FxHashMap;
@@ -19,7 +20,6 @@ use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
 };
-use ttf_parser::RasterImageFormat;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
@@ -74,7 +74,7 @@ struct CosmicTextSystemState {
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
-    color_glyphs: ColorGlyphs,
+    face_info: FontFaceInfo,
     /// Every face of each fallback family, in the order the families were
     /// requested, so a character any face covers falls back to its family.
     /// Each family's faces are ordered by how closely they match this face,
@@ -488,7 +488,7 @@ impl CosmicTextSystemState {
             })
             .collect::<SmallVec<[_; 4]>>();
 
-        let cosmic_features = cosmic_font_features(features)?;
+        let cosmic_features = cosmic_font_features(features);
 
         let mut loaded_font_ids = SmallVec::new();
         for (database_id, postscript_name, (weight, weight_axis)) in families {
@@ -547,7 +547,7 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: cosmic_features.clone(),
-                color_glyphs: ColorGlyphs::of(self.font_system.db(), database_id),
+                face_info: font_face_info(self.font_system.db(), database_id),
                 user_fallback_chain,
                 weight,
                 requested_weight: weight,
@@ -578,7 +578,7 @@ impl CosmicTextSystemState {
         let LoadedFont {
             font,
             features,
-            color_glyphs,
+            face_info,
             user_fallback_chain,
             weight: loaded_weight,
             requested_weight: loaded_requested_weight,
@@ -614,7 +614,7 @@ impl CosmicTextSystemState {
 
         let weight_axis = *weight_axis;
         let features = features.clone();
-        let color_glyphs = color_glyphs.clone();
+        let face_info = face_info.clone();
         let (font, coords) = if weight == *loaded_weight {
             (Arc::clone(font), coords.clone())
         } else {
@@ -629,7 +629,7 @@ impl CosmicTextSystemState {
         self.loaded_fonts.push(LoadedFont {
             font,
             features,
-            color_glyphs,
+            face_info,
             user_fallback_chain,
             weight,
             requested_weight,
@@ -903,7 +903,7 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: CosmicFontFeatures::new(),
-                color_glyphs: ColorGlyphs::of(self.font_system.db(), id),
+                face_info: font_face_info(self.font_system.db(), id),
                 user_fallback_chain: Arc::from(Vec::new()),
                 weight,
                 requested_weight: weight,
@@ -1146,7 +1146,9 @@ impl CosmicTextSystemState {
                     (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
                 ),
                 index: glyph.start,
-                is_emoji: loaded_font.color_glyphs.contains(glyph.glyph_id),
+                is_emoji: loaded_font
+                    .face_info
+                    .is_color_glyph(GlyphId(glyph.glyph_id.into())),
             };
 
             if let Some(last_run) = runs
@@ -1194,17 +1196,7 @@ impl CosmicTextSystemState {
     }
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
-        let loaded_font = self.loaded_font(font_id);
-        let is_monospace = self
-            .font_system
-            .db()
-            .face(loaded_font.font.id())
-            .is_some_and(|face| face.monospaced);
-        if is_monospace {
-            FallbackFontClass::Monospace
-        } else {
-            FallbackFontClass::Proportional
-        }
+        self.loaded_font(font_id).face_info.fallback_class()
     }
 }
 
@@ -1430,20 +1422,12 @@ fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
         .is_some_and(|loaded| loaded.font.as_swash().charmap().map(ch) != 0)
 }
 
-fn cosmic_font_features(features: &FontFeatures) -> Result<CosmicFontFeatures> {
+fn cosmic_font_features(features: &FontFeatures) -> CosmicFontFeatures {
     let mut result = CosmicFontFeatures::new();
-    for feature in features.0.iter() {
-        let name_bytes: [u8; 4] = feature
-            .0
-            .as_bytes()
-            .try_into()
-            .context("Incorrect feature flag format")?;
-
-        let tag = cosmic_text::FeatureTag::new(&name_bytes);
-
-        result.set(tag, feature.1);
+    for &(tag, value) in features.tag_value_list() {
+        result.set(cosmic_text::FeatureTag::new(&tag.to_bytes()), value);
     }
-    Ok(result)
+    result
 }
 
 #[cfg(feature = "font-kit")]
@@ -1484,84 +1468,19 @@ fn face_info_into_properties(
     }
 }
 
-/// The glyphs swash draws in color, from the font's `COLR` version 0 layers and its
-/// `CBDT` and `sbix` images, in ascending order.
-#[derive(Clone, Default)]
-struct ColorGlyphs(Box<[u16]>);
+/// The glyphs swash draws in color: it draws `COLR` version 0 layers but not version 1 paint
+/// graphs (<https://github.com/dfrg/swash/issues/21>), so a glyph with only a paint graph is drawn
+/// from its outline, in the text color.
+const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
+    colr: ColrSupport::Layers,
+    bitmaps: ColorBitmapSupport::Drawn,
+};
 
-impl ColorGlyphs {
-    fn of(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> Self {
-        db.with_face_data(id, |data, face_index| {
-            ttf_parser::Face::parse(data, face_index)
-                .map(|face| Self::of_face(&face))
-                .unwrap_or_default()
-        })
-        .unwrap_or_default()
-    }
-
-    fn of_face(face: &ttf_parser::Face) -> Self {
-        let tables = face.tables();
-        if tables.colr.is_none() && tables.cbdt.is_none() && tables.sbix.is_none() {
-            return Self::default();
-        }
-        let colr_layered_glyphs = colr_v0_base_glyphs(face).unwrap_or_default();
-        let has_color_image = |glyph_id| {
-            face.glyph_raster_image(glyph_id, u16::MAX)
-                .is_some_and(|image| is_color_image(image.format))
-        };
-        Self(
-            (0..face.number_of_glyphs())
-                .map(ttf_parser::GlyphId)
-                .filter(|&glyph_id| {
-                    colr_layered_glyphs.binary_search(&glyph_id.0).is_ok()
-                        || has_color_image(glyph_id)
-                })
-                .map(|ttf_parser::GlyphId(glyph_id)| glyph_id)
-                .collect(),
-        )
-    }
-
-    fn contains(&self, glyph_id: u16) -> bool {
-        self.0.binary_search(&glyph_id).is_ok()
-    }
-}
-
-/// The glyphs of the font's `COLR` version 0 base glyph records, in ascending order.
-///
-/// Swash's `Source::ColorOutline` draws only these layers, not COLRv1 paint graphs
-/// (<https://github.com/dfrg/swash/issues/21>). A glyph with only a COLRv1 paint falls
-/// back to its outline, so it must be drawn as text, in the text color.
-fn colr_v0_base_glyphs(face: &ttf_parser::Face) -> Option<Vec<u16>> {
-    const BASE_GLYPH_RECORD_SIZE: usize = 6;
-
-    // ttf-parser parses `COLR` only alongside the `CPAL` table that swash needs too.
-    face.tables().colr?;
-    let colr = face
-        .raw_face()
-        .table(ttf_parser::Tag::from_bytes(b"COLR"))?;
-    let record_count = u16::from_be_bytes(colr.get(2..4)?.try_into().ok()?);
-    let records_offset = u32::from_be_bytes(colr.get(4..8)?.try_into().ok()?);
-    let mut glyphs = colr
-        .get(records_offset as usize..)?
-        .chunks_exact(BASE_GLYPH_RECORD_SIZE)
-        .take(record_count.into())
-        .map(|record| u16::from_be_bytes([record[0], record[1]]))
-        .collect::<Vec<_>>();
-    glyphs.sort_unstable();
-    Some(glyphs)
-}
-
-fn is_color_image(format: RasterImageFormat) -> bool {
-    match format {
-        RasterImageFormat::PNG | RasterImageFormat::BitmapPremulBgra32 => true,
-        RasterImageFormat::BitmapMono
-        | RasterImageFormat::BitmapMonoPacked
-        | RasterImageFormat::BitmapGray2
-        | RasterImageFormat::BitmapGray2Packed
-        | RasterImageFormat::BitmapGray4
-        | RasterImageFormat::BitmapGray4Packed
-        | RasterImageFormat::BitmapGray8 => false,
-    }
+fn font_face_info(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> FontFaceInfo {
+    db.with_face_data(id, |data, face_index| {
+        FontFaceInfo::from_font_data(data, face_index, COLOR_GLYPH_SUPPORT)
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(test)]

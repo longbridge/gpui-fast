@@ -37,11 +37,11 @@ use font_kit::{
     sources::mem::MemSource,
 };
 use gpui::{
-    Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
-    FontMetrics, FontRun, FontStyle, FontWeight, GlyphId, LineLayout, MissingGlyph,
-    MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X,
-    ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size, TextRenderingMode, point, px, size,
-    swap_rgba_pa_to_bgra,
+    Bounds, ColorBitmapSupport, ColorGlyphSupport, ColrSupport, DevicePixels, FallbackFontClass,
+    Font, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontStyle,
+    FontWeight, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
+    RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun,
+    SharedString, Size, TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier};
@@ -53,7 +53,6 @@ use pathfinder_geometry::{
 };
 use smallvec::SmallVec;
 use std::{borrow::Cow, char, convert::TryFrom, ptr::NonNull, sync::Arc};
-use ttf_parser::RasterImageFormat;
 
 #[cfg(target_os = "macos")]
 use {
@@ -79,7 +78,7 @@ fn fonts_in_data(bytes: Cow<'static, [u8]>) -> Result<Vec<(Handle, AddedFace)>> 
             data: core_foundation::data::CFDataRef,
         ) -> CFArrayRef;
     }
-    let data = core_foundation::data::CFData::from_arc(Arc::new(bytes));
+    let data = CFData::from_arc(Arc::new(bytes));
     // SAFETY: `data` is a valid CFData. The function follows the Create Rule,
     // so the returned array is owned here and wrapped exactly once.
     let descriptors = unsafe {
@@ -131,7 +130,7 @@ struct AppleTextSystemState {
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
-    color_glyphs: Vec<ColorGlyphs>,
+    face_info: Vec<FontFaceInfo>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
     /// CoreText rebuilds its glyph advance cache for every new `CTFont`, so `layout_line`
     /// keeps the fonts it sets instead of making a fresh one for each run of each line.
@@ -153,7 +152,7 @@ impl AppleTextSystem {
             font_selections: FxHashMap::default(),
             font_ids_by_postscript_name: FxHashMap::default(),
             font_ids_by_font_key: FxHashMap::default(),
-            color_glyphs: Vec::new(),
+            face_info: Vec::new(),
             tab_paragraph_styles: FxHashMap::default(),
             sized_fonts: FxHashMap::default(),
             missing_glyph_sink: None,
@@ -446,7 +445,7 @@ impl AppleTextSystemState {
             font_ids.push(font_id);
             self.font_ids_by_postscript_name
                 .insert(postscript_name, font_id);
-            self.color_glyphs.push(ColorGlyphs::of(&font));
+            self.face_info.push(font_face_info(&font));
             self.fonts.push(font);
         }
         Ok(font_ids)
@@ -472,24 +471,20 @@ impl AppleTextSystemState {
                 .insert(postscript_name, font_id);
             let font =
                 font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
-            self.color_glyphs.push(ColorGlyphs::of(&font));
+            self.face_info.push(font_face_info(&font));
             self.fonts.push(font);
             font_id
         }
     }
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
-        if self.fonts[font_id.0].is_monospace() {
-            FallbackFontClass::Monospace
-        } else {
-            FallbackFontClass::Proportional
-        }
+        self.face_info[font_id.0].fallback_class()
     }
 
-    fn is_color_glyph(&self, font_id: FontId, glyph_id: u16) -> bool {
-        self.color_glyphs
+    fn is_color_glyph(&self, font_id: FontId, glyph_id: GlyphId) -> bool {
+        self.face_info
             .get(font_id.0)
-            .is_some_and(|color_glyphs| color_glyphs.contains(glyph_id))
+            .is_some_and(|face_info| face_info.is_color_glyph(glyph_id))
     }
 
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -772,7 +767,7 @@ impl AppleTextSystemState {
                     id: GlyphId(glyph_id as u32),
                     position: point(position.x as f32, position.y as f32).map(px),
                     index: ix_converter.utf8_ix,
-                    is_emoji: self.is_color_glyph(font_id, glyph_id),
+                    is_emoji: self.is_color_glyph(font_id, GlyphId(glyph_id.into())),
                 });
             }
         }
@@ -850,71 +845,20 @@ impl<'a> StringIndexConverter<'a> {
     }
 }
 
-/// The glyphs a font draws in color, from its `COLR`, `CBDT` and `sbix` tables, in ascending order.
-///
-/// CoreText only tells whether a font has color glyphs, not which ones, so the tables are read
+/// The glyphs Core Text draws in color, which include `COLR` version 1 paint graphs.
+const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
+    colr: ColrSupport::LayersAndPaintGraphs,
+    bitmaps: ColorBitmapSupport::Drawn,
+};
+
+/// Core Text tells only whether a font has color glyphs, not which ones, so the tables are read
 /// directly.
-#[derive(Default)]
-struct ColorGlyphs(Box<[u16]>);
-
-impl ColorGlyphs {
-    fn of(font: &FontKitFont) -> Self {
-        let font = font.native_font();
-        let table = |tag: &[u8; 4]| font.get_font_table(u32::from_be_bytes(*tag));
-        let colr = table(b"COLR");
-        let cbdt = table(b"CBDT");
-        let sbix = table(b"sbix");
-        if colr.is_none() && cbdt.is_none() && sbix.is_none() {
-            return Self::default();
-        }
-        let (Some(head), Some(hhea), Some(maxp)) = (table(b"head"), table(b"hhea"), table(b"maxp"))
-        else {
-            return Self::default();
-        };
-        let cpal = table(b"CPAL");
-        let cblc = table(b"CBLC");
-        let Ok(face) = ttf_parser::Face::from_raw_tables(ttf_parser::RawFaceTables {
-            head: head.bytes(),
-            hhea: hhea.bytes(),
-            maxp: maxp.bytes(),
-            colr: colr.as_ref().map(CFData::bytes),
-            cpal: cpal.as_ref().map(CFData::bytes),
-            cbdt: cbdt.as_ref().map(CFData::bytes),
-            cblc: cblc.as_ref().map(CFData::bytes),
-            sbix: sbix.as_ref().map(CFData::bytes),
-            ..Default::default()
-        }) else {
-            return Self::default();
-        };
-        let has_color_image = |glyph_id| {
-            face.glyph_raster_image(glyph_id, u16::MAX)
-                .is_some_and(|image| is_color_image(image.format))
-        };
-        Self(
-            (0..face.number_of_glyphs())
-                .map(ttf_parser::GlyphId)
-                .filter(|&glyph_id| face.is_color_glyph(glyph_id) || has_color_image(glyph_id))
-                .map(|ttf_parser::GlyphId(glyph_id)| glyph_id)
-                .collect(),
-        )
-    }
-
-    fn contains(&self, glyph_id: u16) -> bool {
-        self.0.binary_search(&glyph_id).is_ok()
-    }
-}
-
-fn is_color_image(format: RasterImageFormat) -> bool {
-    match format {
-        RasterImageFormat::PNG | RasterImageFormat::BitmapPremulBgra32 => true,
-        RasterImageFormat::BitmapMono
-        | RasterImageFormat::BitmapMonoPacked
-        | RasterImageFormat::BitmapGray2
-        | RasterImageFormat::BitmapGray2Packed
-        | RasterImageFormat::BitmapGray4
-        | RasterImageFormat::BitmapGray4Packed
-        | RasterImageFormat::BitmapGray8 => false,
-    }
+fn font_face_info(font: &FontKitFont) -> FontFaceInfo {
+    let font = font.native_font();
+    FontFaceInfo::from_tables(
+        |tag| font.get_font_table(u32::from_be_bytes(tag)),
+        COLOR_GLYPH_SUPPORT,
+    )
 }
 
 fn font_kit_metrics_to_metrics(metrics: Metrics) -> FontMetrics {
