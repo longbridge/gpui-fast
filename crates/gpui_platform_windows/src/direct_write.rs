@@ -642,6 +642,9 @@ impl DirectWriteState {
                 ..Default::default()
             });
         }
+        // A paragraph's base direction is that of its first strong character (UAX #9, rules P2
+        // and P3). Callers pass one paragraph at a time.
+        let right_to_left = unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
         unsafe {
             self.layout_line_scratch.clear();
             self.layout_line_scratch.extend(text.encode_utf16());
@@ -671,11 +674,20 @@ impl DirectWriteState {
                 if let Some(tab_interval) = tab_interval {
                     format.SetIncrementalTabStop(tab_interval.as_f32())?;
                 }
+                // DirectWrite lays every paragraph out left to right unless told otherwise.
+                if right_to_left {
+                    format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                }
 
+                // A right-to-left paragraph starts at the layout's right edge, so an infinite
+                // width would put it at infinity. It doesn't wrap, so start with no width and set
+                // the text's width once its fonts are set.
+                let max_width = if right_to_left { 0.0 } else { f32::INFINITY };
                 let layout = components.factory.CreateTextLayout(
                     text_wide,
                     &format,
-                    f32::INFINITY,
+                    max_width,
                     f32::INFINITY,
                 )?;
                 let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
@@ -735,6 +747,12 @@ impl DirectWriteState {
                 text_layout.SetTypography(&font_info.features, text_range)?;
 
                 break_ligatures = !break_ligatures;
+            }
+
+            if right_to_left {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                text_layout.GetMetrics(&mut metrics)?;
+                text_layout.SetMaxWidth(metrics.widthIncludingTrailingWhitespace)?;
             }
 
             self.index_converter.reset(text);
@@ -2287,12 +2305,12 @@ mod tests {
             .layout_line("    ", font_size, &[FontRun { font_id, len: 4 }])
             .width;
         // Each case lists the logical character positions in left-to-right visual
-        // order. Lines have a left-to-right base direction.
+        // order. A line's base direction is that of its first strong character.
         for (text, visual_char_order) in [
             ("abc", vec![0, 1, 2]),
             ("שלום", vec![3, 2, 1, 0]),
             ("ab שלום cd", vec![0, 1, 2, 6, 5, 4, 3, 7, 8, 9]),
-            ("שלום abc", vec![3, 2, 1, 0, 4, 5, 6, 7]),
+            ("سمك abc", vec![4, 5, 6, 3, 2, 1, 0]),
             ("aאבb", vec![0, 2, 1, 3]),
             ("a\tאב\tb", vec![0, 1, 3, 2, 4, 5]),
         ] {

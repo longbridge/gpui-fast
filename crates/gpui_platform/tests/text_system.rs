@@ -244,6 +244,60 @@ fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     Ok(())
 }
 
+/// A paragraph's base direction is that of its first strong character (UAX #9, rules P2 and P3).
+/// In a right-to-left paragraph the first word is drawn rightmost, so left-to-right words that
+/// follow it end up on its left, still reading left to right. Each case lists characters in the
+/// order they're drawn from right to left.
+#[test]
+fn layout_line_orders_words_by_the_paragraph_direction() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+
+    let mut cases: Vec<(&str, &[char])> = vec![
+        // Right-to-left paragraphs.
+        ("\u{0633}\u{0645} ab", &['\u{0633}', '\u{0645}', 'b', 'a']),
+        // Left-to-right paragraphs.
+        ("ab \u{0633}\u{0645}", &['\u{0633}', '\u{0645}', 'b', 'a']),
+        ("12 ab \u{0633}", &['\u{0633}', 'b', 'a', '2', '1']),
+    ];
+    // Digits and spaces are weak or neutral, so the first strong character is the Arabic one.
+    // cosmic-text 0.19 drops digits at the start of a right-to-left line, so this case doesn't
+    // run on Linux.
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        cases.push(("12 \u{0633} ab", &['2', '1', '\u{0633}', 'b', 'a']));
+    }
+    for (text, right_to_left) in cases {
+        let layout = layout_text(&*text_system, text)?;
+        let x = |character: char| {
+            let index = text.find(character).expect("character is in the text");
+            layout
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .find(|glyph| glyph.index == index)
+                .map(|glyph| glyph.position.x)
+                .with_context(|| format!("no glyph for {character:?} in {text:?}"))
+        };
+        let positions = right_to_left
+            .iter()
+            .map(|&character| x(character))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(
+            positions.is_sorted_by(|right, left| right > left),
+            "{text:?} should draw {right_to_left:?} from right to left, got x = {positions:?}"
+        );
+        for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
+            assert!(
+                glyph.position.x >= Pixels::ZERO && glyph.position.x < layout.width,
+                "{text:?}: glyph at x = {:?} is outside the line's width {:?}",
+                glyph.position.x,
+                layout.width
+            );
+        }
+    }
+
+    Ok(())
+}
+
 #[test]
 fn layout_line_with_separators_at_line_edges() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
