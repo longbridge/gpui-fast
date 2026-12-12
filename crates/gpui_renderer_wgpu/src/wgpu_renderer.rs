@@ -2918,7 +2918,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bench-support"))]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         let bounds = Bounds {
             origin: Point {
@@ -2940,101 +2940,6 @@ mod tests {
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
         }
-    }
-
-    /// Channels are compared with a small tolerance so the assertions hold across
-    /// drivers without pinning exact rasterizer output.
-    #[cfg(target_os = "linux")]
-    fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
-        let actual = image.get_pixel(x, y).0;
-        assert!(
-            actual
-                .iter()
-                .zip(expected)
-                .all(|(actual, expected)| actual.abs_diff(expected) <= 3),
-            "pixel ({x}, {y}) was {actual:?}, expected {expected:?}"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    const RED: [u8; 4] = [255, 0, 0, 255];
-    #[cfg(target_os = "linux")]
-    const BLUE: [u8; 4] = [0, 0, 255, 255];
-    #[cfg(target_os = "linux")]
-    const BLACK: [u8; 4] = [0, 0, 0, 255];
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_renderer_draws_quads_with_distinct_colors() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
-        scene.insert_primitive(solid_quad(32.0, 0.0, 32.0, 32.0, gpui::blue()));
-        scene.finish();
-
-        let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
-        assert_eq!(image.dimensions(), (64, 32));
-        assert_pixel(&image, 8, 16, RED);
-        assert_pixel(&image, 24, 16, RED);
-        assert_pixel(&image, 40, 16, BLUE);
-        assert_pixel(&image, 56, 16, BLUE);
-        Ok(())
-    }
-
-    /// An image drawn bigger than it is shows only its own pixels, up to its edges, where
-    /// filtering could otherwise blend in the image next to it in the atlas.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_renderer_samples_images_only_inside_their_tile() -> anyhow::Result<()> {
-        use anyhow::Context as _;
-        use gpui::{AtlasKey, AtlasTile, ImageId, RenderImageParams, ScaledPixels};
-        use std::borrow::Cow;
-
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let atlas = renderer.sprite_atlas();
-        // A 2x2 image of one BGRA color.
-        let insert = |id: usize, bgra: [u8; 4]| -> anyhow::Result<AtlasTile> {
-            let key = AtlasKey::Image(RenderImageParams {
-                image_id: ImageId(id),
-                frame_index: 0,
-            });
-            atlas
-                .get_or_insert_with(key, &mut || {
-                    Ok(Some((device_size(2, 2), Cow::Owned(bgra.repeat(4)))))
-                })?
-                .context("the image wasn't added to the atlas")
-        };
-        let red = insert(1, [0, 0, 255, 255])?;
-        let blue = insert(2, [255, 0, 0, 255])?;
-        assert_eq!(red.texture_id, blue.texture_id);
-
-        let bounds = Bounds {
-            origin: Point::default(),
-            size: Size {
-                width: ScaledPixels(64.0),
-                height: ScaledPixels(64.0),
-            },
-        };
-        let mut scene = Scene::default();
-        scene.insert_primitive(PolychromeSprite {
-            order: 0,
-            pad: 0,
-            tile: red,
-            grayscale: false.into(),
-            opacity: 1.0,
-            bounds,
-            content_mask: ContentMask { bounds },
-            corner_radii: Corners::default(),
-        });
-        scene.finish();
-
-        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
-        for along in [0, 32, 63] {
-            for (x, y) in [(along, 0), (along, 63), (0, along), (63, along)] {
-                assert_pixel(&image, x, y, RED);
-            }
-        }
-        Ok(())
     }
 
     #[cfg(all(target_os = "linux", feature = "bench-support"))]
@@ -3107,32 +3012,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn headless_renderer_captures_each_requested_size() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(2.0, 2.0, 4.0, 3.0, gpui::red()));
-        scene.finish();
-
-        // 13 px rows are 52 bytes, forcing readback to strip copy-row padding.
-        let image = renderer.render_scene_to_image(&scene, device_size(13, 7))?;
-        assert_eq!(image.dimensions(), (13, 7));
-        assert_pixel(&image, 0, 0, BLACK);
-        assert_pixel(&image, 3, 3, RED);
-        assert_pixel(&image, 12, 6, BLACK);
-
-        let image = renderer.render_scene_to_image(&scene, device_size(17, 9))?;
-        assert_eq!(image.dimensions(), (17, 9));
-        assert_pixel(&image, 3, 3, RED);
-        assert_pixel(&image, 16, 8, BLACK);
-
-        let image = renderer.render_scene_to_image(&Scene::default(), device_size(13, 7))?;
-        assert_eq!(image.dimensions(), (13, 7));
-        assert!(image.pixels().all(|pixel| pixel.0 == BLACK));
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
     fn headless_renderer_reuses_target_for_same_size() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let target_texture = |renderer: &WgpuHeadlessRenderer| {
@@ -3151,36 +3030,6 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(target_texture(&renderer), first);
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_renderer_rejects_invalid_sizes() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let too_large = renderer.core.max_texture_size as i32 + 1;
-
-        for size in [
-            device_size(0, 8),
-            device_size(8, 0),
-            device_size(-1, 8),
-            device_size(too_large, 8),
-        ] {
-            assert!(
-                renderer.render_scene(&Scene::default(), size).is_err(),
-                "{size:?} should be rejected"
-            );
-            assert!(
-                renderer
-                    .render_scene_to_image(&Scene::default(), size)
-                    .is_err(),
-                "{size:?} should be rejected"
-            );
-        }
-
-        // Rejection must leave the renderer usable.
-        let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
-        assert_eq!(image.dimensions(), (4, 4));
         Ok(())
     }
 

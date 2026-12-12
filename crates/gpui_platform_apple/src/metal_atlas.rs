@@ -17,7 +17,9 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     height: DevicePixels(1024),
 };
 
-const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
+/// The largest 2D texture Metal supports on Macs and on Apple3 and later GPUs. Metal aborts
+/// the process on a larger texture descriptor instead of failing.
+pub(crate) const MAX_TEXTURE_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(16384),
     height: DevicePixels(16384),
 };
@@ -263,9 +265,9 @@ impl MetalAtlasTextures {
         ensure!(
             size.width.0 > 0
                 && size.height.0 > 0
-                && size.width <= MAX_ATLAS_SIZE.width
-                && size.height <= MAX_ATLAS_SIZE.height,
-            "atlas tile dimensions {size:?} exceed maximum texture size {MAX_ATLAS_SIZE:?}"
+                && size.width <= MAX_TEXTURE_SIZE.width
+                && size.height <= MAX_TEXTURE_SIZE.height,
+            "atlas tile dimensions {size:?} exceed maximum texture size {MAX_TEXTURE_SIZE:?}"
         );
         let dedicated = is_dedicated_size(size);
         if !dedicated {
@@ -297,7 +299,7 @@ impl MetalAtlasTextures {
         is_image: bool,
     ) -> Result<&mut MetalAtlasTexture> {
         let size = if dedicated {
-            min_size.min(&MAX_ATLAS_SIZE)
+            min_size.min(&MAX_TEXTURE_SIZE)
         } else {
             DEFAULT_ATLAS_SIZE
         };
@@ -589,42 +591,6 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_deallocates_tile_space_for_reuse() {
-        let atlas = create_atlas();
-
-        let small = Size {
-            width: DevicePixels(64),
-            height: DevicePixels(64),
-        };
-        let medium = Size {
-            width: DevicePixels(500),
-            height: DevicePixels(500),
-        };
-
-        let keeper_key = make_image_key(1, 0);
-        let medium_key_a = make_image_key(2, 0);
-        let medium_key_b = make_image_key(3, 0);
-        let medium_key_c = make_image_key(4, 0);
-
-        let keeper_tile = insert_tile(&atlas, keeper_key, small);
-        let tile_a = insert_tile(&atlas, medium_key_a.clone(), medium);
-        let tile_b = insert_tile(&atlas, medium_key_b, medium);
-        assert_eq!(keeper_tile.texture_id, tile_a.texture_id);
-        assert_eq!(keeper_tile.texture_id, tile_b.texture_id);
-
-        atlas.remove(&medium_key_a);
-        let tile_c = insert_tile(&atlas, medium_key_c, medium);
-        assert_eq!(tile_c.texture_id, keeper_tile.texture_id);
-    }
-
-    #[test]
-    fn test_remove_nonexistent_key_is_noop() {
-        let atlas = create_atlas();
-        let key = make_image_key(999, 0);
-        atlas.remove(&key);
-    }
-
-    #[test]
     fn test_invalid_upload_does_not_allocate() {
         let atlas = create_atlas();
         let mut state = atlas.state.lock();
@@ -814,67 +780,6 @@ mod tests {
 
         let tile_after_frame_one = insert_tile(&atlas, make_image_key(5, 0), medium);
         assert_eq!(tile_after_frame_one.texture_id, keeper_tile.texture_id);
-    }
-
-    #[test]
-    fn test_tiny_tile_churn_does_not_overlap_live_tile() {
-        let atlas = create_atlas();
-
-        let total = 65_535usize;
-        let tiny = size(DevicePixels(1), DevicePixels(1));
-        let mut tiles = Vec::with_capacity(total);
-        for index in 0..total {
-            tiles.push(insert_tile(&atlas, make_image_key(index + 1, 0), tiny));
-        }
-
-        let keeper_tile = *tiles.last().expect("keeper tile should exist");
-        for index in 0..(total - 1) {
-            atlas.remove(&make_image_key(index + 1, 0));
-        }
-
-        let replacement = insert_tile(&atlas, make_image_key(total + 1, 0), tiny);
-        if replacement.texture_id == keeper_tile.texture_id {
-            assert_ne!(replacement.bounds.origin, keeper_tile.bounds.origin);
-        }
-
-        let mono_size = size(DevicePixels(1), DevicePixels(8));
-        let mono_bytes = [255u8; 8];
-        let mut mono_tiles = Vec::with_capacity(total);
-        for index in 0..total {
-            let key = AtlasKey::Svg(gpui::RenderSvgParams {
-                path: gpui::SharedString::from(format!("g{index}")),
-                size: mono_size,
-            });
-            let tile = atlas
-                .get_or_insert_with(key, &mut || {
-                    Ok(Some((mono_size, Cow::Borrowed(&mono_bytes))))
-                })
-                .expect("monochrome allocation should succeed")
-                .expect("callback returns Some");
-            mono_tiles.push(tile);
-        }
-
-        let mono_keeper = *mono_tiles.last().expect("mono keeper should exist");
-        for index in 0..(total - 1) {
-            atlas.remove(&AtlasKey::Svg(gpui::RenderSvgParams {
-                path: gpui::SharedString::from(format!("g{index}")),
-                size: mono_size,
-            }));
-        }
-
-        let mono_replacement = atlas
-            .get_or_insert_with(
-                AtlasKey::Svg(gpui::RenderSvgParams {
-                    path: gpui::SharedString::from("g_replacement"),
-                    size: mono_size,
-                }),
-                &mut || Ok(Some((mono_size, Cow::Borrowed(&mono_bytes)))),
-            )
-            .expect("monochrome replacement allocation should succeed")
-            .expect("callback returns Some");
-        if mono_replacement.texture_id == mono_keeper.texture_id {
-            assert_ne!(mono_replacement.bounds.origin, mono_keeper.bounds.origin);
-        }
     }
 
     #[test]

@@ -78,6 +78,7 @@ criterion.workspace = true
 # `cargo test --workspace` doesn't enable features on its own. Not `test-support`: benchmarks
 # share dev-dependencies and must not build with it.
 gpui_platform = { workspace = true, features = ["headless-renderer", "text-system"] }
+image.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos.workspace = true

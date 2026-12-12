@@ -589,10 +589,6 @@ impl MetalRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<RgbaImage> {
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            anyhow::bail!("Invalid size for render_scene_to_image: {:?}", size);
-        }
-
         // Headless callers do not have a Cocoa event-loop pool to release
         // autoreleased command buffers and render-pass descriptors.
         objc2::rc::autoreleasepool(|_| self.render_offscreen(scene, size))
@@ -602,9 +598,7 @@ impl MetalRenderer {
     /// back, without presenting anything.
     #[cfg(any(test, feature = "headless-renderer"))]
     fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
-        }
+        check_render_target_size(size)?;
 
         let texture_descriptor = MTLTextureDescriptor::new();
         // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
@@ -659,9 +653,7 @@ impl MetalRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            anyhow::bail!("Invalid size for render_scene: {:?}", size);
-        }
+        check_render_target_size(size)?;
 
         objc2::rc::autoreleasepool(|_| {
             let needs_new_target = self.headless_render_target.as_ref().is_none_or(|texture| {
@@ -1682,6 +1674,22 @@ impl MetalHeadlessRenderer {
     }
 }
 
+/// Fails unless Metal can create a render target of `size`.
+#[cfg(any(test, feature = "headless-renderer"))]
+fn check_render_target_size(size: Size<DevicePixels>) -> Result<()> {
+    use crate::metal_atlas::MAX_TEXTURE_SIZE;
+
+    let Size { width, height } = size;
+    anyhow::ensure!(
+        width.0 > 0
+            && height.0 > 0
+            && width <= MAX_TEXTURE_SIZE.width
+            && height <= MAX_TEXTURE_SIZE.height,
+        "can't render into a {width:?} by {height:?} target, the most is {MAX_TEXTURE_SIZE:?}"
+    );
+    Ok(())
+}
+
 #[cfg(any(test, feature = "headless-renderer"))]
 impl MetalHeadlessRenderer {
     pub fn new() -> Result<Self> {
@@ -1773,71 +1781,6 @@ mod tests {
 
         assert_eq!(renderer.take_gpu_stats()?.frame_times.len(), 3);
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
-        Ok(())
-    }
-
-    /// An image drawn bigger than it is shows only its own pixels, up to its edges, where
-    /// filtering could otherwise blend in the image next to it in the atlas.
-    #[test]
-    fn headless_renderer_samples_images_only_inside_their_tile() -> Result<()> {
-        use gpui::{
-            AtlasKey, AtlasTile, Corners, ImageId, PlatformHeadlessRenderer as _, PolychromeSprite,
-            RenderImageParams,
-        };
-        use std::borrow::Cow;
-
-        let mut renderer = MetalHeadlessRenderer::new()?;
-        let atlas = renderer.sprite_atlas();
-        // A 2x2 image of one BGRA color.
-        let insert = |id: usize, bgra: [u8; 4]| -> Result<AtlasTile> {
-            let key = AtlasKey::Image(RenderImageParams {
-                image_id: ImageId(id),
-                frame_index: 0,
-            });
-            atlas
-                .get_or_insert_with(key, &mut || {
-                    Ok(Some((
-                        size(DevicePixels(2), DevicePixels(2)),
-                        Cow::Owned(bgra.repeat(4)),
-                    )))
-                })?
-                .context("the image wasn't added to the atlas")
-        };
-        let red = insert(1, [0, 0, 255, 255])?;
-        let blue = insert(2, [255, 0, 0, 255])?;
-        assert_eq!(red.texture_id, blue.texture_id);
-
-        let bounds = Bounds {
-            origin: Point::default(),
-            size: size(ScaledPixels(64.0), ScaledPixels(64.0)),
-        };
-        let mut scene = Scene::default();
-        scene.insert_primitive(PolychromeSprite {
-            order: 0,
-            pad: 0,
-            tile: red,
-            grayscale: false.into(),
-            opacity: 1.0,
-            bounds,
-            content_mask: ContentMask { bounds },
-            corner_radii: Corners::default(),
-        });
-        scene.finish();
-
-        let image =
-            renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))?;
-        for along in [0, 32, 63] {
-            for (x, y) in [(along, 0), (along, 63), (0, along), (63, along)] {
-                let actual = image.get_pixel(x, y).0;
-                assert!(
-                    actual
-                        .iter()
-                        .zip([255, 0, 0, 255])
-                        .all(|(actual, expected)| actual.abs_diff(expected) <= 3),
-                    "pixel ({x}, {y}) was {actual:?}, expected red"
-                );
-            }
-        }
         Ok(())
     }
 

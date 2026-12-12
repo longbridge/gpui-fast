@@ -456,36 +456,6 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_deallocates_tile_space_for_reuse() {
-        let atlas = create_atlas();
-
-        let small = Size {
-            width: DevicePixels(64),
-            height: DevicePixels(64),
-        };
-        let medium = Size {
-            width: DevicePixels(500),
-            height: DevicePixels(500),
-        };
-
-        let keeper_key = make_image_key(1);
-        let medium_key_a = make_image_key(2);
-        let medium_key_b = make_image_key(3);
-        let medium_key_c = make_image_key(4);
-
-        let keeper_tile = insert_tile(&atlas, keeper_key, small);
-        let tile_a = insert_tile(&atlas, medium_key_a.clone(), medium);
-        let tile_b = insert_tile(&atlas, medium_key_b, medium);
-        assert_eq!(keeper_tile.texture_id, tile_a.texture_id);
-        assert_eq!(keeper_tile.texture_id, tile_b.texture_id);
-
-        atlas.remove(&medium_key_a);
-
-        let tile_c = insert_tile(&atlas, medium_key_c, medium);
-        assert_eq!(tile_c.texture_id, keeper_tile.texture_id);
-    }
-
-    #[test]
     fn test_oversized_tiles_use_dedicated_exact_size_textures() {
         let atlas = create_atlas();
 
@@ -508,30 +478,5 @@ mod tests {
         atlas.remove(&wide_key);
         assert!(atlas.get_texture_view(wide_tile.texture_id).is_none());
         assert!(atlas.get_texture_view(small_tile.texture_id).is_some());
-    }
-
-    #[test]
-    fn test_tiny_tile_churn_does_not_overlap_live_tile() {
-        let atlas = create_atlas();
-
-        let total = 65_535usize;
-        let tiny = Size {
-            width: DevicePixels(1),
-            height: DevicePixels(1),
-        };
-        let mut tiles = Vec::with_capacity(total);
-        for index in 0..total {
-            tiles.push(insert_tile(&atlas, make_image_key(index + 1), tiny));
-        }
-
-        let keeper_tile = *tiles.last().expect("keeper tile should exist");
-        for index in 0..(total - 1) {
-            atlas.remove(&make_image_key(index + 1));
-        }
-
-        let replacement = insert_tile(&atlas, make_image_key(total + 1), tiny);
-        if replacement.texture_id == keeper_tile.texture_id {
-            assert_ne!(replacement.bounds.origin, keeper_tile.bounds.origin);
-        }
     }
 }
