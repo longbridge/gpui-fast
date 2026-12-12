@@ -12,6 +12,9 @@ keywords = ["desktop", "gui", "immediate"]
 categories = ["gui"]
 # The examples load this at runtime; it is most of the packaged size.
 exclude = ["examples/image/black-cat-typing.gif"]
+# Links no native library. `links` lets `build.rs` pass this crate's source
+# directory to `gpui_platform_apple`'s build script as `DEP_GPUI_ROOT`.
+links = "gpui"
 
 
 [lints]

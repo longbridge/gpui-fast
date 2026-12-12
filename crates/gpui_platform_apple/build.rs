@@ -115,40 +115,19 @@ mod apple_build {
         output_path
     }
 
-    /// Locate the gpui crate directory relative to this crate. Resolved at
-    /// build-script runtime against this crate's manifest dir, so no checkout
-    /// path is baked into a compiled artifact (which corgi rejects).
+    /// Returns the source directory of the `gpui` package that Cargo resolved,
+    /// including one replaced with `[patch]`.
+    ///
+    /// `gpui` declares `links = "gpui"`, and its build script passes its
+    /// manifest directory as `root` metadata, which Cargo exposes here as
+    /// `DEP_GPUI_ROOT`. A build script must not run `cargo metadata` instead:
+    /// the outer Cargo holds the package cache lock that the nested command
+    /// waits for.
     fn find_gpui_crate_dir() -> PathBuf {
-        let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-        let sibling = manifest_dir.join("../gpui");
-        if sibling.join("src/gpui.rs").is_file() {
-            return sibling;
-        }
-
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let output = std::process::Command::new(cargo)
-            .args(["metadata", "--format-version", "1"])
-            .current_dir(&manifest_dir)
-            .output()
-            .expect("failed to run cargo metadata to locate gpui");
-        assert!(
-            output.status.success(),
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("failed to parse cargo metadata");
-        let manifest_path = metadata["packages"]
-            .as_array()
-            .expect("missing packages in cargo metadata")
-            .iter()
-            .find(|package| package["name"].as_str() == Some("gpui"))
-            .and_then(|package| package["manifest_path"].as_str())
-            .expect("failed to find gpui package in cargo metadata");
-        Path::new(manifest_path)
-            .parent()
-            .expect("gpui manifest_path has no parent directory")
-            .to_path_buf()
+        println!("cargo::rerun-if-env-changed=DEP_GPUI_ROOT");
+        let root = env::var_os("DEP_GPUI_ROOT")
+            .expect("gpui's build script passes its source directory as `root` metadata");
+        PathBuf::from(root)
     }
 
     /// To enable runtime compilation, we need to "stitch" the shaders file with the generated header
