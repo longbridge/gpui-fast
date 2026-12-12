@@ -152,6 +152,7 @@ impl WindowsWindowInner {
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
+            WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
@@ -495,6 +496,28 @@ impl WindowsWindowInner {
             input_handler.replace_text_in_range(None, &input);
         });
 
+        Some(0)
+    }
+
+    fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
+        let focus_id = self.with_input_handler(|handler| handler.focus_id())??;
+        let item = read_from_clipboard()?;
+
+        // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
+        // and check that the original field still has focus before pasting.
+        let this = Rc::downgrade(self);
+        self.executor
+            .spawn(async move {
+                let Some(this) = this.upgrade() else { return };
+                this.with_input_handler(|handler| {
+                    if handler.focus_id() == Some(focus_id)
+                        && handler.query_accepts_focused_text_input()
+                    {
+                        handler.paste(item);
+                    }
+                });
+            })
+            .detach();
         Some(0)
     }
 
