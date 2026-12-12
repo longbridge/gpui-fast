@@ -227,7 +227,7 @@ impl WindowsWindowState {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
             };
-            GetWindowPlacement(self.hwnd, &mut placement)
+            crate::fast::teardown::window_placement(&self.fast_teardown, self.hwnd, &mut placement)
                 .context("failed to get window placement")
                 .log_err();
             placement
@@ -317,9 +317,9 @@ impl WindowsWindowInner {
     }
 
     fn toggle_fullscreen(self: &Rc<Self>) {
-        let this = self.clone();
-        self.executor
-            .spawn(async move {
+        let fast_task = {
+            let this = self.clone();
+            async move {
                 let StyleAndBounds {
                     style,
                     x,
@@ -375,8 +375,9 @@ impl WindowsWindowInner {
                     )
                 }
                 .log_err();
-            })
-            .detach();
+            }
+        };
+        crate::fast::teardown::spawn_unless_destroyed(self, fast_task).detach();
     }
 
     fn set_window_placement(self: &Rc<Self>) -> Result<()> {
@@ -1083,12 +1084,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
-            .renderer
-            .borrow_mut()
-            .draw(scene, self.state.background_appearance.get())
-            .log_err();
-        crate::fast::frame_schedule::schedule_frame(self);
+        crate::fast::teardown::draw(self, scene);
     }
 
     fn draw_composed(&self, scene: ComposedScene<'_>) {
