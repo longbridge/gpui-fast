@@ -2,9 +2,10 @@
 """Generate GpuiTestFallback-Regular.ttf and GpuiTestFallback-Bold.ttf: one
 family whose faces cover different characters.
 
-Both faces have a glyph for "m". Only Bold has a glyph for "x". Tests use
-this to verify that a fallback family is used for characters that only some
-of its faces cover.
+Both faces have glyphs for "m" and "y". Only Bold has a glyph for "x". Tests
+use this to verify that a fallback family is used for characters that only
+some of its faces cover. "y" has a different glyph ID in each face, so tests
+can tell which face drew it.
 
 Run from this directory: `python3 make_test_fallback_fonts.py`.
 """
@@ -66,8 +67,8 @@ def build(style, weight, chars):
 
 
 def main():
-    build("Regular", 400, "m")
-    build("Bold", 700, "mx")
+    build("Regular", 400, "my")
+    build("Bold", 700, "mxy")
 
 
 if __name__ == "__main__":

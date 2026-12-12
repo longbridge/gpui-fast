@@ -17,6 +17,9 @@ use std::{
 };
 
 const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
+/// A weight axis from 100 to 900 and no named instances; covers "m" and "l".
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const WEIGHT_AXIS_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWeightAxis.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
@@ -24,7 +27,7 @@ const LILEX_BOLD: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Bold
 const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
 /// Covers "A" and "m" but not "b", with ascent 800 and descent 200 at 1000 units per em.
 const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
-/// Both faces cover "m"; only Bold covers "x".
+/// Both faces cover "m" and "y", with a different glyph ID for "y"; only Bold covers "x".
 const FALLBACK_REGULAR: &[u8] =
     include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Regular.ttf");
 const FALLBACK_BOLD: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Bold.ttf");
@@ -114,6 +117,60 @@ fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
         .collect::<Vec<_>>();
     assert_eq!(font_ids[..5], [regular; 5]);
     assert_eq!(font_ids[5..], [bold; 4]);
+    Ok(())
+}
+
+/// A variable font is drawn at a weight between its named instances.
+///
+/// CoreText and DirectWrite provide only a variable font's named instances, so this holds only for
+/// cosmic-text, used on Linux and the web, until #419 and #420.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[test]
+fn variable_font_draws_weights_between_its_named_instances() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(VARIABLE_FONT)])?;
+
+    let widths = [FontWeight::NORMAL, FontWeight(550.), FontWeight::BOLD]
+        .into_iter()
+        .map(|weight| {
+            let font_id = text_system.font_id(&Font {
+                weight,
+                ..font("GpuiTestVariable")
+            })?;
+            ink_width(&*text_system, font_id, 'l')
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        widths.is_sorted_by(|a, b| a < b),
+        "stems at 400, 550 and 700 should widen, got {widths:?}"
+    );
+    Ok(())
+}
+
+/// A variable font without named instances is drawn at the requested weight.
+///
+/// CoreText and DirectWrite provide only a variable font's named instances, so this holds only for
+/// cosmic-text, used on Linux and the web, until #419 and #420.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[test]
+fn variable_font_without_named_instances_draws_the_requested_weight() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(WEIGHT_AXIS_FONT)])?;
+
+    let widths = [FontWeight::THIN, FontWeight::NORMAL, FontWeight::BLACK]
+        .into_iter()
+        .map(|weight| {
+            let font_id = text_system.font_id(&Font {
+                weight,
+                ..font("GpuiTestWeightAxis")
+            })?;
+            ink_width(&*text_system, font_id, 'l')
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        widths.is_sorted_by(|a, b| a < b),
+        "stems at 100, 400 and 900 should widen, got {widths:?}"
+    );
     Ok(())
 }
 
@@ -927,6 +984,91 @@ fn fallback_fonts_shape_characters_only_a_heavier_face_covers() -> Result<()> {
     Ok(())
 }
 
+/// A font that lacks the requested weight falls back to the face of that weight.
+///
+/// CoreText picks fallback faces for the weight of the face that was matched instead, so this
+/// isn't checked on macOS until #418.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn fallback_fonts_follow_a_weight_the_font_lacks() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(FALLBACK_REGULAR),
+        Cow::Borrowed(FALLBACK_BOLD),
+    ])?;
+
+    for weight in [FontWeight::NORMAL, FontWeight::BOLD] {
+        let font_id = text_system.font_id(&Font {
+            weight,
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()])),
+            ..font("GpuiTestColor")
+        })?;
+        let fallback_id = text_system.font_id(&Font {
+            weight,
+            ..font("GpuiTestFallback")
+        })?;
+
+        let layout = text_system.layout_line("Ay", px(16.), &[FontRun { font_id, len: 2 }]);
+
+        assert_eq!(
+            shaped_glyph_at(&*text_system, &layout, 1),
+            expected_glyph(&*text_system, fallback_id, 'y'),
+            "a font with only a regular face falls back to the face of the requested weight {weight:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A variable fallback font is drawn at the requested weight when the font lacks it.
+///
+/// CoreText and DirectWrite provide only a variable font's named instances, so this holds only for
+/// cosmic-text, used on Linux and the web, until #419 and #420.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[test]
+fn variable_fallback_fonts_draw_a_weight_the_font_lacks() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(WEIGHT_AXIS_FONT),
+    ])?;
+
+    let widths = [FontWeight::THIN, FontWeight::NORMAL, FontWeight::BLACK]
+        .into_iter()
+        .map(|weight| {
+            let font_id = text_system.font_id(&Font {
+                weight,
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestWeightAxis".into()])),
+                ..font("GpuiTestColor")
+            })?;
+            let layout = text_system.layout_line("Al", px(16.), &[FontRun { font_id, len: 2 }]);
+            let (fallback_id, glyph_id) = layout
+                .runs
+                .iter()
+                .find_map(|run| {
+                    let glyph = run.glyphs.iter().find(|glyph| glyph.index == 1)?;
+                    Some((run.font_id, glyph.id))
+                })
+                .context("no glyph for 'l'")?;
+            assert_eq!(
+                Some(FaceGlyph::new(&*text_system, fallback_id, glyph_id)),
+                expected_glyph(
+                    &*text_system,
+                    text_system.font_id(&font("GpuiTestWeightAxis"))?,
+                    'l'
+                ),
+                "'l' falls back to GpuiTestWeightAxis at {weight:?}"
+            );
+            glyph_ink_width(&*text_system, fallback_id, glyph_id)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        widths.is_sorted_by(|a, b| a < b),
+        "fallback stems at 100, 400 and 900 should widen, got {widths:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn adding_the_same_fonts_twice_keeps_one_family_and_its_fallbacks() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
@@ -1383,6 +1525,15 @@ fn ink_width(
     let glyph_id = text_system
         .glyph_for_char(font_id, character)
         .with_context(|| format!("no glyph for {character:?}"))?;
+    glyph_ink_width(text_system, font_id, glyph_id)
+}
+
+/// The width of the ink `glyph_id` draws at 64px.
+fn glyph_ink_width(
+    text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+    glyph_id: GlyphId,
+) -> Result<i32> {
     let bounds = text_system.glyph_raster_bounds(&RenderGlyphParams {
         font_id,
         glyph_id,

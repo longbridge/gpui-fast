@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate GpuiTestVariable.ttf: a variable font with Regular and Bold
-named instances.
+named instances, and GpuiTestWeightAxis.ttf: a variable font with a weight
+axis and no named instances.
 
 Each glyph is a stem that is 100 units wide at weight 400 and 250 units wide
 at weight 700. Tests use this to verify that asking for bold draws the Bold
@@ -10,6 +11,10 @@ Besides `wght`, the font has a `MONO` axis whose only value is named "Mono".
 DirectWrite puts that name in the weight-stretch-style family name
 ("GpuiTestVariable Mono"), so tests also cover selecting the font by its
 typographic family name ("GpuiTestVariable").
+
+GpuiTestWeightAxis's weight axis runs from 100 to 900, with stems 40 units
+wide at 100, 100 at 400 and 250 at 900. Tests use it to verify that a variable
+font is drawn at the requested weight, also when it is a fallback font.
 
 Run from this directory: `python3 make_test_variable_font.py`.
 """
@@ -21,6 +26,9 @@ from fontTools.ttLib.tables.TupleVariation import TupleVariation
 UPEM = 1000
 OUT = "GpuiTestVariable.ttf"
 FAMILY = "GpuiTestVariable"
+AXIS_OUT = "GpuiTestWeightAxis.ttf"
+AXIS_FAMILY = "GpuiTestWeightAxis"
+THIN_STEM = 40
 ADVANCE = 600
 STEM_LEFT = 100
 REGULAR_STEM = 100
@@ -40,7 +48,7 @@ def stem():
     return pen.glyph()
 
 
-def main():
+def static_builder(family):
     glyph_order = [".notdef", "space", *CHARS]
     builder = FontBuilder(UPEM, isTTF=True)
     builder.setupGlyphOrder(glyph_order)
@@ -56,11 +64,11 @@ def main():
     builder.setupHorizontalHeader(ascent=800, descent=-200)
     builder.setupNameTable(
         {
-            "familyName": FAMILY,
+            "familyName": family,
             "styleName": "Regular",
-            "uniqueFontIdentifier": f"{FAMILY}-Regular",
-            "fullName": f"{FAMILY} Regular",
-            "psName": f"{FAMILY}-Regular",
+            "uniqueFontIdentifier": f"{family}-Regular",
+            "fullName": f"{family} Regular",
+            "psName": f"{family}-Regular",
             "version": "Version 1.0",
         }
     )
@@ -72,7 +80,17 @@ def main():
         usWeightClass=400,
     )
     builder.setupPost()
+    return builder
 
+
+def stem_deltas(stem_delta):
+    # The right edge (the last two points) moves out by the stem difference.
+    # The four phantom points that follow the outline don't move.
+    return [(0, 0), (0, 0)] + [(stem_delta, 0)] * 2 + [(0, 0)] * 4
+
+
+def build_variable():
+    builder = static_builder(FAMILY)
     builder.setupFvar(
         axes=[
             ("wght", 400, 400, 700, "Weight"),
@@ -83,11 +101,11 @@ def main():
             {"location": {"wght": 700, "MONO": 1}, "stylename": "Bold"},
         ],
     )
-    # The right edge (the last two points) moves out by the stem difference.
-    # The four phantom points that follow the outline don't move.
-    stem_deltas = [(0, 0), (0, 0)] + [(BOLD_STEM - REGULAR_STEM, 0)] * 2 + [(0, 0)] * 4
     builder.setupGvar(
-        {c: [TupleVariation({"wght": (0, 1, 1)}, stem_deltas)] for c in CHARS}
+        {
+            c: [TupleVariation({"wght": (0, 1, 1)}, stem_deltas(BOLD_STEM - REGULAR_STEM))]
+            for c in CHARS
+        }
     )
     builder.setupStat(
         [
@@ -107,6 +125,26 @@ def main():
         ]
     )
     builder.save(OUT)
+
+
+def build_weight_axis():
+    builder = static_builder(AXIS_FAMILY)
+    builder.setupFvar(axes=[("wght", 100, 400, 900, "Weight")], instances=[])
+    builder.setupGvar(
+        {
+            c: [
+                TupleVariation({"wght": (-1, -1, 0)}, stem_deltas(THIN_STEM - REGULAR_STEM)),
+                TupleVariation({"wght": (0, 1, 1)}, stem_deltas(BOLD_STEM - REGULAR_STEM)),
+            ]
+            for c in CHARS
+        }
+    )
+    builder.save(AXIS_OUT)
+
+
+def main():
+    build_variable()
+    build_weight_axis()
 
 
 if __name__ == "__main__":
