@@ -783,7 +783,13 @@ impl CosmicTextSystemState {
                 Ok((bitmap_size, image.data))
             }
             swash::scale::image::Content::Mask => {
-                if params.subpixel_rendering {
+                if params.is_emoji {
+                    // Only reached when swash fell back to the plain outline for a glyph sent
+                    // to the BGRA polychrome atlas; emoji drawn in color are `Content::Color`.
+                    // Draw it black, as DirectWrite does.
+                    let expanded = image.data.iter().flat_map(|&a| [0, 0, 0, a]).collect();
+                    Ok((bitmap_size, expanded))
+                } else if params.subpixel_rendering {
                     // We must always return RGBA data when subpixel rendering is requested.
                     let expanded = image.data.iter().flat_map(|&a| [a, a, a, a]).collect();
                     Ok((bitmap_size, expanded))
@@ -1478,7 +1484,8 @@ fn face_info_into_properties(
     }
 }
 
-/// The glyphs a font draws in color, from its `COLR`, `CBDT` and `sbix` tables, in ascending order.
+/// The glyphs swash draws in color, from the font's `COLR` version 0 layers and its
+/// `CBDT` and `sbix` images, in ascending order.
 #[derive(Clone, Default)]
 struct ColorGlyphs(Box<[u16]>);
 
@@ -1497,6 +1504,7 @@ impl ColorGlyphs {
         if tables.colr.is_none() && tables.cbdt.is_none() && tables.sbix.is_none() {
             return Self::default();
         }
+        let colr_layered_glyphs = colr_v0_base_glyphs(face).unwrap_or_default();
         let has_color_image = |glyph_id| {
             face.glyph_raster_image(glyph_id, u16::MAX)
                 .is_some_and(|image| is_color_image(image.format))
@@ -1504,7 +1512,10 @@ impl ColorGlyphs {
         Self(
             (0..face.number_of_glyphs())
                 .map(ttf_parser::GlyphId)
-                .filter(|&glyph_id| face.is_color_glyph(glyph_id) || has_color_image(glyph_id))
+                .filter(|&glyph_id| {
+                    colr_layered_glyphs.binary_search(&glyph_id.0).is_ok()
+                        || has_color_image(glyph_id)
+                })
                 .map(|ttf_parser::GlyphId(glyph_id)| glyph_id)
                 .collect(),
         )
@@ -1513,6 +1524,31 @@ impl ColorGlyphs {
     fn contains(&self, glyph_id: u16) -> bool {
         self.0.binary_search(&glyph_id).is_ok()
     }
+}
+
+/// The glyphs of the font's `COLR` version 0 base glyph records, in ascending order.
+///
+/// Swash's `Source::ColorOutline` draws only these layers, not COLRv1 paint graphs
+/// (<https://github.com/dfrg/swash/issues/21>). A glyph with only a COLRv1 paint falls
+/// back to its outline, so it must be drawn as text, in the text color.
+fn colr_v0_base_glyphs(face: &ttf_parser::Face) -> Option<Vec<u16>> {
+    const BASE_GLYPH_RECORD_SIZE: usize = 6;
+
+    // ttf-parser parses `COLR` only alongside the `CPAL` table that swash needs too.
+    face.tables().colr?;
+    let colr = face
+        .raw_face()
+        .table(ttf_parser::Tag::from_bytes(b"COLR"))?;
+    let record_count = u16::from_be_bytes(colr.get(2..4)?.try_into().ok()?);
+    let records_offset = u32::from_be_bytes(colr.get(4..8)?.try_into().ok()?);
+    let mut glyphs = colr
+        .get(records_offset as usize..)?
+        .chunks_exact(BASE_GLYPH_RECORD_SIZE)
+        .take(record_count.into())
+        .map(|record| u16::from_be_bytes([record[0], record[1]]))
+        .collect::<Vec<_>>();
+    glyphs.sort_unstable();
+    Some(glyphs)
 }
 
 fn is_color_image(format: RasterImageFormat) -> bool {

@@ -27,6 +27,8 @@ const LILEX_BOLD: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Bold
 const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
 /// Covers "A" and "m" but not "b", with ascent 800 and descent 200 at 1000 units per em.
 const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+/// Covers "A" with a COLRv1 color glyph that also has a plain outline.
+const COLOR_V1_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColorV1.ttf");
 /// Both faces cover "m" and "y", with a different glyph ID for "y"; only Bold covers "x".
 const FALLBACK_REGULAR: &[u8] =
     include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Regular.ttf");
@@ -1291,6 +1293,107 @@ fn color_glyphs_are_shaped_as_emoji() -> Result<()> {
         })
     };
     assert!(!raster_bounds('A')?.is_empty(), "'A' has a color glyph");
+    Ok(())
+}
+
+/// How a text system draws a color glyph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorGlyphDrawing {
+    /// As emoji: a color image with 4 bytes per pixel.
+    Emoji,
+    /// As text in the text color: a coverage mask with 1 byte per pixel.
+    Text,
+}
+
+#[test]
+fn colr_v1_glyphs_are_drawn() -> Result<()> {
+    // DirectWrite is asked only for COLRv0 layers, and swash draws only those, so both
+    // draw a COLRv1 glyph as text from its outline. CoreText's color glyph check counts
+    // COLRv1 paints, so it draws the glyph as emoji.
+    let expected = cfg_select! {
+        target_os = "macos" => ColorGlyphDrawing::Emoji,
+        _ => ColorGlyphDrawing::Text,
+    };
+
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(COLOR_V1_FONT)])?;
+    let font_id = text_system.font_id(&font("GpuiTestColorV1"))?;
+    let font_size = px(24.);
+    let layout = text_system.layout_line("A", font_size, &[FontRun { font_id, len: 1 }]);
+    let glyphs = layout
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .collect::<Vec<_>>();
+    let [glyph] = glyphs[..] else {
+        anyhow::bail!("expected one glyph for \"A\", got {glyphs:?}");
+    };
+    let drawing = if glyph.is_emoji {
+        ColorGlyphDrawing::Emoji
+    } else {
+        ColorGlyphDrawing::Text
+    };
+    assert_eq!(drawing, expected);
+
+    let params = RenderGlyphParams {
+        font_id,
+        glyph_id: glyph.id,
+        font_size,
+        subpixel_variant: Default::default(),
+        scale_factor: 1.,
+        is_emoji: glyph.is_emoji,
+        subpixel_rendering: false,
+        dilation: 0,
+    };
+    let bounds = text_system.glyph_raster_bounds(&params)?;
+    let (size, pixels) = text_system.rasterize_glyph(&params, bounds)?;
+    let bytes_per_pixel = match drawing {
+        ColorGlyphDrawing::Emoji => 4,
+        ColorGlyphDrawing::Text => 1,
+    };
+    assert_eq!(
+        pixels.len(),
+        size.width.0 as usize * size.height.0 as usize * bytes_per_pixel
+    );
+    assert!(pixels.iter().any(|&byte| byte > 0), "the glyph is drawn");
+    Ok(())
+}
+
+/// `Window::paint_emoji` sends any glyph to the polychrome atlas, which holds 4 bytes per
+/// pixel, so a glyph without color data is drawn from its outline in black.
+#[test]
+fn plain_glyphs_rasterized_as_emoji_are_drawn_black() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let font_id = text_system.font_id(&font("Lilex"))?;
+    let params = RenderGlyphParams {
+        font_id,
+        glyph_id: text_system
+            .glyph_for_char(font_id, 'A')
+            .context("no glyph for 'A'")?,
+        font_size: px(24.),
+        subpixel_variant: Default::default(),
+        scale_factor: 1.,
+        is_emoji: true,
+        subpixel_rendering: false,
+        dilation: 0,
+    };
+    let bounds = text_system.glyph_raster_bounds(&params)?;
+    let (size, pixels) = text_system.rasterize_glyph(&params, bounds)?;
+    assert_eq!(
+        pixels.len(),
+        size.width.0 as usize * size.height.0 as usize * 4
+    );
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .all(|pixel| matches!(pixel, [0, 0, 0, _])),
+        "every pixel is black"
+    );
+    assert!(
+        pixels.chunks_exact(4).any(|pixel| pixel[3] > 0),
+        "the glyph is drawn"
+    );
     Ok(())
 }
 
