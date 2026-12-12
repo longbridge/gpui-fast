@@ -470,6 +470,15 @@ impl MetalRenderer {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
         }
+        // A frame presented with the window's resize transaction first waits for
+        // the frames already committed, so none drawn at an older size is
+        // presented after it.
+        if self.presents_with_transaction
+            && let Some(flush) = self.command_queue.commandBuffer()
+        {
+            flush.commit();
+            flush.waitUntilCompleted();
+        }
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
