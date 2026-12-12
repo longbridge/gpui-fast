@@ -6,8 +6,8 @@
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontWeight,
-    GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
+    FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontStyle,
+    FontWeight, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
     RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem, font, px,
 };
 use std::{
@@ -1004,6 +1004,151 @@ fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
         (px(20.5), px(5.5)),
         "a run in a taller font the caller asked for counts towards the line",
     );
+    Ok(())
+}
+
+#[test]
+fn features_and_fallbacks_select_their_own_font_id() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
+    let plain = font("Lilex");
+    let configured = Font {
+        features: FontFeatures::disable_ligatures(),
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["IBM Plex Sans".into()])),
+        ..plain.clone()
+    };
+    let plain_id = text_system.font_id(&plain)?;
+    let configured_id = text_system.font_id(&configured)?;
+
+    assert_ne!(plain_id, configured_id);
+    assert_eq!(text_system.font_id(&configured)?, configured_id);
+    assert_eq!(text_system.font_id(&plain)?, plain_id);
+    assert_eq!(
+        expected_glyph(&*text_system, configured_id, 'm'),
+        expected_glyph(&*text_system, plain_id, 'm')
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_weights_and_styles_select_the_face_the_family_has() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    let regular = font("IBM Plex Sans");
+    let regular_id = text_system.font_id(&regular)?;
+    for (weight, style) in [
+        (FontWeight::MEDIUM, FontStyle::Normal),
+        (FontWeight::BOLD, FontStyle::Italic),
+        (FontWeight::NORMAL, FontStyle::Oblique),
+    ] {
+        let font_id = text_system.font_id(&Font {
+            weight,
+            style,
+            ..regular.clone()
+        })?;
+        assert_eq!(
+            expected_glyph(&*text_system, font_id, 'm'),
+            expected_glyph(&*text_system, regular_id, 'm'),
+            "{weight:?} {style:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn all_font_names_lists_added_families() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    let families = ["GpuiTestFeatures", "GpuiTestFallback"];
+    let font_names = text_system.all_font_names();
+    for family in families {
+        assert!(
+            !font_names.iter().any(|name| name == family),
+            "{family} is listed before it is added"
+        );
+    }
+
+    text_system.add_fonts(vec![
+        Cow::Borrowed(FEATURES_FONT),
+        Cow::Borrowed(FALLBACK_REGULAR),
+        Cow::Borrowed(FALLBACK_BOLD),
+    ])?;
+    let font_names = text_system.all_font_names();
+    for family in families {
+        let count = font_names.iter().filter(|name| *name == family).count();
+        assert_eq!(count, 1, "{family} is listed {count} times");
+    }
+    Ok(())
+}
+
+#[test]
+fn adding_fonts_resolves_families_that_failed_to_resolve_before() -> Result<()> {
+    let platform_text_system = gpui_platform::current_text_system();
+    let text_system = TextSystem::new(platform_text_system.clone());
+    let missing = font("GpuiTestFeatures");
+    let fallback_id = text_system.resolve_font(&missing);
+    assert_eq!(text_system.resolve_font(&missing), fallback_id);
+
+    text_system.add_fonts(vec![Cow::Borrowed(FEATURES_FONT)])?;
+    let added_id = platform_text_system.font_id(&missing)?;
+    assert_ne!(added_id, fallback_id);
+    assert_eq!(text_system.resolve_font(&missing), added_id);
+    Ok(())
+}
+
+#[test]
+fn color_glyphs_are_shaped_as_emoji() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(COLOR_FONT)])?;
+    let font_size = px(16.);
+    let shaped = |family| -> Result<Vec<(Option<GlyphId>, GlyphId, bool)>> {
+        let font_id = text_system.font_id(&font(family))?;
+        let layout = text_system.layout_line("Am", font_size, &[FontRun { font_id, len: 2 }]);
+        Ok(layout
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .zip("Am".chars())
+            .map(|(glyph, character)| {
+                (
+                    text_system.glyph_for_char(font_id, character),
+                    glyph.id,
+                    glyph.is_emoji,
+                )
+            })
+            .collect())
+    };
+    for (expected_id, glyph_id, is_emoji) in shaped("Lilex")? {
+        assert_eq!(Some(glyph_id), expected_id);
+        assert!(!is_emoji, "Lilex has no color glyphs");
+    }
+    let color_glyphs = shaped("GpuiTestColor")?;
+    assert_eq!(color_glyphs.len(), 2);
+    for ((expected_id, glyph_id, is_emoji), (character, has_color_layers)) in
+        color_glyphs.into_iter().zip([('A', true), ('m', false)])
+    {
+        assert_eq!(Some(glyph_id), expected_id);
+        assert_eq!(
+            is_emoji, has_color_layers,
+            "only glyphs with color layers are emoji, but {character:?} has is_emoji {is_emoji}"
+        );
+    }
+
+    let color_id = text_system.font_id(&font("GpuiTestColor"))?;
+    let raster_bounds = |character| -> Result<_> {
+        let glyph_id = text_system
+            .glyph_for_char(color_id, character)
+            .with_context(|| format!("no glyph for {character:?}"))?;
+        text_system.glyph_raster_bounds(&RenderGlyphParams {
+            font_id: color_id,
+            glyph_id,
+            font_size,
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        })
+    };
+    assert!(!raster_bounds('A')?.is_empty(), "'A' has a color glyph");
     Ok(())
 }
 

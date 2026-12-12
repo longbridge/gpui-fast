@@ -3,6 +3,7 @@ use core_foundation::{
     array::{CFArray, CFArrayRef},
     attributed_string::CFMutableAttributedString,
     base::{CFRange, CFType, TCFType},
+    data::CFData,
     number::CFNumber,
     string::CFString,
 };
@@ -52,6 +53,7 @@ use pathfinder_geometry::{
 };
 use smallvec::SmallVec;
 use std::{borrow::Cow, char, convert::TryFrom, ptr::NonNull, sync::Arc};
+use ttf_parser::RasterImageFormat;
 
 #[cfg(target_os = "macos")]
 use {
@@ -129,7 +131,7 @@ struct AppleTextSystemState {
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
-    has_color_glyphs: Vec<bool>,
+    color_glyphs: Vec<ColorGlyphs>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
     /// CoreText rebuilds its glyph advance cache for every new `CTFont`, so `layout_line`
     /// keeps the fonts it sets instead of making a fresh one for each run of each line.
@@ -151,7 +153,7 @@ impl AppleTextSystem {
             font_selections: FxHashMap::default(),
             font_ids_by_postscript_name: FxHashMap::default(),
             font_ids_by_font_key: FxHashMap::default(),
-            has_color_glyphs: Vec::new(),
+            color_glyphs: Vec::new(),
             tab_paragraph_styles: FxHashMap::default(),
             sized_fonts: FxHashMap::default(),
             missing_glyph_sink: None,
@@ -444,7 +446,7 @@ impl AppleTextSystemState {
             font_ids.push(font_id);
             self.font_ids_by_postscript_name
                 .insert(postscript_name, font_id);
-            self.has_color_glyphs.push(has_color_glyphs(&font));
+            self.color_glyphs.push(ColorGlyphs::of(&font));
             self.fonts.push(font);
         }
         Ok(font_ids)
@@ -470,7 +472,7 @@ impl AppleTextSystemState {
                 .insert(postscript_name, font_id);
             let font =
                 font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
-            self.has_color_glyphs.push(has_color_glyphs(&font));
+            self.color_glyphs.push(ColorGlyphs::of(&font));
             self.fonts.push(font);
             font_id
         }
@@ -484,11 +486,10 @@ impl AppleTextSystemState {
         }
     }
 
-    fn is_emoji(&self, font_id: FontId) -> bool {
-        self.has_color_glyphs
+    fn is_color_glyph(&self, font_id: FontId, glyph_id: u16) -> bool {
+        self.color_glyphs
             .get(font_id.0)
-            .copied()
-            .unwrap_or(false)
+            .is_some_and(|color_glyphs| color_glyphs.contains(glyph_id))
     }
 
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -771,7 +772,7 @@ impl AppleTextSystemState {
                     id: GlyphId(glyph_id as u32),
                     position: point(position.x as f32, position.y as f32).map(px),
                     index: ix_converter.utf8_ix,
-                    is_emoji: self.is_emoji(font_id),
+                    is_emoji: self.is_color_glyph(font_id, glyph_id),
                 });
             }
         }
@@ -849,15 +850,71 @@ impl<'a> StringIndexConverter<'a> {
     }
 }
 
-fn has_color_glyphs(font: &FontKitFont) -> bool {
-    const fn tag(bytes: &[u8; 4]) -> u32 {
-        u32::from_be_bytes(*bytes)
+/// The glyphs a font draws in color, from its `COLR`, `CBDT` and `sbix` tables, in ascending order.
+///
+/// CoreText only tells whether a font has color glyphs, not which ones, so the tables are read
+/// directly.
+#[derive(Default)]
+struct ColorGlyphs(Box<[u16]>);
+
+impl ColorGlyphs {
+    fn of(font: &FontKitFont) -> Self {
+        let font = font.native_font();
+        let table = |tag: &[u8; 4]| font.get_font_table(u32::from_be_bytes(*tag));
+        let colr = table(b"COLR");
+        let cbdt = table(b"CBDT");
+        let sbix = table(b"sbix");
+        if colr.is_none() && cbdt.is_none() && sbix.is_none() {
+            return Self::default();
+        }
+        let (Some(head), Some(hhea), Some(maxp)) = (table(b"head"), table(b"hhea"), table(b"maxp"))
+        else {
+            return Self::default();
+        };
+        let cpal = table(b"CPAL");
+        let cblc = table(b"CBLC");
+        let Ok(face) = ttf_parser::Face::from_raw_tables(ttf_parser::RawFaceTables {
+            head: head.bytes(),
+            hhea: hhea.bytes(),
+            maxp: maxp.bytes(),
+            colr: colr.as_ref().map(CFData::bytes),
+            cpal: cpal.as_ref().map(CFData::bytes),
+            cbdt: cbdt.as_ref().map(CFData::bytes),
+            cblc: cblc.as_ref().map(CFData::bytes),
+            sbix: sbix.as_ref().map(CFData::bytes),
+            ..Default::default()
+        }) else {
+            return Self::default();
+        };
+        let has_color_image = |glyph_id| {
+            face.glyph_raster_image(glyph_id, u16::MAX)
+                .is_some_and(|image| is_color_image(image.format))
+        };
+        Self(
+            (0..face.number_of_glyphs())
+                .map(ttf_parser::GlyphId)
+                .filter(|&glyph_id| face.is_color_glyph(glyph_id) || has_color_image(glyph_id))
+                .map(|ttf_parser::GlyphId(glyph_id)| glyph_id)
+                .collect(),
+        )
     }
 
-    let font = font.native_font();
-    font.get_font_table(tag(b"COLR")).is_some()
-        || font.get_font_table(tag(b"CBDT")).is_some()
-        || font.get_font_table(tag(b"sbix")).is_some()
+    fn contains(&self, glyph_id: u16) -> bool {
+        self.0.binary_search(&glyph_id).is_ok()
+    }
+}
+
+fn is_color_image(format: RasterImageFormat) -> bool {
+    match format {
+        RasterImageFormat::PNG | RasterImageFormat::BitmapPremulBgra32 => true,
+        RasterImageFormat::BitmapMono
+        | RasterImageFormat::BitmapMonoPacked
+        | RasterImageFormat::BitmapGray2
+        | RasterImageFormat::BitmapGray2Packed
+        | RasterImageFormat::BitmapGray4
+        | RasterImageFormat::BitmapGray4Packed
+        | RasterImageFormat::BitmapGray8 => false,
+    }
 }
 
 fn font_kit_metrics_to_metrics(metrics: Metrics) -> FontMetrics {
@@ -971,52 +1028,7 @@ mod tests {
     use super::MAX_SIZED_FONTS;
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
-    use gpui::{FontFallbacks, FontFeatures, FontRun, PlatformTextSystem, font, px};
-    use std::sync::Arc;
-
-    #[test]
-    fn color_glyph_support_is_detected_from_tables() {
-        let fonts = AppleTextSystem::new();
-        fonts
-            .add_fonts(vec![
-                std::borrow::Cow::Borrowed(include_bytes!(
-                    "../../../assets/fonts/lilex/Lilex-Regular.ttf"
-                )),
-                std::borrow::Cow::Borrowed(include_bytes!(
-                    "../../gpui/test_fonts/GpuiTestColor.ttf"
-                )),
-            ])
-            .unwrap();
-
-        let monochrome_id = fonts.font_id(&font("Lilex")).unwrap();
-        let color_id = fonts.font_id(&font("GpuiTestColor")).unwrap();
-        let state = fonts.0.read();
-        assert!(!state.is_emoji(monochrome_id));
-        assert!(state.is_emoji(color_id));
-    }
-
-    #[test]
-    fn test_reload_family_with_features_and_fallbacks() {
-        let fonts = AppleTextSystem::new();
-        let mut font = font("Helvetica");
-        let original_id = fonts.font_id(&font).unwrap();
-        font.features = FontFeatures::disable_ligatures();
-        font.fallbacks = Some(FontFallbacks(Arc::new(vec!["Times".into()])));
-        let configured_id = fonts.font_id(&font).unwrap();
-        assert_ne!(original_id, configured_id);
-        assert_eq!(fonts.font_id(&font).unwrap(), configured_id);
-        assert!(fonts.glyph_for_char(configured_id, 'm').is_some());
-        let layout = fonts.layout_line(
-            "office",
-            px(16.),
-            &[FontRun {
-                font_id: configured_id,
-                len: 6,
-            }],
-        );
-        assert_eq!(layout.len, 6);
-        assert!(!layout.runs.is_empty());
-    }
+    use gpui::{FontRun, PlatformTextSystem, font, px};
 
     #[test]
     fn test_layout_line_sets_a_lone_run_at_its_exact_size() {

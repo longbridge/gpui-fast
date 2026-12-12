@@ -19,6 +19,7 @@ use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
 };
+use ttf_parser::RasterImageFormat;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
@@ -68,7 +69,7 @@ struct CosmicTextSystemState {
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
-    has_color_glyphs: bool,
+    color_glyphs: ColorGlyphs,
     /// Every face of each fallback family, in the order the families were
     /// requested, so a character any face covers falls back to its family.
     /// Each family's faces are ordered by how closely they match this face,
@@ -493,7 +494,7 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: cosmic_features.clone(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
+                color_glyphs: ColorGlyphs::of(self.font_system.db(), database_id),
                 user_fallback_chain,
                 weight,
                 variable,
@@ -746,7 +747,7 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: CosmicFontFeatures::new(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), id),
+                color_glyphs: ColorGlyphs::of(self.font_system.db(), id),
                 user_fallback_chain: Arc::from(Vec::new()),
                 weight,
                 variable,
@@ -988,7 +989,7 @@ impl CosmicTextSystemState {
                     (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
                 ),
                 index: glyph.start,
-                is_emoji: loaded_font.has_color_glyphs,
+                is_emoji: loaded_font.color_glyphs.contains(glyph.glyph_id),
             };
 
             if let Some(last_run) = runs
@@ -1326,16 +1327,54 @@ fn face_info_into_properties(
     }
 }
 
-fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> bool {
-    db.with_face_data(id, |data, face_index| {
-        ttf_parser::Face::parse(data, face_index)
-            .map(|face| {
-                let tables = face.tables();
-                tables.colr.is_some() || tables.cbdt.is_some() || tables.sbix.is_some()
-            })
-            .unwrap_or(false)
-    })
-    .unwrap_or(false)
+/// The glyphs a font draws in color, from its `COLR`, `CBDT` and `sbix` tables, in ascending order.
+#[derive(Default)]
+struct ColorGlyphs(Box<[u16]>);
+
+impl ColorGlyphs {
+    fn of(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> Self {
+        db.with_face_data(id, |data, face_index| {
+            ttf_parser::Face::parse(data, face_index)
+                .map(|face| Self::of_face(&face))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    fn of_face(face: &ttf_parser::Face) -> Self {
+        let tables = face.tables();
+        if tables.colr.is_none() && tables.cbdt.is_none() && tables.sbix.is_none() {
+            return Self::default();
+        }
+        let has_color_image = |glyph_id| {
+            face.glyph_raster_image(glyph_id, u16::MAX)
+                .is_some_and(|image| is_color_image(image.format))
+        };
+        Self(
+            (0..face.number_of_glyphs())
+                .map(ttf_parser::GlyphId)
+                .filter(|&glyph_id| face.is_color_glyph(glyph_id) || has_color_image(glyph_id))
+                .map(|ttf_parser::GlyphId(glyph_id)| glyph_id)
+                .collect(),
+        )
+    }
+
+    fn contains(&self, glyph_id: u16) -> bool {
+        self.0.binary_search(&glyph_id).is_ok()
+    }
+}
+
+fn is_color_image(format: RasterImageFormat) -> bool {
+    match format {
+        RasterImageFormat::PNG | RasterImageFormat::BitmapPremulBgra32 => true,
+        RasterImageFormat::BitmapMono
+        | RasterImageFormat::BitmapMonoPacked
+        | RasterImageFormat::BitmapGray2
+        | RasterImageFormat::BitmapGray2Packed
+        | RasterImageFormat::BitmapGray4
+        | RasterImageFormat::BitmapGray4Packed
+        | RasterImageFormat::BitmapGray8 => false,
+    }
 }
 
 #[cfg(test)]
@@ -1365,70 +1404,6 @@ mod tests {
             Cow::Borrowed(include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf")),
         ])?;
         assert_eq!(text_system.all_font_names(), ["IBM Plex Sans", "Lilex"]);
-        Ok(())
-    }
-
-    #[test]
-    fn color_glyph_support_is_detected_from_tables() -> Result<()> {
-        let platform_text_system = Arc::new(CosmicTextSystem::new_without_system_fonts("Lilex"));
-        let text_system = Arc::new(gpui::TextSystem::new(platform_text_system.clone()));
-        text_system.add_fonts(vec![
-            Cow::Borrowed(LILEX),
-            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
-        ])?;
-
-        let monochrome_id = platform_text_system.font_id(&gpui::font("Lilex"))?;
-        let color_id = platform_text_system.font_id(&gpui::font("GpuiTestColor"))?;
-        assert!(
-            !platform_text_system
-                .0
-                .read()
-                .loaded_font(monochrome_id)
-                .has_color_glyphs
-        );
-        assert!(
-            platform_text_system
-                .0
-                .read()
-                .loaded_font(color_id)
-                .has_color_glyphs
-        );
-
-        let layout = platform_text_system.layout_line(
-            "Am",
-            gpui::px(16.0),
-            &[gpui::FontRun {
-                font_id: color_id,
-                len: 2,
-            }],
-        );
-        let glyphs = layout
-            .runs
-            .iter()
-            .flat_map(|run| &run.glyphs)
-            .collect::<Vec<_>>();
-        // The fixture maps 'm' to glyph 3, not to a variation selector.
-        assert_eq!(
-            glyphs.iter().map(|glyph| glyph.id.0).collect::<Vec<_>>(),
-            [1, 3]
-        );
-        assert!(glyphs.iter().all(|glyph| glyph.is_emoji));
-
-        let bounds = |glyph_id| {
-            platform_text_system.glyph_raster_bounds(&RenderGlyphParams {
-                font_id: color_id,
-                glyph_id: GlyphId(glyph_id),
-                font_size: gpui::px(16.0),
-                subpixel_variant: Default::default(),
-                scale_factor: 1.0,
-                is_emoji: true,
-                subpixel_rendering: false,
-                dilation: 0,
-            })
-        };
-        assert!(!bounds(1)?.is_zero());
-        assert!(bounds(3)?.is_zero());
-
         Ok(())
     }
 
@@ -1469,11 +1444,11 @@ mod tests {
 
     #[test]
     fn cached_font_resolution_does_not_wait_for_cold_lookups() -> Result<()> {
-        for family in [".ZedSans", "Missing Font"] {
+        for family in ["IBM Plex Sans", "Missing Font"] {
             let platform_text_system = Arc::new(text_system()?);
             let text_system = gpui::TextSystem::new(platform_text_system.clone());
             let cached = gpui::font(family);
-            let expected = platform_text_system.font_id(&gpui::font(".ZedSans"))?;
+            let expected = platform_text_system.font_id(&gpui::font("IBM Plex Sans"))?;
             assert_eq!(text_system.resolve_font(&cached), expected);
             let (sender, receiver) = mpsc::channel();
 
@@ -1508,7 +1483,7 @@ mod tests {
         let platform_text_system = Arc::new(CosmicTextSystem::new_without_system_fonts("Lilex"));
         let text_system = gpui::TextSystem::new(platform_text_system.clone());
         text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
-        let original_fallback = platform_text_system.font_id(&gpui::font(".ZedSans"))?;
+        let original_fallback = platform_text_system.font_id(&gpui::font("IBM Plex Sans"))?;
         let requests = [
             gpui::Font::default(),
             gpui::font("Lilex"),
@@ -1519,11 +1494,11 @@ mod tests {
         }
         assert_eq!(
             text_system.get_font_for_id(original_fallback),
-            Some(gpui::font(".ZedSans"))
+            Some(gpui::font("IBM Plex Sans"))
         );
 
         text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
-        for (requested, resolved) in requests.iter().zip([".SystemUIFont", "Lilex", ".ZedMono"]) {
+        for (requested, resolved) in requests.iter().zip([".SystemUIFont", "Lilex", "Lilex"]) {
             let installed = platform_text_system.font_id(&gpui::font(resolved))?;
             assert_ne!(installed, original_fallback);
             assert_eq!(text_system.resolve_font(requested), installed);
