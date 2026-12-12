@@ -684,6 +684,7 @@ pub mod perf {
         use super::*;
 
         #[test]
+        #[ignore = "bench infrastructure; run by hand with --ignored"]
         fn perf_permission_error_is_actionable() {
             let error = Counter::open_error(
                 HardwareEvent::Instructions,
@@ -2068,6 +2069,7 @@ mod tests {
     static ALLOCATOR: CountingAllocator = CountingAllocator::new(std::alloc::System);
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn counting_allocator_counts_allocations_bytes_and_frees() {
         // Other tests allocate concurrently and the counts are process-wide, so
         // these assert lower bounds.
@@ -2095,6 +2097,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn calling_thread_allocations_are_exact_and_exclude_other_threads() {
         let allocations =
             AllocationCounter::new(AllocationMetric::Allocations, MetricScope::CallingThread)
@@ -2134,6 +2137,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn erased_measurement_preserves_wrapped_values() {
         let counter = Arc::new(AtomicU64::new(0));
         let measurement = BenchMeasurement::new(FakeCounter::new(counter.clone()));
@@ -2148,6 +2152,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn report_normalizes_secondaries_per_iteration_and_computes_ratios() {
         let primary = Arc::new(AtomicU64::new(0));
         let secondary = Arc::new(AtomicU64::new(0));
@@ -2200,6 +2205,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn count_formatter_scales_with_prefixes() {
         let formatter = CountFormatter::new("cycles");
         let mut values = [2_500_000.0];

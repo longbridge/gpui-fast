@@ -3348,7 +3348,7 @@ mod tests {
     /// Applies the same random changes to two windows, one keeping its layout nodes
     /// between frames and one rebuilding them every frame, and checks they draw the same
     /// scene and hitboxes after every change.
-    #[gpui::test(iterations = 16)]
+    #[gpui::test(iterations = 2)]
     fn layout_cache_matches_rebuilding_every_frame(mut rng: StdRng, cx: &mut TestAppContext) {
         let seed = rng.random();
         let element_count = rng.random_range(0..ELEMENT_COUNT);

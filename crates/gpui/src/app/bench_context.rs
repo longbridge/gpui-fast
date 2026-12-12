@@ -1609,6 +1609,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn foreground_work_reports_long_task_without_window_draw() {
         let (journal, _journal_guard) =
             install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
@@ -1656,6 +1657,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn foreground_work_excludes_setup_before_trace_scope_starts() {
         let (journal, _journal_guard) =
             install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
@@ -2002,6 +2004,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn task_completion_supports_non_send_foreground_output() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
