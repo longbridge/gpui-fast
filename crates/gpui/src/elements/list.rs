@@ -85,6 +85,7 @@ struct ScrollAnchor {
 enum PendingScroll {
     Absolute(Pixels),
     Proportional(f32),
+    Reveal { space_above: Pixels },
 }
 
 enum ScrollAnchorMode {
@@ -662,36 +663,75 @@ impl ListState {
         state.set_scroll_anchor(Some(scroll_top));
     }
 
-    /// Scroll the list to the given item, such that the item is fully visible.
+    /// Scrolls until the item is fully visible, pausing tail-following away from the end.
     pub fn scroll_to_reveal_item(&self, ix: usize) {
         let state = &mut *self.0.borrow_mut();
 
-        let mut scroll_top = state.logical_scroll_top();
-        let height = state
-            .last_layout_bounds
-            .map_or(px(0.), |bounds| bounds.size.height);
-        let padding = state.last_padding.unwrap_or_default();
-
-        if ix <= scroll_top.item_ix {
-            scroll_top.item_ix = ix;
-            scroll_top.offset_in_item = px(0.);
-        } else {
+        let item_count = state.items.summary().count;
+        if ix >= item_count {
+            state.set_scroll_anchor(Some(ListOffset {
+                item_ix: item_count,
+                offset_in_item: px(0.),
+            }));
+            return;
+        }
+        state.follow_state.stop_following();
+        let scroll_top = state.logical_scroll_top();
+        if scroll_top.item_ix == ix
+            && let Some(PendingScroll::Reveal { .. }) =
+                state.scroll_anchor.and_then(|anchor| anchor.pending)
+        {
+            return;
+        }
+        let mut position = ListOffset {
+            item_ix: ix,
+            offset_in_item: px(0.),
+        };
+        let mut space_above = Some(px(0.));
+        if ix > scroll_top.item_ix
+            && let Some(bounds) = state.last_layout_bounds
+        {
+            let padding = state.last_padding.unwrap_or_default();
+            let height = bounds.size.height;
             let mut cursor = state.items.cursor::<ListItemSummary>(());
-            cursor.seek(&Count(ix + 1), Bias::Right);
-            let bottom = cursor.start().height + padding.top;
-            let goal_top = px(0.).max(bottom - height + padding.bottom);
+            cursor.seek(&Count(ix), Bias::Right);
+            let item_top = cursor.start().height;
+            let item_size = cursor.item().and_then(ListItem::size_hint);
+            let item_height = item_size.map_or(px(0.), |size| size.height);
+            let goal_top = (item_top + reveal_offset(item_height, height, &padding)).max(px(0.));
 
             cursor.seek(&Height(goal_top), Bias::Left);
             let start_ix = cursor.start().count;
             let start_item_top = cursor.start().height;
 
-            if start_ix >= scroll_top.item_ix {
-                scroll_top.item_ix = start_ix;
-                scroll_top.offset_in_item = goal_top - start_item_top;
+            // Check only the span needed to decide or render this reveal, so
+            // unmeasured items above a previous far jump do not disable minimal
+            // scrolling.
+            let check_start = start_ix.clamp(scroll_top.item_ix, ix);
+            cursor.seek(&Count(check_start), Bias::Right);
+            let span_summary = cursor.summary::<Count, ListItemSummary>(&Count(ix), Bias::Right);
+
+            if !span_summary.has_unknown_height && item_size.is_some() {
+                let goal_offset = goal_top - start_item_top;
+                position = scroll_top;
+                if (start_ix, goal_offset) > (scroll_top.item_ix, scroll_top.offset_in_item) {
+                    position = ListOffset {
+                        item_ix: start_ix,
+                        offset_in_item: goal_offset,
+                    };
+                }
+                space_above = None;
+            } else if !span_summary.has_unknown_height {
+                space_above = Some((item_top - state.scroll_top(&scroll_top)).max(px(0.)));
             }
         }
 
-        state.set_scroll_anchor(Some(scroll_top));
+        state.set_scroll_anchor(Some(position));
+        if let Some(space_above) = space_above
+            && let Some(anchor) = &mut state.scroll_anchor
+        {
+            anchor.pending = Some(PendingScroll::Reveal { space_above });
+        }
     }
 
     /// Get the bounds for the given item in window coordinates, if it's
@@ -962,7 +1002,8 @@ impl StateInner {
             .and_then(|anchor| anchor.pending)
             .filter(|_| position.item_ix < self.items.summary().count)
             .and_then(|pending| match (pending, self.is_provisional()) {
-                (PendingScroll::Absolute(_), _) | (_, true) => {
+                (PendingScroll::Reveal { .. }, _) => None,
+                (PendingScroll::Absolute(_), _) | (PendingScroll::Proportional(_), true) => {
                     Some(PendingScroll::Absolute(position.offset_in_item))
                 }
                 (PendingScroll::Proportional(_), false) => {
@@ -1039,6 +1080,7 @@ impl StateInner {
         let mut measured_items = VecDeque::new();
         let mut item_layouts = VecDeque::new();
         let mut rendered_height = padding.top;
+        let mut reveal_space = px(0.);
         let mut max_item_width = px(0.);
         let mut scroll_top = self.logical_scroll_top();
 
@@ -1071,7 +1113,7 @@ impl StateInner {
         // Render items after the scroll top, including those in the trailing overdraw
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
         for (ix, item) in cursor.by_ref().enumerate() {
-            let visible_height = rendered_height - scroll_top.offset_in_item;
+            let visible_height = rendered_height + reveal_space - scroll_top.offset_in_item;
             if visible_height >= available_height + self.overdraw {
                 break;
             }
@@ -1088,11 +1130,20 @@ impl StateInner {
                 if ix == 0
                     && ready
                     && let Some(anchor) = self.scroll_anchor.as_mut()
-                    && let Some(pending) = anchor.pending.take()
+                    && let Some(pending) = anchor.pending
+                    && (available_width.is_some()
+                        || !matches!(pending, PendingScroll::Reveal { .. }))
                 {
+                    anchor.pending = None;
                     scroll_top.offset_in_item = match pending {
                         PendingScroll::Absolute(offset) => offset.min(element_size.height),
                         PendingScroll::Proportional(fraction) => element_size.height * fraction,
+                        PendingScroll::Reveal { space_above } => {
+                            let offset =
+                                reveal_offset(element_size.height, available_height, padding);
+                            reveal_space = (-offset).max(px(0.)).min(space_above);
+                            offset.max(px(0.))
+                        }
                     };
                     anchor.position = scroll_top;
                 }
@@ -1119,16 +1170,21 @@ impl StateInner {
             }
         }
         rendered_height += padding.bottom;
+        let reached_end = scroll_top.item_ix + item_layouts.len() == old_items.summary().count;
 
         // Prepare to start walking upward from the item at the scroll top.
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
 
         // If the rendered items do not fill the visible region, then adjust
         // the scroll top upward.
-        if !provisional && rendered_height - scroll_top.offset_in_item < available_height {
+        let mut backfill = available_height - rendered_height;
+        if reveal_space > px(0.) {
+            backfill = backfill.max(reveal_space);
+        }
+        if !provisional && backfill > -scroll_top.offset_in_item {
             let forward_layout_count = item_layouts.len();
             let forward_focused = rendered_focused_item;
-            while rendered_height < available_height {
+            while backfill > px(0.) {
                 cursor.prev();
                 if let Some(item) = cursor.item() {
                     let item_index = cursor.start().0;
@@ -1136,7 +1192,7 @@ impl StateInner {
                     let element_size = element.layout_as_root(available_item_space, window, cx);
                     let ready = self.is_item_ready(item_index, cx);
                     provisional |= !ready;
-                    rendered_height += element_size.height;
+                    backfill -= element_size.height;
                     measured_items.push_front(item.with_measurement(element_size, ready));
                     item_layouts.push_front(ItemLayout {
                         index: item_index,
@@ -1160,19 +1216,15 @@ impl StateInner {
             } else {
                 scroll_top = ListOffset {
                     item_ix: cursor.start().0,
-                    offset_in_item: rendered_height - available_height,
+                    offset_in_item: -backfill,
                 };
 
-                match self.alignment {
-                    ListAlignment::Top => {
+                match (self.alignment, reached_end) {
+                    (ListAlignment::Top, _) | (ListAlignment::Bottom, false) => {
                         scroll_top.offset_in_item = scroll_top.offset_in_item.max(px(0.));
                         self.set_scroll_anchor(Some(scroll_top));
                     }
-                    ListAlignment::Bottom => {
-                        scroll_top = ListOffset {
-                            item_ix: cursor.start().0,
-                            offset_in_item: rendered_height - available_height,
-                        };
+                    (ListAlignment::Bottom, true) => {
                         self.set_scroll_anchor(None);
                     }
                 };
@@ -1215,8 +1267,7 @@ impl StateInner {
         // If follow_tail mode is on but the user scrolled away
         // (is_following is false), check whether the current scroll
         // position has returned to the bottom.
-        if !provisional && self.follow_state.has_stopped_following() {
-            let padding = self.last_padding.unwrap_or_default();
+        if reached_end && !provisional && self.follow_state.has_stopped_following() {
             let total_height = self.items.summary().height + padding.top + padding.bottom;
             let scroll_offset = self.scroll_top(&scroll_top);
             if scroll_offset + available_height >= total_height - px(1.0) {
@@ -1629,6 +1680,12 @@ impl Element for List {
             }
         });
     }
+}
+
+/// Returns the scroll position relative to the row's start. Negative values leave
+/// room for earlier rows; positive values consume at most the top padding.
+fn reveal_offset(item_height: Pixels, viewport_height: Pixels, padding: &Edges<Pixels>) -> Pixels {
+    (padding.top + item_height + padding.bottom - viewport_height).min(padding.top)
 }
 
 fn content_insets(style: &Style, size: Size<Pixels>, rem_size: Pixels) -> Edges<Pixels> {
@@ -3767,23 +3824,181 @@ mod test {
         assert_eq!(reported_bounds.size.width, px(60.));
     }
 
+    fn draw_variable_list(
+        state: &ListState,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(usize, Pixels, Pixels)> {
+        draw_painted_list(state, [0.; 2], |ix| 20. + (ix % 5) as f32 * 10., cx)
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_reveal_unmeasured_item(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
+        draw_variable_list(&state, cx);
+        for ix in [60, 99] {
+            assert!(state.bounds_for_item(ix).is_none());
+            state.scroll_to_reveal_item(ix);
+            let painted = draw_variable_list(&state, cx);
+            assert!(
+                painted.iter().any(|&(index, top, bottom)| {
+                    index == ix && top >= px(0.) && bottom <= px(100.)
+                }),
+                "expected item {ix} fully visible, painted {painted:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_reveal_item_after_far_jump_keeps_minimal_scroll(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        // Use overdraw so items immediately below the viewport are measured,
+        // while items above a far jump stay unmeasured.
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+        draw_variable_list(&state, cx);
+        state.scroll_to_reveal_item(60);
+        draw_variable_list(&state, cx);
+
+        // The draw measures item 64 in overdraw while leaving an earlier
+        // item with no known height.
+        assert!(
+            state
+                .0
+                .borrow()
+                .items
+                .iter()
+                .nth(30)
+                .unwrap()
+                .size_hint()
+                .is_none()
+        );
+        for (ix, top) in [(64, 40.), (65, 80.)] {
+            assert!(state.bounds_for_item(ix).is_some());
+            state.scroll_to_reveal_item(ix);
+            let painted = draw_variable_list(&state, cx);
+            assert_eq!(painted.last().copied(), Some((ix, px(top), px(100.))));
+        }
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_reveal_already_visible_item_keeps_scroll_offset(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        let draw = |cx: &mut VisualTestContext| {
+            draw_list(&state, 55., |_| div().h(px(20.)).w_full().into_any(), cx);
+        };
+
+        draw(cx);
+        state.scroll_to(list_offset(0, 10.));
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 10.));
+
+        // Row 2 occupies [40, 60) inside the [10, 65) viewport, so revealing it
+        // must not scroll up to goal_top = 5.
+        state.scroll_to_reveal_item(2);
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 10.));
+
+        // Row 3 occupies [60, 80) and extends past the viewport bottom, so
+        // revealing it scrolls down minimally to 25px (row 1 + 5px).
+        state.scroll_to_reveal_item(3);
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(1, 5.));
+    }
+
+    #[gpui::test]
+    fn test_reveal_with_vertical_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (padding, top) in [([20., 0.], 10.), ([20., 20.], 0.)] {
+            let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
+            let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, padding, |_| 90., cx);
+            for measured in [false, true] {
+                state.scroll_to(list_offset(0, 0.));
+                draw(cx);
+                assert_eq!(state.bounds_for_item(60).is_some(), measured);
+                for _ in 0..2 {
+                    state.scroll_to_reveal_item(60);
+                    assert_eq!(draw(cx)[0], (60, px(top), px(top + 90.)));
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_reveal_next_row_without_overdraw(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
+        let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 20., cx);
+        draw(cx);
+        state.scroll_to_reveal_item(60);
+        assert_eq!(draw(cx)[0].0, 60);
+        for ix in [65, 66] {
+            state.scroll_to_reveal_item(ix);
+            if ix == 66 {
+                state.scroll_to_reveal_item(ix);
+            }
+            let painted = draw(cx);
+            assert_eq!(painted[0].0, ix - 4);
+            assert_eq!(painted.last().copied(), Some((ix, px(80.), px(100.))));
+        }
+    }
+
+    #[gpui::test]
+    fn test_reveal_pauses_tail_following(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
+        let draw = |cx: &mut VisualTestContext| {
+            draw_list(&state, 100., |_| div().h(px(20.)).w_full().into_any(), cx);
+        };
+        state.set_follow_mode(FollowMode::Tail);
+        draw(cx);
+        state.scroll_to_reveal_item(20);
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+        assert!(!state.is_following_tail());
+        state.scroll_to_reveal_item(99);
+        draw(cx);
+        assert!(state.is_following_tail());
+
+        state.reset(100);
+        state.scroll_to_reveal_item(20);
+        draw(cx);
+        assert!(!state.is_following_tail());
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+    }
+
+    fn draw_painted_list(
+        state: &ListState,
+        padding: [f32; 2],
+        height: fn(usize) -> f32,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(usize, Pixels, Pixels)> {
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let items = painted.clone();
+        TestView {
+            state: state.clone(),
+            padding,
+            render_item: Rc::new(move |ix| painted_item(ix, height(ix), &items)),
+        }
+        .draw(100., cx);
+        painted.take()
+    }
+
     fn draw_list(
         state: &ListState,
         viewport_height: f32,
         render_item: impl Fn(usize) -> AnyElement + 'static,
         cx: &mut VisualTestContext,
     ) {
-        cx.draw(
-            point(px(0.), px(0.)),
-            size(px(100.), px(viewport_height)),
-            |_, cx| {
-                cx.new(|_| TestView {
-                    state: state.clone(),
-                    render_item: Rc::new(render_item),
-                })
-                .into_any_element()
-            },
-        );
+        TestView {
+            state: state.clone(),
+            padding: [0.; 2],
+            render_item: Rc::new(render_item),
+        }
+        .draw(viewport_height, cx);
     }
 
     fn painted_item(
@@ -3823,15 +4038,28 @@ mod test {
 
     struct TestView {
         state: ListState,
+        padding: [f32; 2],
         render_item: Rc<dyn Fn(usize) -> AnyElement>,
+    }
+
+    impl TestView {
+        fn draw(self, viewport_height: f32, cx: &mut VisualTestContext) {
+            cx.draw(
+                point(px(0.), px(0.)),
+                size(px(100.), px(viewport_height)),
+                |_, cx| cx.new(|_| self).into_any_element(),
+            );
+        }
     }
 
     impl Render for TestView {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let render_item = self.render_item.clone();
+            let [top, bottom] = self.padding;
             list(self.state.clone(), move |index, _, _| render_item(index))
-                .w_full()
-                .h_full()
+                .pt(px(top))
+                .pb(px(bottom))
+                .size_full()
         }
     }
 
