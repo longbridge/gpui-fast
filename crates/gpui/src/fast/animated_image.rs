@@ -23,12 +23,12 @@ pub(crate) fn now(cx: &App) -> Instant {
     cx.background_executor().now()
 }
 
-/// An image's wake-up for its next frame: whether a timer is waiting, and the
-/// timer, which notifies the view when it fires. Dropped with the image's
-/// element state, which cancels the timer.
+/// An image's wake-up for its next frame: when the waiting timer fires (if
+/// one waits), and the timer, which notifies the view when it fires. Dropped
+/// with the image's element state, which cancels the timer.
 #[derive(Default)]
 pub(crate) struct NextFrame {
-    waiting: Rc<Cell<bool>>,
+    waiting: Rc<Cell<Option<Instant>>>,
     _timer: Option<Task<()>>,
 }
 
@@ -44,11 +44,6 @@ pub(crate) fn request_next_frame(
     let Some((next, shown_at)) = state else {
         return;
     };
-    // Painting again while a timer waits (a scroll, another change to the
-    // view) keeps that timer.
-    if next.waiting.get() {
-        return;
-    }
     let now = now(cx);
     let due = shown_at.unwrap_or(now) + Duration::from(delay).max(MIN_FRAME_DELAY);
     // `img` doesn't move a frame's start on when its delay is 0, so such a
@@ -58,12 +53,24 @@ pub(crate) fn request_next_frame(
     } else {
         MIN_FRAME_DELAY
     };
+    let deadline = now + wait;
+    // Painting again while a timer waits (a scroll, another change to the
+    // view) keeps that timer, unless this frame is due earlier: the element's
+    // state outlives a change of image source under the same id, and the new
+    // image must not wait for the old image's (longer) delay.
+    if next
+        .waiting
+        .get()
+        .is_some_and(|pending| pending <= deadline)
+    {
+        return;
+    }
     let view = window.current_view();
     let waiting = next.waiting.clone();
-    waiting.set(true);
+    waiting.set(Some(deadline));
     next._timer = Some(window.spawn(cx, async move |cx| {
         cx.background_executor().timer(wait).await;
-        waiting.set(false);
+        waiting.set(None);
         cx.update(move |_, cx| cx.notify(view)).ok();
     }));
 }

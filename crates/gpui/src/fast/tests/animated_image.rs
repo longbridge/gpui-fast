@@ -123,6 +123,29 @@ fn an_animated_image_wakes_its_view_when_its_next_frame_is_due(cx: &mut TestAppC
     assert_eq!(renders.get(), rendered + 2, "and again for the frame after");
 }
 
+/// Replacing the image under the same id keeps its element state, and with
+/// it the old image's pending timer; a new image due sooner re-arms it rather
+/// than waiting for the old image's delay.
+#[crate::test]
+fn a_replacement_image_due_sooner_does_not_wait_for_the_old_timer(cx: &mut TestAppContext) {
+    let (window, renders) = open(cx, Duration::from_secs(10));
+    let gif = window.downcast::<Gif>().unwrap();
+    gif.update(cx, |gif, _, cx| {
+        gif.image = super::animated_image::gif(FRAME_DELAY);
+        cx.notify();
+    })
+    .unwrap();
+    run_ready(cx);
+    draw(cx, window);
+    let rendered = renders.get();
+
+    wait(cx, window, FRAME_DELAY);
+    assert!(
+        renders.get() > rendered,
+        "the new image waited for the old image's 10 s timer"
+    );
+}
+
 /// Frames with no delay, which GIFs often declare, wake the view every
 /// `MIN_FRAME_DELAY` rather than as often as the executor runs.
 #[crate::test]
