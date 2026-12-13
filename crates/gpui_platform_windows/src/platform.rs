@@ -501,14 +501,16 @@ impl WindowsPlatform {
                             }
                             .log_err();
                         }
+                        if !presentable {
+                            // A hidden, minimized or cloaked window gets no
+                            // frames until it can be seen, as `WindowVisibility::Hidden`
+                            // promises, so don't latch a signal or invalidate it.
+                            // The first vsync that finds it presentable does both.
+                            hwnd.frame_signal.take();
+                            continue;
+                        }
                         if let Some(signal_at) = signal_at {
-                            if presentable {
-                                hwnd.frame_signal.record(signal_at, signal_source);
-                            } else {
-                                // Hidden, minimized or cloaked windows may not
-                                // paint until shown, so don't latch a signal.
-                                hwnd.frame_signal.take();
-                            }
+                            hwnd.frame_signal.record(signal_at, signal_source);
                         }
                         unsafe {
                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
