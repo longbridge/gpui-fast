@@ -2201,16 +2201,6 @@ impl Window {
                 let force_render =
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
-                let power_state = handle
-                    .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
-                    .with_context(|| {
-                        format!(
-                            "reading power state for frame request for window {:?}",
-                            handle.window_id()
-                        )
-                    })
-                    .log_err();
-
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
                 let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
@@ -2223,6 +2213,23 @@ impl Window {
                     || high_rate_input;
                 let has_frame_demand =
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
+
+                // Only a frame with demand is paced. An idle tick, as a display
+                // link delivers on every refresh, skips the thermal state and
+                // power mode queries, which go to the system each time.
+                let power_state = if has_frame_demand {
+                    handle
+                        .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
+                        .with_context(|| {
+                            format!(
+                                "reading power state for frame request for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err()
+                } else {
+                    None
+                };
 
                 let should_throttle = !request_frame_options.require_presentation;
                 let inactive_without_high_rate_input =
@@ -9052,6 +9059,24 @@ mod tests {
         }
         cx.run_until_parked();
         assert!(!cx.app.borrow().windows.contains_key(window.window_id()));
+    }
+
+    /// A display link delivers a frame request on every refresh. One that
+    /// finds nothing to draw must not query the system's thermal state.
+    #[gpui::test]
+    fn test_idle_frame_requests_skip_the_power_state(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform_window = cx.test_window(window.into());
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        let queries = cx.test_platform.thermal_state_queries.get();
+        for _ in 0..10 {
+            platform_window.simulate_frame_request(RequestFrameOptions::default());
+        }
+        assert_eq!(cx.test_platform.thermal_state_queries.get(), queries);
+
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(cx.test_platform.thermal_state_queries.get(), queries + 1);
     }
 
     #[cfg(feature = "profiler")]
