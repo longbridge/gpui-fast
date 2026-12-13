@@ -48,7 +48,7 @@ pub(crate) struct TestPlatform {
     pub(crate) system_notifications: RefCell<TestSystemNotifications>,
     pub text_system: Arc<dyn PlatformTextSystem>,
     /// How many times the thermal state was queried.
-    pub(crate) thermal_state_queries: Cell<usize>,
+    pub(crate) fast_thermal_state_queries: Cell<usize>,
     pub expect_restart:
         RefCell<Option<oneshot::Sender<(Option<PathBuf>, Vec<std::ffi::OsString>)>>>,
     idle_sleep_prevention_count: Arc<AtomicUsize>,
@@ -216,7 +216,7 @@ impl TestPlatform {
         >,
     ) -> Rc<Self> {
         Rc::new_cyclic(|weak| TestPlatform {
-            thermal_state_queries: Cell::new(0),
+            fast_thermal_state_queries: Cell::new(0),
             platform_info: Cell::new(crate::PlatformInfo {
                 os: std::cfg_select! {
                     target_os = "macos" => { crate::OperatingSystem::Mac }
@@ -503,8 +503,7 @@ impl Platform for TestPlatform {
     fn on_thermal_state_change(&self, _: Box<dyn FnMut()>) {}
 
     fn thermal_state(&self) -> ThermalState {
-        self.thermal_state_queries
-            .set(self.thermal_state_queries.get() + 1);
+        crate::fast::misc::idle_frame_power::count_query(&self.fast_thermal_state_queries);
         ThermalState::Nominal
     }
 
