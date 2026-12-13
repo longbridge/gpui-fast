@@ -1,9 +1,10 @@
 use std::{
     cell::{RefCell, RefMut},
+    fs::File,
     hash::Hash,
     ops::Range,
     os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd as _, RawFd},
+        fd::{AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
@@ -2042,18 +2043,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         return;
                     }
                 };
-                let keymap = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        &xkb_context,
-                        fd,
-                        size as usize,
-                        XKB_KEYMAP_FORMAT_TEXT_V1,
-                        KEYMAP_COMPILE_NO_FLAGS,
-                    )
+                let keymap = keymap_from_fd(&xkb_context, fd, size as usize)
                     .log_err()
-                    .flatten()
-                    .expect("Failed to create keymap")
-                };
+                    .expect("Failed to create keymap");
                 state.keymap_state = Some(xkb::State::new(&keymap));
                 state.compose_state = get_xkb_compose_state(&xkb_context);
                 drop(state);
@@ -2257,6 +2249,39 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             _ => {}
         }
     }
+}
+
+fn keymap_from_fd(context: &xkb::Context, fd: OwnedFd, size: usize) -> anyhow::Result<xkb::Keymap> {
+    // SAFETY: The compositor doesn't modify the keymap after sending it, and the mapping is
+    // private and read-only.
+    let mapped_keymap = unsafe {
+        memmap2::MmapOptions::new()
+            .len(size)
+            .map_copy_read_only(&File::from(fd))
+    }
+    .context("mapping the keymap")?;
+    let keymap_text = mapped_keymap
+        .split(|byte| *byte == 0)
+        .next()
+        .unwrap_or_default();
+    // SAFETY: The context is valid, and libxkbcommon reads only `keymap_text.len()` bytes of
+    // `keymap_text`, which outlives the call.
+    let keymap = unsafe {
+        xkb::ffi::xkb_keymap_new_from_buffer(
+            context.get_raw_ptr(),
+            keymap_text.as_ptr().cast(),
+            keymap_text.len(),
+            XKB_KEYMAP_FORMAT_TEXT_V1,
+            KEYMAP_COMPILE_NO_FLAGS,
+        )
+    };
+    anyhow::ensure!(
+        !keymap.is_null(),
+        "libxkbcommon could not compile the keymap"
+    );
+    // SAFETY: The keymap is non-null, and `Keymap` takes over the one reference that
+    // `xkb_keymap_new_from_buffer` returned.
+    Ok(unsafe { xkb::Keymap::from_raw_ptr(keymap) })
 }
 
 impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
@@ -3203,7 +3228,7 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{cell::Cell, fs::OpenOptions, io::Write as _};
 
     use super::*;
 
@@ -3274,6 +3299,31 @@ mod tests {
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn reads_keymap_up_to_its_nul_terminator() {
+        let context = new_xkb_context().expect("xkb context");
+        let expected = xkb::Keymap::new_from_string(
+            &context,
+            TEST_KEYMAP.to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("test keymap")
+        .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+
+        for trailing_nul_bytes in [0, 1, 3] {
+            let mut contents = TEST_KEYMAP.as_bytes().to_vec();
+            contents.resize(contents.len() + trailing_nul_bytes, 0);
+            let keymap = keymap_from_fd(&context, keymap_file(&contents), contents.len())
+                .unwrap_or_else(|error| panic!("{trailing_nul_bytes} NUL bytes: {error:#}"));
+            assert_eq!(
+                keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1),
+                expected,
+                "{trailing_nul_bytes} NUL bytes"
+            );
+        }
     }
 
     #[derive(Clone)]
@@ -3502,5 +3552,29 @@ mod tests {
             text_input.cursor_rectangles.borrow().as_slice(),
             &[(10, 20, 1, 18)]
         );
+    }
+
+    const TEST_KEYMAP: &str = "xkb_keymap {
+    xkb_keycodes \"gpui\" { <AC01> = 38; };
+    xkb_types \"gpui\" { };
+    xkb_compat \"gpui\" { };
+    xkb_symbols \"gpui\" { key <AC01> { [ a ] }; };
+};";
+
+    fn keymap_file(contents: &[u8]) -> OwnedFd {
+        let path = std::env::temp_dir().join(format!(
+            "gpui-wayland-keymap-{}-{}",
+            std::process::id(),
+            contents.len()
+        ));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create keymap file");
+        std::fs::remove_file(&path).expect("remove keymap file");
+        file.write_all(contents).expect("write keymap file");
+        OwnedFd::from(file)
     }
 }
