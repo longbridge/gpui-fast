@@ -230,16 +230,15 @@ mod tests {
         let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher));
         let background = foreground.background_executor();
         assert!(Arc::ptr_eq(
-            foreground.scheduler(),
-            background.scheduler_executor().scheduler(),
+            foreground.as_ref().scheduler(),
+            background.as_ref().scheduler(),
         ));
     }
 
     #[test]
     fn dedicated_executor_tasks_share_one_thread() {
-        let background =
-            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
-        let dedicated = gpui_scheduler::DedicatedExecutor::new(&background);
+        let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher));
+        let dedicated = foreground.background_executor().dedicated_executor();
 
         let first = dedicated.spawn(async { std::thread::current().id() });
         let second = dedicated.spawn(async { std::thread::current().id() });

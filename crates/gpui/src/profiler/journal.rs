@@ -763,7 +763,7 @@ pub(crate) fn install_foreground_journal(executor: &BackgroundExecutor) -> Foreg
             };
         }
 
-        let executor = executor.scheduler_executor();
+        let executor = gpui_scheduler::BackgroundExecutor::from(executor);
         let (handle, publisher) = ForegroundJournal::new(
             MAX_JOURNAL_ENTRIES,
             MAX_PENDING_JOURNAL_ENTRIES,

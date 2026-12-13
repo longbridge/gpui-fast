@@ -81,6 +81,24 @@ where
     }
 }
 
+impl AsRef<gpui_scheduler::BackgroundExecutor> for BackgroundExecutor {
+    fn as_ref(&self) -> &gpui_scheduler::BackgroundExecutor {
+        &self.inner
+    }
+}
+
+impl From<BackgroundExecutor> for gpui_scheduler::BackgroundExecutor {
+    fn from(executor: BackgroundExecutor) -> Self {
+        executor.inner
+    }
+}
+
+impl From<&BackgroundExecutor> for gpui_scheduler::BackgroundExecutor {
+    fn from(executor: &BackgroundExecutor) -> Self {
+        executor.inner.clone()
+    }
+}
+
 impl BackgroundExecutor {
     #[doc(hidden)]
     #[deprecated(note = "use ForegroundExecutor::background_executor() instead")]
@@ -93,9 +111,17 @@ impl BackgroundExecutor {
         self.inner.dedicated()
     }
 
-    /// Returns an owned executor for code that depends only on `gpui_scheduler`.
+    /// Starts a dedicated session shared by all tasks spawned on the returned executor.
+    /// For a single task or a named thread, use [`Self::dedicated`] instead.
+    #[track_caller]
+    pub fn dedicated_executor(&self) -> DedicatedExecutor {
+        DedicatedExecutor::new(&self.inner)
+    }
+
+    /// Clones the background executor for use with libraries that depend on `gpui_scheduler`.
+    #[doc(hidden)]
     pub fn scheduler_executor(&self) -> gpui_scheduler::BackgroundExecutor {
-        self.inner.clone()
+        self.into()
     }
 
     /// Prevents App Nap-style throttling while the returned guard is held.
@@ -285,9 +311,27 @@ impl BackgroundExecutor {
     }
 }
 
+impl AsRef<gpui_scheduler::LocalExecutor> for ForegroundExecutor {
+    fn as_ref(&self) -> &gpui_scheduler::LocalExecutor {
+        &self.inner
+    }
+}
+
+impl From<ForegroundExecutor> for gpui_scheduler::LocalExecutor {
+    fn from(executor: ForegroundExecutor) -> Self {
+        executor.inner
+    }
+}
+
+impl From<&ForegroundExecutor> for gpui_scheduler::LocalExecutor {
+    fn from(executor: &ForegroundExecutor) -> Self {
+        executor.inner.clone()
+    }
+}
+
 impl ForegroundExecutor {
     /// Returns the scheduler for this foreground session.
-    pub(crate) fn scheduler(&self) -> &Arc<dyn Scheduler> {
+    fn scheduler(&self) -> &Arc<dyn Scheduler> {
         self.inner.scheduler()
     }
 
@@ -437,10 +481,10 @@ impl ForegroundExecutor {
         &self.dispatcher
     }
 
+    /// Clones the local executor for this foreground session.
     #[doc(hidden)]
-    #[deprecated(note = "use background_executor().dedicated() for dedicated work")]
     pub fn scheduler_executor(&self) -> SchedulerLocalExecutor {
-        self.inner.clone()
+        self.into()
     }
 }
 
@@ -607,6 +651,31 @@ mod test {
         executor.advance_clock(elapsed);
         assert_eq!(executor.now(), start + elapsed);
         assert_eq!(executor.utc_now(), SystemTime::UNIX_EPOCH + elapsed);
+    }
+
+    #[test]
+    fn scheduler_conversions_preserve_the_executor_and_session() {
+        let dispatcher = Arc::new(TestDispatcher::new(0));
+        let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
+        let scheduler: Arc<dyn Scheduler> = dispatcher.scheduler().clone();
+        let session = dispatcher.session_id();
+
+        assert!(std::ptr::eq(foreground.as_ref(), &foreground.inner));
+        assert!(std::ptr::eq(background.as_ref(), &background.inner));
+        let explicit_local = foreground.scheduler_executor();
+        let explicit_worker = background.scheduler_executor();
+        let local: gpui_scheduler::LocalExecutor = (&foreground).into();
+        let worker: gpui_scheduler::BackgroundExecutor = (&background).into();
+        let moved_local: gpui_scheduler::LocalExecutor = foreground.into();
+        let moved_worker: gpui_scheduler::BackgroundExecutor = background.into();
+        for executor in [explicit_local, local, moved_local] {
+            assert!(Arc::ptr_eq(executor.scheduler(), &scheduler));
+            assert_eq!(executor.session_id(), session);
+        }
+        for executor in [explicit_worker, worker, moved_worker] {
+            assert!(Arc::ptr_eq(executor.scheduler(), &scheduler));
+        }
     }
 
     #[test]
