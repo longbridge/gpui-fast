@@ -11,10 +11,10 @@ use gpui_util::collections::FxHashMap;
 use crate::{Pixels, SharedString, Size};
 
 #[derive(Default)]
-pub(crate) struct FrameDebugInfo {
-    pub viewport_size: Size<Pixels>,
-    pub scale_factor: f32,
-    pub tab_stop_count: usize,
+pub(in crate::window) struct FrameDebugInfo {
+    pub(in crate::window) viewport_size: Size<Pixels>,
+    pub(in crate::window) scale_factor: f32,
+    pub(in crate::window) tab_stop_count: usize,
 }
 
 struct CapturedFrame {
@@ -33,24 +33,24 @@ pub(crate) struct NodeDebugInfo {
     /// Whether the node was synthesized via
     /// [`crate::Element::a11y_synthetic_children`] rather than created from a
     /// real element with a role and ID.
-    pub synthetic: bool,
+    pub(crate) synthetic: bool,
     /// The type name of the `Render` view that was rendering when the node was
     /// created.
-    pub view: Option<&'static str>,
+    pub(crate) view: Option<&'static str>,
     /// The [`ElementId`](crate::ElementId) of the creating element (the leaf of
     /// its `GlobalElementId`, not the full path). For a synthetic node, this is
     /// the real element whose `a11y_synthetic_children` produced it.
-    pub element_id: Option<String>,
+    pub(crate) element_id: Option<String>,
     /// Source location where the creating element was constructed.
-    pub source_location: Option<&'static core::panic::Location<'static>>,
+    pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
 }
 
 #[cfg(debug_assertions)]
 #[derive(Clone, Default)]
 pub(crate) struct NodeCreator {
-    pub view: Option<&'static str>,
-    pub element_id: Option<String>,
-    pub source_location: Option<&'static core::panic::Location<'static>>,
+    pub(crate) view: Option<&'static str>,
+    pub(crate) element_id: Option<String>,
+    pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
 }
 
 #[derive(Default)]
@@ -68,7 +68,7 @@ pub(crate) struct A11yDebug {
 }
 
 impl A11yDebug {
-    pub(crate) fn capture(
+    pub(super) fn capture(
         &mut self,
         update: &TreeUpdate,
         gpui_focus: Option<NodeId>,

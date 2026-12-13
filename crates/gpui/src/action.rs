@@ -257,8 +257,8 @@ impl Default for ActionRegistry {
 }
 
 struct ActionData {
-    pub build: ActionBuilder,
-    pub json_schema: fn(&mut schemars::SchemaGenerator) -> Option<schemars::Schema>,
+    build: ActionBuilder,
+    json_schema: fn(&mut schemars::SchemaGenerator) -> Option<schemars::Schema>,
 }
 
 /// This type must be public so that our macros can build it in other crates.
@@ -333,7 +333,7 @@ impl ActionRegistry {
     }
 
     /// Construct an action based on its name and optional JSON parameters sourced from the keymap.
-    pub fn build_action_type(&self, type_id: &TypeId) -> Result<Box<dyn Action>> {
+    pub(crate) fn build_action_type(&self, type_id: &TypeId) -> Result<Box<dyn Action>> {
         let name = self
             .names_by_type_id
             .get(type_id)
@@ -348,7 +348,7 @@ impl ActionRegistry {
     }
 
     /// Construct an action based on its name and optional JSON parameters sourced from the keymap.
-    pub fn build_action(
+    pub(crate) fn build_action(
         &self,
         name: &str,
         params: Option<serde_json::Value>,
@@ -366,11 +366,11 @@ impl ActionRegistry {
         })
     }
 
-    pub fn all_action_names(&self) -> &[&'static str] {
+    pub(crate) fn all_action_names(&self) -> &[&'static str] {
         self.all_names.as_slice()
     }
 
-    pub fn action_schemas(
+    pub(crate) fn action_schemas(
         &self,
         generator: &mut schemars::SchemaGenerator,
     ) -> Vec<(&'static str, Option<schemars::Schema>)> {
@@ -387,7 +387,7 @@ impl ActionRegistry {
             .collect::<Vec<_>>()
     }
 
-    pub fn action_schema_by_name(
+    pub(crate) fn action_schema_by_name(
         &self,
         name: &str,
         generator: &mut schemars::SchemaGenerator,
@@ -397,15 +397,15 @@ impl ActionRegistry {
             .map(|action_data| (action_data.json_schema)(generator))
     }
 
-    pub fn deprecated_aliases(&self) -> &FxHashMap<&'static str, &'static str> {
+    pub(crate) fn deprecated_aliases(&self) -> &FxHashMap<&'static str, &'static str> {
         &self.deprecated_aliases
     }
 
-    pub fn deprecation_messages(&self) -> &FxHashMap<&'static str, &'static str> {
+    pub(crate) fn deprecation_messages(&self) -> &FxHashMap<&'static str, &'static str> {
         &self.deprecation_messages
     }
 
-    pub fn documentation(&self) -> &FxHashMap<&'static str, &'static str> {
+    pub(crate) fn documentation(&self) -> &FxHashMap<&'static str, &'static str> {
         &self.documentation
     }
 }

@@ -130,14 +130,14 @@ impl DispatchPhase {
 
 struct WindowInvalidatorInner {
     #[cfg(feature = "profiler")]
-    pub window_id: WindowId,
-    pub dirty: bool,
-    pub draw_phase: DrawPhase,
-    pub dirty_views: FxHashSet<EntityId>,
-    pub update_count: usize,
+    window_id: WindowId,
+    dirty: bool,
+    draw_phase: DrawPhase,
+    dirty_views: FxHashSet<EntityId>,
+    update_count: usize,
     #[cfg(feature = "profiler")]
-    pub frame_dirty: FrameDirtyAccumulator,
-    pub platform_waker: Option<Rc<dyn Fn()>>,
+    frame_dirty: FrameDirtyAccumulator,
+    platform_waker: Option<Rc<dyn Fn()>>,
 }
 
 /// Per-frame invalidation bookkeeping, drained at draw time and emitted to the
@@ -327,11 +327,11 @@ pub(crate) struct WindowFocusEvent {
 }
 
 impl WindowFocusEvent {
-    pub fn is_focus_in(&self, focus_id: FocusId) -> bool {
+    pub(crate) fn is_focus_in(&self, focus_id: FocusId) -> bool {
         !self.previous_focus_path.contains(&focus_id) && self.current_focus_path.contains(&focus_id)
     }
 
-    pub fn is_focus_out(&self, focus_id: FocusId) -> bool {
+    pub(crate) fn is_focus_out(&self, focus_id: FocusId) -> bool {
         self.previous_focus_path.contains(&focus_id) && !self.current_focus_path.contains(&focus_id)
     }
 }
@@ -1609,7 +1609,7 @@ pub struct Window {
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
-    pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
+    input_rate_tracker: Rc<RefCell<InputRateTracker>>,
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
@@ -1648,7 +1648,7 @@ struct ModifierState {
 /// Tracks input event timestamps to determine if input is arriving at a high rate.
 /// Used for selective VRR (Variable Refresh Rate) optimization.
 #[derive(Clone, Debug)]
-pub(crate) struct InputRateTracker {
+struct InputRateTracker {
     timestamps: Vec<Instant>,
     window: Duration,
     inputs_per_second: u32,
@@ -1729,7 +1729,7 @@ impl Default for InputRateTracker {
 }
 
 impl InputRateTracker {
-    pub fn record_input(&mut self) {
+    fn record_input(&mut self) {
         let now = Instant::now();
         self.timestamps.push(now);
         self.prune_old_timestamps(now);
@@ -1740,7 +1740,7 @@ impl InputRateTracker {
         }
     }
 
-    pub fn is_high_rate(&self) -> bool {
+    fn is_high_rate(&self) -> bool {
         Instant::now() < self.sustain_until
     }
 

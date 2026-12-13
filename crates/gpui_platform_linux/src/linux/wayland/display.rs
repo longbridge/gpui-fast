@@ -13,10 +13,10 @@ use gpui::{Bounds, DisplayId, Pixels, PlatformDisplay, refresh_interval_from_hz}
 #[derive(Debug, Clone)]
 pub(crate) struct WaylandDisplay {
     /// The ID of the wl_output object
-    pub id: ObjectId,
-    pub name: Option<String>,
-    pub bounds: Bounds<Pixels>,
-    pub refresh_interval: Option<Duration>,
+    pub(super) id: ObjectId,
+    pub(super) name: Option<String>,
+    pub(super) bounds: Bounds<Pixels>,
+    pub(super) refresh_interval: Option<Duration>,
 }
 
 impl Hash for WaylandDisplay {

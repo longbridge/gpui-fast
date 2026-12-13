@@ -19,7 +19,7 @@ unsafe impl Send for MacDisplay {}
 
 impl MacDisplay {
     /// Get the screen with the given [`DisplayId`].
-    pub fn find_by_id(id: DisplayId) -> Option<Self> {
+    pub(crate) fn find_by_id(id: DisplayId) -> Option<Self> {
         Self::all().find(|screen| screen.id() == id)
     }
 
@@ -27,7 +27,7 @@ impl MacDisplay {
     /// corner is at the origin of the AppKit coordinate system.
     ///
     /// `None` when AppKit lists no screens, e.g. without a window server connection.
-    pub fn primary() -> Option<Self> {
+    pub(crate) fn primary() -> Option<Self> {
         // Instead of iterating through all active systems displays via `all()` we use the first
         // NSScreen and gets its CGDirectDisplayID, because we can't be sure that `CGGetActiveDisplayList`
         // will always return a list of active displays (machine might be sleeping).
@@ -50,7 +50,7 @@ impl MacDisplay {
     ///
     /// Empty if the system can't list them, e.g. without a window server
     /// connection.
-    pub fn all() -> impl Iterator<Item = Self> {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
         // We're assuming there aren't more than 32 displays connected to the system.
         let mut displays = Vec::with_capacity(32);
         let mut display_count = 0;

@@ -95,7 +95,7 @@ const NSFloatingWindowLevel: NSInteger = 3;
 #[allow(non_upper_case_globals)]
 const NSPopUpWindowLevel: NSInteger = 101;
 #[derive(PartialEq)]
-pub enum UserTabbingPreference {
+pub(crate) enum UserTabbingPreference {
     Never,
     Always,
     InFullScreen,
@@ -1021,7 +1021,7 @@ pub(crate) struct MacWindow(
 );
 
 impl MacWindow {
-    pub fn open(
+    pub(crate) fn open(
         handle: AnyWindowHandle,
         WindowParams {
             window_bounds,
@@ -1430,7 +1430,7 @@ impl MacWindow {
         })
     }
 
-    pub fn active_window() -> Option<AnyWindowHandle> {
+    pub(crate) fn active_window() -> Option<AnyWindowHandle> {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let main_window: *mut AnyObject = msg_send![app, mainWindow];
@@ -1447,7 +1447,7 @@ impl MacWindow {
         }
     }
 
-    pub fn ordered_windows() -> Vec<AnyWindowHandle> {
+    pub(crate) fn ordered_windows() -> Vec<AnyWindowHandle> {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let windows: *mut AnyObject = msg_send![app, orderedWindows];
@@ -1466,7 +1466,7 @@ impl MacWindow {
         }
     }
 
-    pub fn get_user_tabbing_preference() -> Option<UserTabbingPreference> {
+    pub(crate) fn get_user_tabbing_preference() -> Option<UserTabbingPreference> {
         unsafe {
             let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
             let domain = ns_string("NSGlobalDomain");

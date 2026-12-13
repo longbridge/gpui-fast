@@ -15,7 +15,7 @@ mod desktop {
         }
     }
 
-    pub fn run() -> anyhow::Result<()> {
+    pub(super) fn run() -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let expected_compositor =
             std::env::var("GPUI_SMOKE_COMPOSITOR").context("Reading GPUI_SMOKE_COMPOSITOR")?;

@@ -5,7 +5,7 @@ use syn::{
     spanned::Spanned,
 };
 
-pub fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
+pub(crate) fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
     let mut fps: Option<u64> = None;
     let mut inputs: Option<Expr> = None;
     let mut input_name: Option<LitStr> = None;

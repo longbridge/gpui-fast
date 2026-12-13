@@ -131,7 +131,7 @@ where
     }
 }
 
-pub struct TaffyLayoutEngine {
+pub(crate) struct TaffyLayoutEngine {
     taffy: TaffyTree,
     /// Kept outside of Taffy, whose context map hashes every access and marks a node dirty
     /// whenever its context is replaced.
@@ -194,7 +194,7 @@ fn node_key(id: NodeId) -> DefaultKey {
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
 
 impl TaffyLayoutEngine {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut taffy = TaffyTree::new();
         taffy.disable_rounding();
         TaffyLayoutEngine {
@@ -237,14 +237,14 @@ impl TaffyLayoutEngine {
     }
 
     /// Ends the frame: nodes that weren't requested during it are evicted.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
         self.absolute_layouts.clear();
         self.computed_layouts.clear();
     }
 
-    pub fn request_layout(
+    pub(crate) fn request_layout(
         &mut self,
         scope: PathHash,
         style: &Style,
@@ -377,7 +377,7 @@ impl TaffyLayoutEngine {
     /// root element on the web, which stretches to fill the initial containing
     /// block (the viewport) unless given an explicit size. Explicitly styled
     /// dimensions are preserved.
-    pub fn stretch_auto_size_to_fill(
+    pub(crate) fn stretch_auto_size_to_fill(
         &mut self,
         id: LayoutId,
         size: Size<Pixels>,
@@ -454,7 +454,7 @@ impl TaffyLayoutEngine {
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
-    pub fn compute_layout(
+    pub(crate) fn compute_layout(
         &mut self,
         id: LayoutId,
         available_space: Size<AvailableSpace>,
@@ -639,7 +639,7 @@ impl TaffyLayoutEngine {
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
 
-    pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
+    pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         self.absolute_layout(id, scale_factor).bounds
     }
 

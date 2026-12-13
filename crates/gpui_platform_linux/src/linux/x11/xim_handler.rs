@@ -3,22 +3,22 @@ use std::default::Default;
 use x11rb::protocol::{Event, xproto};
 use xim::{AHashMap, AttributeName, Client, ClientError, ClientHandler, InputStyle};
 
-pub enum XimCallbackEvent {
+pub(crate) enum XimCallbackEvent {
     XimXEvent(x11rb::protocol::Event),
     XimPreeditEvent(xproto::Window, String),
     XimCommitEvent(xproto::Window, String),
 }
 
-pub struct XimHandler {
-    pub im_id: u16,
-    pub ic_id: u16,
-    pub connected: bool,
-    pub window: xproto::Window,
-    pub last_callback_event: Option<XimCallbackEvent>,
+pub(crate) struct XimHandler {
+    pub(super) im_id: u16,
+    pub(super) ic_id: u16,
+    pub(super) connected: bool,
+    pub(super) window: xproto::Window,
+    pub(super) last_callback_event: Option<XimCallbackEvent>,
 }
 
 impl XimHandler {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             im_id: Default::default(),
             ic_id: Default::default(),

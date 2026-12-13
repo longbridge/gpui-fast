@@ -1,8 +1,8 @@
-pub use gpui::popup::*;
+pub(super) use gpui::popup::*;
 
 use wayland_protocols::xdg::shell::client::xdg_positioner;
 
-pub(crate) fn wayland_anchor(anchor: PopupAnchor) -> xdg_positioner::Anchor {
+pub(super) fn wayland_anchor(anchor: PopupAnchor) -> xdg_positioner::Anchor {
     match anchor {
         PopupAnchor::Center => xdg_positioner::Anchor::None,
         PopupAnchor::Top => xdg_positioner::Anchor::Top,
@@ -16,7 +16,7 @@ pub(crate) fn wayland_anchor(anchor: PopupAnchor) -> xdg_positioner::Anchor {
     }
 }
 
-pub(crate) fn wayland_gravity(gravity: PopupGravity) -> xdg_positioner::Gravity {
+pub(super) fn wayland_gravity(gravity: PopupGravity) -> xdg_positioner::Gravity {
     match gravity {
         PopupGravity::Center => xdg_positioner::Gravity::None,
         PopupGravity::Top => xdg_positioner::Gravity::Top,
@@ -30,7 +30,7 @@ pub(crate) fn wayland_gravity(gravity: PopupGravity) -> xdg_positioner::Gravity 
     }
 }
 
-pub(crate) fn wayland_constraint_adjustment(
+pub(super) fn wayland_constraint_adjustment(
     adjustment: PopupConstraintAdjustment,
 ) -> xdg_positioner::ConstraintAdjustment {
     // The flag values match the protocol bitfield, so the bits map across directly.

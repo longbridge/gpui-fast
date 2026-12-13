@@ -736,12 +736,7 @@ mod test {
         }
 
         impl TestView {
-            pub fn select_next(
-                &mut self,
-                _: &SelectNext,
-                window: &mut Window,
-                _: &mut Context<Self>,
-            ) {
+            fn select_next(&mut self, _: &SelectNext, window: &mut Window, _: &mut Context<Self>) {
                 if self.index + 1 == self.length {
                     self.index = 0
                 } else {
@@ -752,7 +747,7 @@ mod test {
                 window.refresh();
             }
 
-            pub fn select_previous(
+            fn select_previous(
                 &mut self,
                 _: &SelectPrev,
                 window: &mut Window,

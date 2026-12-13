@@ -49,20 +49,20 @@ pub(crate) struct SerialTracker {
 }
 
 impl SerialTracker {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             serials: FxHashMap::default(),
             latest_press: None,
         }
     }
 
-    pub fn update(&mut self, kind: SerialKind, value: u32) {
+    pub(super) fn update(&mut self, kind: SerialKind, value: u32) {
         self.update_with_focused_surface(kind, value, None);
     }
 
     /// Like [`Self::update`], but for key and pointer presses also records the surface
     /// that had focus, which activation token requests must name alongside the serial.
-    pub fn update_with_focused_surface(
+    pub(super) fn update_with_focused_surface(
         &mut self,
         kind: SerialKind,
         value: u32,
@@ -83,18 +83,18 @@ impl SerialTracker {
     /// Returns the latest tracked serial of the provided [`SerialKind`].
     ///
     /// Returns a serial with a raw value of 0 if the kind has not been tracked.
-    pub fn get(&self, kind: SerialKind) -> Serial {
+    pub(super) fn get(&self, kind: SerialKind) -> Serial {
         self.serials.get(&kind).copied().unwrap_or(Serial(0))
     }
 
-    pub fn selection_serial(&self) -> Option<SelectionSerial> {
+    pub(super) fn selection_serial(&self) -> Option<SelectionSerial> {
         self.latest_press
             .as_ref()
             .map(|press| SelectionSerial(press.serial))
     }
 
     /// Returns the latest press if a still-alive surface had focus when it arrived.
-    pub fn activation_context(&self) -> Option<ActivationContext> {
+    pub(super) fn activation_context(&self) -> Option<ActivationContext> {
         let press = self.latest_press.as_ref()?;
         let surface = press
             .focused_surface

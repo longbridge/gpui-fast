@@ -56,19 +56,19 @@ impl ReceiveData for ZwpPrimarySelectionOfferV1 {
 #[derive(Clone, Debug)]
 /// Wrapper for `WlDataOffer` and `ZwpPrimarySelectionOfferV1`, used to help track mime types.
 pub(crate) struct DataOffer<T: ReceiveData> {
-    pub inner: T,
+    pub(super) inner: T,
     mime_types: Vec<String>,
 }
 
 impl<T: ReceiveData> DataOffer<T> {
-    pub fn new(offer: T) -> Self {
+    pub(super) fn new(offer: T) -> Self {
         Self {
             inner: offer,
             mime_types: Vec::new(),
         }
     }
 
-    pub fn add_mime_type(&mut self, mime_type: String) {
+    pub(super) fn add_mime_type(&mut self, mime_type: String) {
         self.mime_types.push(mime_type)
     }
 
@@ -136,7 +136,7 @@ impl<T: ReceiveData> DataOffer<T> {
 }
 
 impl Clipboard {
-    pub fn new(connection: Connection, loop_handle: LoopHandle<'static, ()>) -> Self {
+    pub(super) fn new(connection: Connection, loop_handle: LoopHandle<'static, ()>) -> Self {
         Self {
             connection,
             loop_handle,
@@ -152,35 +152,38 @@ impl Clipboard {
         }
     }
 
-    pub fn set(&mut self, item: ClipboardItem) {
+    pub(super) fn set(&mut self, item: ClipboardItem) {
         self.contents = Some(item);
     }
 
-    pub fn set_primary(&mut self, item: ClipboardItem) {
+    pub(super) fn set_primary(&mut self, item: ClipboardItem) {
         self.primary_contents = Some(item);
     }
 
-    pub fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
+    pub(super) fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
         self.cached_read = None;
         self.current_offer = data_offer;
     }
 
-    pub fn set_primary_offer(&mut self, data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>) {
+    pub(super) fn set_primary_offer(
+        &mut self,
+        data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
+    ) {
         self.cached_primary_read = None;
         self.current_primary_offer = data_offer;
     }
 
-    pub fn self_mime(&self) -> String {
+    pub(super) fn self_mime(&self) -> String {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
+    pub(super) fn send(&self, _mime_type: String, fd: OwnedFd) {
         if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
             self.send_bytes(fd, text.as_bytes().to_owned());
         }
     }
 
-    pub fn send_primary(&self, _mime_type: String, fd: OwnedFd) {
+    pub(super) fn send_primary(&self, _mime_type: String, fd: OwnedFd) {
         if let Some(text) = self
             .primary_contents
             .as_ref()
@@ -190,7 +193,7 @@ impl Clipboard {
         }
     }
 
-    pub fn read(&mut self) -> Option<ClipboardItem> {
+    pub(super) fn read(&mut self) -> Option<ClipboardItem> {
         let offer = self.current_offer.as_ref()?;
         if let Some(cached) = self.cached_read.clone() {
             return Some(cached);
@@ -208,7 +211,7 @@ impl Clipboard {
         Some(item)
     }
 
-    pub fn read_primary(&mut self) -> Option<ClipboardItem> {
+    pub(super) fn read_primary(&mut self) -> Option<ClipboardItem> {
         let offer = self.current_primary_offer.as_ref()?;
         if let Some(cached) = self.cached_primary_read.clone() {
             return Some(cached);
@@ -226,7 +229,7 @@ impl Clipboard {
         Some(item)
     }
 
-    pub fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+    pub(super) fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
         let mut written = 0;
         self.loop_handle
             .insert_source(

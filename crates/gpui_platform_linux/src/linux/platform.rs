@@ -113,7 +113,7 @@ pub(crate) struct LinuxCommon {
 }
 
 impl LinuxCommon {
-    pub fn new(
+    pub(crate) fn new(
         signal: LoopSignal,
     ) -> (
         Self,
@@ -1587,7 +1587,7 @@ pub(super) fn keystroke_from_xkb(
  * <https://developer.mozilla.org/en-US/docs/Web/API/UI_Events/Keyboard_event_key_values#dead_keycodes_for_linux>
  */
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
+pub(crate) fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
     match keysym {
         Keysym::dead_grave => Some("`".to_owned()),
         Keysym::dead_acute => Some("´".to_owned()),

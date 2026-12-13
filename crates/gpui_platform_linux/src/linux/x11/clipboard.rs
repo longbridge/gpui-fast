@@ -1073,7 +1073,7 @@ impl Clipboard {
         Ok(ClipboardItem::new_string(text))
     }
 
-    pub fn is_owner(&self, selection: ClipboardKind) -> bool {
+    pub(crate) fn is_owner(&self, selection: ClipboardKind) -> bool {
         self.inner.is_owner(selection).unwrap_or(false)
     }
 }
@@ -1180,7 +1180,7 @@ fn into_unknown<E: std::fmt::Display>(error: E) -> Error {
 /// See <https://specifications.freedesktop.org/clipboards-spec/clipboards-0.1.txt> for a better
 /// description of the different clipboards.
 #[derive(Copy, Clone, Debug)]
-pub enum ClipboardKind {
+pub(crate) enum ClipboardKind {
     /// Typically used selection for explicit cut/copy/paste actions (ie. windows/macos like
     /// clipboard behavior)
     Clipboard,
@@ -1216,7 +1216,7 @@ pub(crate) enum WaitConfig {
 }
 
 #[non_exhaustive]
-pub enum Error {
+pub(crate) enum Error {
     /// The clipboard contents were not available in the requested format.
     /// This could either be due to the clipboard being empty or the clipboard contents having
     /// an incompatible format to the requested one (eg when calling `get_image` on text)

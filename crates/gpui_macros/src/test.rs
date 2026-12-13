@@ -92,7 +92,7 @@ impl Parse for Args {
     }
 }
 
-pub fn test(args: TokenStream, function: TokenStream) -> TokenStream {
+pub(crate) fn test(args: TokenStream, function: TokenStream) -> TokenStream {
     let args = syn::parse_macro_input!(args as Args);
     let mut inner_fn = match syn::parse::<ItemFn>(function) {
         Ok(f) => f,

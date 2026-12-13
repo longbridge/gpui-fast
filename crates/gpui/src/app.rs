@@ -932,7 +932,7 @@ pub(crate) enum GpuiMode {
 
 impl GpuiMode {
     #[cfg(any(test, feature = "test-support"))]
-    pub fn test() -> Self {
+    fn test() -> Self {
         GpuiMode::Test {
             skip_drawing: false,
         }

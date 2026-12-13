@@ -9,7 +9,7 @@ use syn::{
     token::Comma,
 };
 
-pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn test(args: TokenStream, item: TokenStream) -> TokenStream {
     let item_span = item.span();
     let Ok(func) = parse2::<ItemFn>(item) else {
         return quote_spanned! { item_span =>

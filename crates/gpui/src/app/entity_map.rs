@@ -95,7 +95,7 @@ pub(super) struct LeaseInner {
 }
 
 impl EntityMap {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             entities: SecondaryMap::new(),
             accessed_entities: RefCell::new(AccessedEntities {
@@ -115,7 +115,7 @@ impl EntityMap {
     }
 
     #[doc(hidden)]
-    pub fn ref_counts_drop_handle(&self) -> Arc<RwLock<EntityRefCounts>> {
+    pub(super) fn ref_counts_drop_handle(&self) -> Arc<RwLock<EntityRefCounts>> {
         self.ref_counts.clone()
     }
 
@@ -125,7 +125,7 @@ impl EntityMap {
     /// [`assert_no_new_leaks`](Self::assert_no_new_leaks) to verify that no
     /// entities created after the snapshot are still alive.
     #[cfg(any(test, gpui_leak_detection))]
-    pub fn leak_detector_snapshot(&self) -> LeakDetectorSnapshot {
+    pub(super) fn leak_detector_snapshot(&self) -> LeakDetectorSnapshot {
         self.ref_counts.read().leak_detector.snapshot()
     }
 
@@ -133,7 +133,7 @@ impl EntityMap {
     ///
     /// See [`LeakDetector::assert_no_new_leaks`] for details.
     #[cfg(any(test, gpui_leak_detection))]
-    pub fn assert_no_new_leaks(&self, snapshot: &LeakDetectorSnapshot) {
+    pub(super) fn assert_no_new_leaks(&self, snapshot: &LeakDetectorSnapshot) {
         self.ref_counts
             .read()
             .leak_detector
@@ -141,13 +141,13 @@ impl EntityMap {
     }
 
     /// Reserve a slot for an entity, which you can subsequently use with `insert`.
-    pub fn reserve<T: 'static>(&self) -> Slot<T> {
+    pub(super) fn reserve<T: 'static>(&self) -> Slot<T> {
         let id = self.ref_counts.write().counts.insert(1.into());
         Slot(Entity::new(id, Arc::downgrade(&self.ref_counts)))
     }
 
     /// Insert an entity into a slot obtained by calling `reserve`.
-    pub fn insert<T>(&mut self, slot: Slot<T>, entity: T) -> Entity<T>
+    pub(super) fn insert<T>(&mut self, slot: Slot<T>, entity: T) -> Entity<T>
     where
         T: 'static,
     {
@@ -163,7 +163,7 @@ impl EntityMap {
 
     /// Move an entity to the stack.
     #[track_caller]
-    pub fn lease<T>(&mut self, pointer: &Entity<T>) -> Lease<T> {
+    pub(super) fn lease<T>(&mut self, pointer: &Entity<T>) -> Lease<T> {
         Lease {
             inner: self.lease_erased(pointer, type_name::<T>()),
             id: pointer.entity_id,
@@ -172,12 +172,12 @@ impl EntityMap {
     }
 
     /// Returns an entity after moving it to the stack.
-    pub fn end_lease<T>(&mut self, lease: Lease<T>) {
+    pub(super) fn end_lease<T>(&mut self, lease: Lease<T>) {
         self.end_lease_erased(lease.id, lease.inner);
     }
 
     #[inline(always)]
-    pub fn read<T: 'static>(&self, entity: &Entity<T>) -> &T {
+    pub(super) fn read<T: 'static>(&self, entity: &Entity<T>) -> &T {
         self.assert_valid_context(entity);
         self.read_inner(entity.entity_id)
             .and_then(|entity| entity.downcast_ref())
@@ -209,7 +209,7 @@ impl EntityMap {
     /// recorded them are skipped, because the window would otherwise subscribe
     /// to them again after `App` has cleaned up their subscriptions, and
     /// nothing would clean those up.
-    pub fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
+    pub(crate) fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
         let ref_counts = self.ref_counts.read();
         self.accessed_entities.get_mut().innermost().extend(
             entities
@@ -219,13 +219,13 @@ impl EntityMap {
     }
 
     /// Clears the accessed entities and ends any scope left open.
-    pub fn clear_accessed(&mut self) {
+    pub(crate) fn clear_accessed(&mut self) {
         let accessed_entities = self.accessed_entities.get_mut();
         accessed_entities.scopes.clear();
         accessed_entities.frame.clear();
     }
 
-    pub fn push_access_scope(&mut self) {
+    pub(super) fn push_access_scope(&mut self) {
         self.accessed_entities
             .get_mut()
             .scopes
@@ -234,7 +234,7 @@ impl EntityMap {
 
     /// Ends the innermost scope, adds its accessed entities to the scope
     /// around it, and returns them.
-    pub fn pop_access_scope(&mut self) -> FxHashSet<EntityId> {
+    pub(super) fn pop_access_scope(&mut self) -> FxHashSet<EntityId> {
         let accessed_entities = self.accessed_entities.get_mut();
         let Some(scope) = accessed_entities.scopes.pop() else {
             debug_assert!(false, "popped an access scope that wasn't pushed");
@@ -246,7 +246,7 @@ impl EntityMap {
 
     /// Takes every entity accessed during the draw, to be handed back with
     /// [`Self::restore_accessed`].
-    pub fn take_accessed(&mut self) -> FxHashSet<EntityId> {
+    pub(crate) fn take_accessed(&mut self) -> FxHashSet<EntityId> {
         let accessed_entities = self.accessed_entities.get_mut();
         debug_assert!(
             accessed_entities.scopes.is_empty(),
@@ -255,11 +255,11 @@ impl EntityMap {
         mem::take(&mut accessed_entities.frame)
     }
 
-    pub fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
+    pub(crate) fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
         self.accessed_entities.get_mut().frame = entities;
     }
 
-    pub fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
+    pub(super) fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
         let ref_counts = &mut *self.ref_counts.write();
         let dropped_entity_ids = ref_counts.dropped_entity_ids.drain(..);
         let accessed_entities = self.accessed_entities.get_mut();
@@ -312,8 +312,8 @@ fn double_lease_panic(operation: &str, entity_type: &str) -> ! {
     panic!("cannot {operation} {entity_type} while it is already being updated")
 }
 
-pub(crate) struct Lease<T> {
-    pub id: EntityId,
+pub(super) struct Lease<T> {
+    pub(super) id: EntityId,
     inner: LeaseInner,
     entity_type: PhantomData<T>,
 }
@@ -1041,7 +1041,7 @@ pub(crate) struct HandleId {
 /// - When a handle is dropped, `handle_released` removes it from tracking.
 /// - `assert_released` verifies that no handles remain for a given entity.
 #[cfg(any(test, gpui_leak_detection))]
-pub(crate) struct LeakDetector {
+struct LeakDetector {
     next_handle_id: u64,
     entity_handles: FxHashMap<EntityId, EntityLeakData>,
 }
@@ -1072,11 +1072,7 @@ impl LeakDetector {
     /// the handle is dropped. If `LEAK_BACKTRACE` is set, captures a backtrace
     /// at the allocation site.
     #[track_caller]
-    pub fn handle_created(
-        &mut self,
-        entity_id: EntityId,
-        type_name: Option<&'static str>,
-    ) -> HandleId {
+    fn handle_created(&mut self, entity_id: EntityId, type_name: Option<&'static str>) -> HandleId {
         let id = gpui_util::post_inc(&mut self.next_handle_id);
         let handle_id = HandleId { id };
         let handles = self
@@ -1097,7 +1093,7 @@ impl LeakDetector {
     ///
     /// This removes the handle from tracking. The `handle_id` should be the same
     /// one returned by `handle_created` when the handle was allocated.
-    pub fn handle_released(&mut self, entity_id: EntityId, handle_id: HandleId) {
+    fn handle_released(&mut self, entity_id: EntityId, handle_id: HandleId) {
         if let std::collections::hash_map::Entry::Occupied(mut data) =
             self.entity_handles.entry(entity_id)
         {
@@ -1115,7 +1111,7 @@ impl LeakDetector {
     /// Panics if any handles to the entity are still alive. The panic message
     /// includes backtraces for each leaked handle if `LEAK_BACKTRACE` is set,
     /// otherwise it suggests setting the environment variable to get more info.
-    pub fn assert_released(&mut self, entity_id: EntityId) {
+    fn assert_released(&mut self, entity_id: EntityId) {
         use std::fmt::Write as _;
 
         if let Some(data) = self.entity_handles.remove(&entity_id) {
@@ -1142,7 +1138,7 @@ impl LeakDetector {
     /// The returned [`LeakDetectorSnapshot`] can later be passed to
     /// [`assert_no_new_leaks`](Self::assert_no_new_leaks) to verify that no
     /// entities created after the snapshot are still alive.
-    pub fn snapshot(&self) -> LeakDetectorSnapshot {
+    fn snapshot(&self) -> LeakDetectorSnapshot {
         LeakDetectorSnapshot {
             entity_ids: self.entity_handles.keys().copied().collect(),
         }
@@ -1159,7 +1155,7 @@ impl LeakDetector {
     /// Panics if any new entity handles exist. The panic message lists every
     /// leaked entity with its type name, and includes allocation-site backtraces
     /// when `LEAK_BACKTRACE` is set.
-    pub fn assert_no_new_leaks(&self, snapshot: &LeakDetectorSnapshot) {
+    fn assert_no_new_leaks(&self, snapshot: &LeakDetectorSnapshot) {
         use std::fmt::Write as _;
 
         let mut out = String::new();

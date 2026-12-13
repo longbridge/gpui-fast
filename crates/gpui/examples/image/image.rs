@@ -50,7 +50,7 @@ struct ImageContainer {
 }
 
 impl ImageContainer {
-    pub fn new(text: impl Into<SharedString>, src: impl Into<ImageSource>) -> Self {
+    fn new(text: impl Into<SharedString>, src: impl Into<ImageSource>) -> Self {
         Self {
             text: text.into(),
             src: src.into(),

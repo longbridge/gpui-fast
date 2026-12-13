@@ -40,11 +40,11 @@ pub(crate) struct TestPlatform {
     current_find_pasteboard_item: Mutex<Option<ClipboardItem>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) prompts: RefCell<TestPrompts>,
-    pub opened_url: RefCell<Option<String>>,
-    pub opened_path: RefCell<Option<PathBuf>>,
+    pub(crate) opened_url: RefCell<Option<String>>,
+    pub(crate) opened_path: RefCell<Option<PathBuf>>,
     pub(crate) system_notifications: RefCell<TestSystemNotifications>,
-    pub text_system: Arc<dyn PlatformTextSystem>,
-    pub expect_restart:
+    pub(crate) text_system: Arc<dyn PlatformTextSystem>,
+    pub(crate) expect_restart:
         RefCell<Option<oneshot::Sender<(Option<PathBuf>, Vec<std::ffi::OsString>)>>>,
     idle_sleep_prevention_count: Arc<AtomicUsize>,
     idle_sleep_prevention_delay: Cell<Duration>,
@@ -92,7 +92,10 @@ impl TestPlatform {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn new(executor: BackgroundExecutor, foreground_executor: ForegroundExecutor) -> Rc<Self> {
+    pub(crate) fn new(
+        executor: BackgroundExecutor,
+        foreground_executor: ForegroundExecutor,
+    ) -> Rc<Self> {
         Self::with_platform(
             executor,
             foreground_executor,
@@ -102,7 +105,7 @@ impl TestPlatform {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_text_system(
+    pub(crate) fn with_text_system(
         executor: BackgroundExecutor,
         foreground_executor: ForegroundExecutor,
         text_system: Arc<dyn PlatformTextSystem>,
@@ -166,7 +169,7 @@ impl TestPlatform {
         }
     }
 
-    pub fn with_platform(
+    pub(crate) fn with_platform(
         executor: BackgroundExecutor,
         foreground_executor: ForegroundExecutor,
         text_system: Arc<dyn PlatformTextSystem>,

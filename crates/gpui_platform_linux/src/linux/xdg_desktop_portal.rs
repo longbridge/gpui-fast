@@ -10,7 +10,7 @@ use futures::future::BoxFuture;
 
 use gpui::{BackgroundExecutor, Task, WindowAppearance};
 
-pub enum Event {
+pub(super) enum Event {
     WindowAppearance(WindowAppearance),
     #[cfg_attr(feature = "x11", allow(dead_code))]
     CursorTheme(String),
@@ -25,13 +25,13 @@ pub enum Event {
 ///
 /// Owns the task that listens to the portal, so removing the source from the loop cancels it and
 /// releases its D-Bus subscriptions.
-pub struct XDPEventSource {
+pub(super) struct XDPEventSource {
     channel: Channel<Event>,
     _listener: Task<()>,
 }
 
 impl XDPEventSource {
-    pub fn new(executor: &BackgroundExecutor) -> Self {
+    pub(super) fn new(executor: &BackgroundExecutor) -> Self {
         let (sender, channel) = calloop::channel::channel();
         let listener = executor.spawn(async move {
             if let Err(error) = listen(sender).await {

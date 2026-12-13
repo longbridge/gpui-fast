@@ -59,7 +59,7 @@ fn normalized_weight(font: &CTFont) -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn apply_features_and_fallbacks(
+pub(crate) fn apply_features_and_fallbacks(
     font: &mut FontKitFont,
     features: &FontFeatures,
     fallbacks: Option<&FontFallbacks>,

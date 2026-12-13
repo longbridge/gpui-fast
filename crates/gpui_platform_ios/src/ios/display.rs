@@ -23,13 +23,13 @@ unsafe impl Send for IosDisplay {}
 unsafe impl Sync for IosDisplay {}
 
 impl IosDisplay {
-    pub fn from_screen(screen: Retained<UIScreen>) -> Self {
+    pub(super) fn from_screen(screen: Retained<UIScreen>) -> Self {
         Self { screen }
     }
 
     /// Get the main screen.
     #[allow(deprecated)] // Platform display queries can precede scene creation.
-    pub fn main() -> Self {
+    pub(super) fn main() -> Self {
         let screen =
             UIScreen::mainScreen(main_thread_marker().expect("UIKit requires the main thread"));
         Self { screen }
@@ -37,7 +37,7 @@ impl IosDisplay {
 
     /// Get all connected screens.
     #[allow(deprecated)] // Preserve external screens even before they have a GPUI scene.
-    pub fn all() -> impl Iterator<Item = Self> {
+    pub(super) fn all() -> impl Iterator<Item = Self> {
         let screens =
             UIScreen::screens(main_thread_marker().expect("UIKit requires the main thread"));
         screens.to_vec().into_iter().map(|screen| Self { screen })
@@ -49,12 +49,12 @@ impl IosDisplay {
     }
 
     /// Get the native scale factor of this screen.
-    pub fn native_scale(&self) -> f32 {
+    pub(super) fn native_scale(&self) -> f32 {
         self.screen.nativeScale() as f32
     }
 
     /// Get the current scale factor (may differ from native if zoomed).
-    pub fn scale(&self) -> f32 {
+    pub(super) fn scale(&self) -> f32 {
         self.screen.scale() as f32
     }
 }

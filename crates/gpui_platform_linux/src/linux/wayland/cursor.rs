@@ -31,7 +31,7 @@ impl Drop for Cursor {
 }
 
 impl Cursor {
-    pub fn new(connection: &Connection, globals: &Globals, size: u32) -> Self {
+    pub(super) fn new(connection: &Connection, globals: &Globals, size: u32) -> Self {
         let mut this = Self {
             loaded_theme: None,
             size,
@@ -73,7 +73,7 @@ impl Cursor {
         }
     }
 
-    pub fn set_theme(&mut self, theme_name: String) {
+    pub(super) fn set_theme(&mut self, theme_name: String) {
         self.set_theme_internal(Some(theme_name));
     }
 
@@ -86,12 +86,12 @@ impl Cursor {
         self.set_theme_internal(theme_name);
     }
 
-    pub fn set_size(&mut self, size: u32) {
+    pub(super) fn set_size(&mut self, size: u32) {
         self.size = size;
         self.set_scaled_size(size);
     }
 
-    pub fn set_icon(
+    pub(super) fn set_icon(
         &mut self,
         wl_pointer: &WlPointer,
         serial_id: u32,

@@ -666,7 +666,7 @@ fn keep_held_layouts<V>(
     cache.extend(unused.drain());
 }
 
-pub(crate) struct LineLayoutCache {
+pub(super) struct LineLayoutCache {
     state: RefCell<LineLayoutCacheState>,
     wrap_scratch: RefCell<WrapScratch>,
     platform_text_system: Arc<dyn PlatformTextSystem>,
@@ -704,7 +704,7 @@ pub(crate) struct LineLayoutIndex {
 }
 
 impl LineLayoutCache {
-    pub fn new(
+    pub(super) fn new(
         platform_text_system: Arc<dyn PlatformTextSystem>,
         font_generation: Arc<AtomicUsize>,
     ) -> Self {
@@ -718,7 +718,7 @@ impl LineLayoutCache {
         }
     }
 
-    pub fn layout_index(&self) -> LineLayoutIndex {
+    pub(super) fn layout_index(&self) -> LineLayoutIndex {
         let font_generation = self.clear_if_font_generation_changed();
         let state = self.state.borrow();
         let frame = &state.current_frame;
@@ -729,7 +729,7 @@ impl LineLayoutCache {
         }
     }
 
-    pub fn reuse_layouts(&self, range: Range<LineLayoutIndex>) {
+    pub(super) fn reuse_layouts(&self, range: Range<LineLayoutIndex>) {
         let font_generation = self.clear_if_font_generation_changed();
         if range.start.font_generation != font_generation
             || range.end.font_generation != font_generation
@@ -759,7 +759,7 @@ impl LineLayoutCache {
         }
     }
 
-    pub fn truncate_layouts(&self, index: LineLayoutIndex) {
+    pub(super) fn truncate_layouts(&self, index: LineLayoutIndex) {
         let font_generation = self.clear_if_font_generation_changed();
         if index.font_generation != font_generation {
             return;
@@ -772,7 +772,7 @@ impl LineLayoutCache {
             .truncate(index.wrapped_lines_index);
     }
 
-    pub fn finish_frame(&self) {
+    pub(super) fn finish_frame(&self) {
         let _font_generation = self.clear_if_font_generation_changed();
         let LineLayoutCacheState {
             previous_frame,
@@ -791,11 +791,11 @@ impl LineLayoutCache {
     }
 
     #[cfg(test)]
-    pub(crate) fn last_frame_wrapped_line_count(&self) -> usize {
+    pub(super) fn last_frame_wrapped_line_count(&self) -> usize {
         self.state.borrow().previous_frame.used_wrapped_lines.len()
     }
 
-    pub fn layout_wrapped_line<Text>(
+    pub(super) fn layout_wrapped_line<Text>(
         &self,
         text: Text,
         font_size: Pixels,
@@ -871,7 +871,7 @@ impl LineLayoutCache {
         }
     }
 
-    pub fn layout_line<Text>(
+    pub(super) fn layout_line<Text>(
         &self,
         text: Text,
         font_size: Pixels,

@@ -13,7 +13,7 @@ use wasm_bindgen::prelude::*;
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
 
-pub struct WebEventListeners {
+pub(crate) struct WebEventListeners {
     _handles: Vec<EventListenerHandle>,
 }
 
@@ -145,7 +145,7 @@ impl ClickState {
 }
 
 impl WebWindowInner {
-    pub fn register_event_listeners(self: &Rc<Self>) -> WebEventListeners {
+    pub(crate) fn register_event_listeners(self: &Rc<Self>) -> WebEventListeners {
         let mut handles = vec![
             self.register_pointer_down(),
             self.register_pointer_up(),

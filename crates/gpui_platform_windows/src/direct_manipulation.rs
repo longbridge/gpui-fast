@@ -29,7 +29,7 @@ pub(crate) struct DirectManipulationHandler {
 }
 
 impl DirectManipulationHandler {
-    pub fn new(window: HWND, scale_factor: f32) -> Result<Self> {
+    pub(crate) fn new(window: HWND, scale_factor: f32) -> Result<Self> {
         unsafe {
             let manager: IDirectManipulationManager =
                 CoCreateInstance(&DirectManipulationManager, None, CLSCTX_INPROC_SERVER)?;
@@ -90,11 +90,11 @@ impl DirectManipulationHandler {
         }
     }
 
-    pub fn set_scale_factor(&self, scale_factor: f32) {
+    pub(crate) fn set_scale_factor(&self, scale_factor: f32) {
         self.scale_factor.set(scale_factor);
     }
 
-    pub fn on_pointer_hit_test(&self, wparam: WPARAM) {
+    pub(crate) fn on_pointer_hit_test(&self, wparam: WPARAM) {
         unsafe {
             let pointer_id = wparam.loword() as u32;
             let mut pointer_type = POINTER_INPUT_TYPE::default();
@@ -105,13 +105,13 @@ impl DirectManipulationHandler {
         }
     }
 
-    pub fn update(&self) {
+    pub(crate) fn update(&self) {
         unsafe {
             self.update_manager.Update(None).log_err();
         }
     }
 
-    pub fn drain_events(&self) -> Vec<PlatformInput> {
+    pub(crate) fn drain_events(&self) -> Vec<PlatformInput> {
         std::mem::take(&mut *self.pending_events.borrow_mut())
     }
 }

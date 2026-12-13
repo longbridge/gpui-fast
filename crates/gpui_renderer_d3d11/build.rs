@@ -97,7 +97,7 @@ mod shader_compilation {
         process::{self, Command},
     };
 
-    pub fn compile_shaders(out_dir: &Path, debug_assertions: bool) {
+    pub(super) fn compile_shaders(out_dir: &Path, debug_assertions: bool) {
         let shader_path =
             PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/shaders.hlsl");
         let fxc_path = find_fxc_compiler();

@@ -2,7 +2,7 @@ use gpui::Application;
 use std::sync::Arc;
 
 #[cfg(target_family = "wasm")]
-pub fn with_client(app: Application) -> Application {
+pub(crate) fn with_client(app: Application) -> Application {
     let client = gpui_platform_web::FetchHttpClient::new(app.foreground_executor().to_send());
     app.with_http_client(Arc::new(client))
 }
@@ -32,7 +32,7 @@ const IMAGES: &[(&str, &str, &[u8])] = &[
 ];
 
 #[cfg(not(target_family = "wasm"))]
-pub fn fixture_url(id: usize) -> String {
+pub(crate) fn fixture_url(id: usize) -> String {
     let (name, _, _) = IMAGES[id % IMAGES.len()];
     // Keep cache entries distinct even when they serve the same fixture.
     format!("https://images.example/{name}?id={id}")
@@ -60,7 +60,7 @@ fn fixture_client() -> Arc<dyn http_client::HttpClient> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn with_client(app: Application) -> Application {
+pub(crate) fn with_client(app: Application) -> Application {
     app.with_http_client(fixture_client())
 }
 

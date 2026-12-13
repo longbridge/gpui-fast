@@ -23,7 +23,7 @@ const BACK_COMMIT_VELOCITY: f64 = 300.;
 /// Like `UINavigationController`, a release commits when the gesture is past
 /// halfway without flicking back, or when it flicks forward quickly. Returns
 /// `None` for states that carry no step.
-pub fn back_event(
+pub(super) fn back_event(
     recognizer: &UIScreenEdgePanGestureRecognizer,
     view: &UIView,
     start_position: Point<Pixels>,
@@ -63,12 +63,12 @@ pub fn back_event(
     })
 }
 
-pub fn touch_location_in_view(touch: &UITouch, view: &UIView) -> Point<Pixels> {
+pub(super) fn touch_location_in_view(touch: &UITouch, view: &UIView) -> Point<Pixels> {
     let location = touch.locationInView(Some(view));
     Point::new(px(location.x as f32), px(location.y as f32))
 }
 
-pub fn touch_phase(touch: &UITouch) -> TouchPhase {
+pub(super) fn touch_phase(touch: &UITouch) -> TouchPhase {
     match touch.phase() {
         UITouchPhase::Began => TouchPhase::Started,
         UITouchPhase::Moved | UITouchPhase::Stationary => TouchPhase::Moved,
@@ -77,7 +77,7 @@ pub fn touch_phase(touch: &UITouch) -> TouchPhase {
     }
 }
 
-pub fn touch_id(touch: &UITouch) -> TouchId {
+pub(super) fn touch_id(touch: &UITouch) -> TouchId {
     TouchId(touch as *const UITouch as usize as u64)
 }
 
@@ -87,7 +87,10 @@ pub fn touch_id(touch: &UITouch) -> TouchId {
 /// only the movement since the previous one. UIKit reports the translation in
 /// the direction the content should move, which matches GPUI's pixel deltas.
 /// Returns `None` for states that carry no scroll.
-pub fn scroll_event(recognizer: &UIPanGestureRecognizer, view: &UIView) -> Option<ScrollEvent> {
+pub(super) fn scroll_event(
+    recognizer: &UIPanGestureRecognizer,
+    view: &UIView,
+) -> Option<ScrollEvent> {
     let touch_phase = match recognizer.state() {
         UIGestureRecognizerState::Began => TouchPhase::Started,
         UIGestureRecognizerState::Changed => TouchPhase::Moved,
@@ -127,13 +130,13 @@ fn modifiers(flags: UIKeyModifierFlags) -> Modifiers {
 /// `UITouch.timestamp` counts from system boot, as
 /// `NSProcessInfo.systemUptime` does, so their difference is the sample's
 /// age, which is taken off [`Instant::now`].
-pub fn touch_sampled_at(touch: &UITouch) -> Option<Instant> {
+pub(super) fn touch_sampled_at(touch: &UITouch) -> Option<Instant> {
     let age = NSProcessInfo::processInfo().systemUptime() - touch.timestamp();
     let age = Duration::try_from_secs_f64(age.max(0.)).ok()?;
     Instant::now().checked_sub(age)
 }
 
-pub fn touch_force(touch: &UITouch) -> Option<f32> {
+pub(super) fn touch_force(touch: &UITouch) -> Option<f32> {
     let maximum_force = touch.maximumPossibleForce();
     if maximum_force <= 0.0 {
         return None;

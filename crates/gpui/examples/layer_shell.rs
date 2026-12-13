@@ -72,7 +72,7 @@ mod example {
         }
     }
 
-    pub fn main() {
+    pub(super) fn main() {
         application().run(|cx: &mut App| {
             cx.open_window(
                 WindowOptions {

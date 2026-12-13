@@ -89,7 +89,7 @@ pub(crate) struct WindowRef {
 }
 
 impl WindowRef {
-    pub fn handle(&self) -> AnyWindowHandle {
+    pub(crate) fn handle(&self) -> AnyWindowHandle {
         self.window.state.borrow().handle
     }
 
@@ -125,7 +125,7 @@ enum RefreshState {
 
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum EventHandlerError {
+enum EventHandlerError {
     XCBConnectionError(ConnectionError),
     XIMClientError(xim::ClientError),
 }
@@ -154,7 +154,7 @@ impl From<xim::ClientError> for EventHandlerError {
 }
 
 #[derive(Debug, Default)]
-pub struct Xdnd {
+struct Xdnd {
     other_window: xproto::Window,
     drag_type: u32,
     retrieved: bool,
@@ -181,7 +181,7 @@ struct ScrollAxisState {
     scroll_value: Option<f32>,
 }
 
-pub struct X11ClientState {
+pub(crate) struct X11ClientState {
     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
     this: X11ClientStatePtr,
     pub(crate) loop_handle: LoopHandle<'static, ()>,
@@ -216,12 +216,12 @@ pub struct X11ClientState {
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
-    pub modifiers: Modifiers,
-    pub capslock: Capslock,
+    pub(super) modifiers: Modifiers,
+    pub(super) capslock: Capslock,
     // TODO: Can the other updates to `modifiers` be removed so that this is unnecessary?
     // capslock logic was done analog to modifiers
-    pub last_modifiers_changed_event: Modifiers,
-    pub last_capslock_changed_event: Capslock,
+    last_modifiers_changed_event: Modifiers,
+    last_capslock_changed_event: Capslock,
 
     pub(crate) compose_state: Option<xkbc::compose::State>,
     pub(crate) pre_edit_text: Option<String>,
@@ -240,18 +240,18 @@ pub struct X11ClientState {
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
     pub(crate) clipboard_item: Option<ClipboardItem>,
-    pub(crate) xdnd_state: Xdnd,
+    xdnd_state: Xdnd,
 }
 
 #[derive(Clone)]
-pub struct X11ClientStatePtr(pub Weak<RefCell<X11ClientState>>);
+pub(crate) struct X11ClientStatePtr(pub(super) Weak<RefCell<X11ClientState>>);
 
 impl X11ClientStatePtr {
-    pub fn get_client(&self) -> Option<X11Client> {
+    pub(super) fn get_client(&self) -> Option<X11Client> {
         self.0.upgrade().map(X11Client)
     }
 
-    pub fn drop_window(&self, x_window: u32) {
+    pub(super) fn drop_window(&self, x_window: u32) {
         let Some(client) = self.get_client() else {
             return;
         };
@@ -276,7 +276,7 @@ impl X11ClientStatePtr {
         state.cursor_styles.remove(&x_window);
     }
 
-    pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+    pub(super) fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let Some(client) = self.get_client() else {
             return;
         };
@@ -655,10 +655,7 @@ impl X11Client {
         self.0.borrow().graphical_environment.clone()
     }
 
-    pub fn process_x11_events(
-        &self,
-        xcb_connection: &XCBConnection,
-    ) -> Result<(), EventHandlerError> {
+    fn process_x11_events(&self, xcb_connection: &XCBConnection) -> Result<(), EventHandlerError> {
         loop {
             let mut events = Vec::new();
             let mut windows_to_refresh = FxHashSet::default();
@@ -820,7 +817,7 @@ impl X11Client {
         Ok(())
     }
 
-    pub fn enable_ime(&self) {
+    pub(crate) fn enable_ime(&self) {
         let mut state = self.0.borrow_mut();
         if !state.has_xim() {
             return;
@@ -864,7 +861,7 @@ impl X11Client {
         state.restore_xim(ximc, xim_handler);
     }
 
-    pub fn reset_ime(&self) {
+    pub(crate) fn reset_ime(&self) {
         let mut state = self.0.borrow_mut();
         state.composing = false;
         if let Some(mut ximc) = state.ximc.take() {
@@ -2215,7 +2212,7 @@ impl X11ClientState {
 
 // Adapted from:
 // https://docs.rs/winit/0.29.11/src/winit/platform_impl/linux/x11/monitor.rs.html#103-111
-pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
+pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     if mode.dot_clock == 0 || mode.htotal == 0 || mode.vtotal == 0 {
         return Duration::from_millis(16);
     }
