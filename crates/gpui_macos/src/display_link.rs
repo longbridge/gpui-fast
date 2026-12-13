@@ -64,6 +64,7 @@ use gpui::{FrameRequestSource, PlatformFrameSignal};
 use gpui_util::ResultExt;
 use scheduler::Instant;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, btree_map},
     ffi::c_void,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -289,6 +290,75 @@ fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
         // A final output callback can still fire after this returns; it finds
         // no subscribers for this display and does nothing.
         unsafe { link.stop().log_err() };
+    }
+}
+
+/// Idle pausing for a window paced by the `CVDisplayLink`, like the view
+/// link's `DisplayLinkFrames`: after [`IDLE_TICKS_BEFORE_LEAVING`] ticks in a
+/// row in which GPUI neither presented nor asked for another frame, the window
+/// leaves the link (which stops once no window on its display is subscribed),
+/// and the next wake joins it again. Without this an idle window in front is woken on every
+/// refresh, on the link's thread and then on the main thread.
+/// Unlike pausing the view's `CADisplayLink`, leaving the `CVDisplayLink` can
+/// stop and later restart it, so a window that draws every other refresh (a
+/// 30 Hz timer, say) stays on the link instead of leaving it on every frame.
+const IDLE_TICKS_BEFORE_LEAVING: u32 = 3;
+
+#[derive(Default)]
+pub(crate) struct DisplayLinkIdle {
+    /// Idle ticks in a row.
+    idle_ticks: Cell<u32>,
+    /// Whether GPUI asked for a frame since the current tick began.
+    woken: Cell<bool>,
+    /// Whether GPUI presented since the current tick began.
+    presented: Cell<bool>,
+    /// Whether the window left the link because it was idle.
+    paused: Cell<bool>,
+}
+
+impl DisplayLinkIdle {
+    pub(crate) fn begin_frame(&self) {
+        self.woken.set(false);
+        self.presented.set(false);
+    }
+
+    pub(crate) fn did_present(&self) {
+        self.presented.set(true);
+    }
+
+    /// Records a request for a frame. Returns whether the window had left the
+    /// link while idle and must join it again.
+    pub(crate) fn wake(&self) -> bool {
+        self.woken.set(true);
+        self.paused.replace(false)
+    }
+
+    /// Ends a tick. Returns whether the window should leave the link, and if
+    /// so, records that it did.
+    pub(crate) fn end_frame(&self) -> bool {
+        if self.presented.get() || self.woken.get() {
+            self.idle_ticks.set(0);
+            return false;
+        }
+        let idle_ticks = self.idle_ticks.get() + 1;
+        if idle_ticks < IDLE_TICKS_BEFORE_LEAVING {
+            self.idle_ticks.set(idle_ticks);
+            return false;
+        }
+        self.idle_ticks.set(0);
+        self.paused.set(true);
+        true
+    }
+
+    /// The window joined the link for another reason (shown, moved to another
+    /// display, resized), so a wake no longer needs to restart it.
+    pub(crate) fn resumed(&self) {
+        self.paused.set(false);
+    }
+
+    #[cfg(test)]
+    fn is_paused(&self) -> bool {
+        self.paused.get()
     }
 }
 
@@ -546,6 +616,42 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_ticks_leave_the_link_until_the_next_wake() {
+        let idle = DisplayLinkIdle::default();
+        let idle_tick = || {
+            idle.begin_frame();
+            idle.end_frame()
+        };
+        let idle_ticks = |n| (0..n).map(|_| idle_tick()).collect::<Vec<_>>();
+
+        assert_eq!(
+            idle_ticks(3),
+            [false, false, true],
+            "leaves after 3 idle ticks"
+        );
+        assert!(idle.is_paused());
+        assert!(idle.wake(), "the first wake after leaving rejoins");
+        assert!(!idle.wake(), "later wakes do not rejoin again");
+
+        idle_ticks(2);
+        idle.begin_frame();
+        idle.did_present();
+        assert!(!idle.end_frame(), "a tick that presented keeps the link");
+        idle_ticks(2);
+        idle.begin_frame();
+        idle.wake();
+        assert!(!idle.end_frame(), "a wake during the tick keeps the link");
+        assert_eq!(
+            idle_ticks(3),
+            [false, false, true],
+            "each busy tick restarts the count, and a wake before the tick was served by it"
+        );
+
+        idle.resumed();
+        assert!(!idle.wake(), "a window that rejoined for another reason");
+    }
 
     #[test]
     fn host_timestamp_preserves_request_age_at_different_clock_rates() {

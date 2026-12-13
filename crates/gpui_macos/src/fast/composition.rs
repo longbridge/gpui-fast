@@ -22,12 +22,12 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use gpui_util::collections::{FxHashMap, FxHashSet};
 use gpui::{
     Bounds, ComposedScene, ComposedSceneLayer, CompositionSurfaceId, DevicePixels,
     PlatformCompositionSurface, PlatformCompositionSurfaceContent, PlatformSurfaceAttachment,
     Point, Scene, Size, px,
 };
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use objc2::{
     class, msg_send,
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
@@ -816,9 +816,13 @@ extern "C" fn dealloc_overlay_view(this: &AnyObject, _: Sel) {
 /// view until the window composes.
 pub(crate) fn draw_composed(window_state: &Rc<Mutex<MacWindowState>>, scene: ComposedScene<'_>) {
     // As upstream's `draw` does: the view link keeps ticking after a present.
-    let view_frames = match &window_state.lock().frame_source {
-        FrameSource::View(view_frames) => Some(view_frames.clone()),
-        FrameSource::DisplayLink(_) => None,
+    let view_frames = {
+        let state = window_state.lock();
+        state.display_link_idle.did_present();
+        match &state.frame_source {
+            FrameSource::View(view_frames) => Some(view_frames.clone()),
+            FrameSource::DisplayLink(_) => None,
+        }
     };
     if let Some(view_frames) = &view_frames {
         view_frames.did_present();
