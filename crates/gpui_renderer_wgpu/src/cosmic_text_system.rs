@@ -2,6 +2,7 @@ use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
     FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
+    skrifa::raw::{FontRef, TableProvider as _, tables::cmap::PlatformId},
 };
 use gpui::{
     Bounds, ColorBitmapSupport, ColorGlyphSupport, ColrSupport, DevicePixels, FallbackFontClass,
@@ -75,6 +76,9 @@ struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
     face_info: FontFaceInfo,
+    /// Maps characters to the face's glyphs. `None` for a face without a Unicode `cmap`
+    /// subtable.
+    charmap: Option<Charmap>,
     /// Every face of each fallback family, in the order the families were
     /// requested, so a character any face covers falls back to its family.
     /// Each family's faces are ordered by how closely they match this face,
@@ -535,7 +539,10 @@ impl CosmicTextSystemState {
             // and emoji fonts often have no Latin glyphs, and they are exactly
             // what cosmic-text falls back to when the primary font lacks a
             // glyph.
-            if font.as_swash().charmap().map('m') == 0
+            let charmap = charmap_of(self.font_system.db(), database_id);
+            if charmap
+                .and_then(|charmap| charmap.map(&font, 'm'))
+                .is_none()
                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
             {
                 continue;
@@ -548,6 +555,7 @@ impl CosmicTextSystemState {
                 font,
                 features: cosmic_features.clone(),
                 face_info: font_face_info(self.font_system.db(), database_id),
+                charmap,
                 user_fallback_chain,
                 weight,
                 requested_weight: weight,
@@ -579,6 +587,7 @@ impl CosmicTextSystemState {
             font,
             features,
             face_info,
+            charmap,
             user_fallback_chain,
             weight: loaded_weight,
             requested_weight: loaded_requested_weight,
@@ -615,6 +624,7 @@ impl CosmicTextSystemState {
         let weight_axis = *weight_axis;
         let features = features.clone();
         let face_info = face_info.clone();
+        let charmap = *charmap;
         let (font, coords) = if weight == *loaded_weight {
             (Arc::clone(font), coords.clone())
         } else {
@@ -630,6 +640,7 @@ impl CosmicTextSystemState {
             font,
             features,
             face_info,
+            charmap,
             user_fallback_chain,
             weight,
             requested_weight,
@@ -735,12 +746,8 @@ impl CosmicTextSystemState {
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-        let glyph_id = self.loaded_font(font_id).font.as_swash().charmap().map(ch);
-        if glyph_id == 0 {
-            None
-        } else {
-            Some(GlyphId(glyph_id.into()))
-        }
+        let LoadedFont { font, charmap, .. } = self.loaded_font(font_id);
+        charmap.and_then(|charmap| charmap.map(font, ch))
     }
 
     fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -904,6 +911,7 @@ impl CosmicTextSystemState {
                 font,
                 features: CosmicFontFeatures::new(),
                 face_info: font_face_info(self.font_system.db(), id),
+                charmap: charmap_of(self.font_system.db(), id),
                 user_fallback_chain: Arc::from(Vec::new()),
                 weight,
                 requested_weight: weight,
@@ -1419,7 +1427,9 @@ fn pick_covering_slot(
 fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
     loaded_fonts
         .get(id.0)
-        .is_some_and(|loaded| loaded.font.as_swash().charmap().map(ch) != 0)
+        .is_some_and(|LoadedFont { font, charmap, .. }| {
+            charmap.is_some_and(|charmap| charmap.map(font, ch).is_some())
+        })
 }
 
 fn cosmic_font_features(features: &FontFeatures) -> CosmicFontFeatures {
@@ -1475,6 +1485,80 @@ const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
     colr: ColrSupport::Layers,
     bitmaps: ColorBitmapSupport::Drawn,
 };
+
+/// The `cmap` subtable a face maps characters to glyphs with: the one HarfRust shapes with.
+///
+/// Swash's charmap reads only formats 4 and 12, so it maps nothing in a face whose only
+/// Unicode subtable is format 13, as in last-resort fonts that draw every character as one
+/// glyph. See <https://github.com/dfrg/swash/issues/162>.
+///
+/// Skrifa's `Charmap` reads format 13 from version 0.50, but cosmic-text 0.19, and its main
+/// branch, allow Skrifa 0.40 to 0.44. Once cosmic-text allows 0.50, replace this type with
+/// Skrifa's `Charmap`.
+#[derive(Clone, Copy, Debug)]
+struct Charmap {
+    face_index: u32,
+    subtable_index: u16,
+    encoding: CmapEncoding,
+}
+
+/// How a `cmap` subtable encodes characters.
+#[derive(Clone, Copy, Debug)]
+enum CmapEncoding {
+    Unicode,
+    /// A symbol font's subtable, which maps U+0000..=U+00FF at U+F000..=U+F0FF.
+    Symbol,
+}
+
+impl Charmap {
+    /// The subtable HarfRust picks for the face at `face_index` of `data`. Faces whose only
+    /// subtable is a Mac Roman one map no characters.
+    fn of(data: &[u8], face_index: u32) -> Option<Self> {
+        let font = FontRef::from_index(data, face_index).ok()?;
+        let (subtable_index, record, _) = font.cmap().ok()?.best_subtable()?;
+        let encoding = match record.platform_id() {
+            PlatformId::Macintosh => return None,
+            _ if record.is_symbol() => CmapEncoding::Symbol,
+            _ => CmapEncoding::Unicode,
+        };
+        Some(Self {
+            face_index,
+            subtable_index,
+            encoding,
+        })
+    }
+
+    /// The glyph `font` draws `character` with, if the subtable maps it.
+    fn map(self, font: &CosmicTextFont, character: char) -> Option<GlyphId> {
+        let Self {
+            face_index,
+            subtable_index,
+            encoding,
+        } = self;
+        let font = FontRef::from_index(font.data(), face_index).ok()?;
+        let cmap = font.cmap().ok()?;
+        let subtable = cmap
+            .encoding_records()
+            .get(usize::from(subtable_index))?
+            .subtable(cmap.offset_data())
+            .ok()?;
+        let code_point = u32::from(character);
+        let glyph_id = subtable
+            .map_codepoint(code_point)
+            .or_else(|| match encoding {
+                CmapEncoding::Symbol if code_point <= 0xFF => {
+                    subtable.map_codepoint(0xF000 + code_point)
+                }
+                CmapEncoding::Symbol | CmapEncoding::Unicode => None,
+            })?
+            .to_u32();
+        (glyph_id != 0).then_some(GlyphId(glyph_id))
+    }
+}
+
+fn charmap_of(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> Option<Charmap> {
+    db.with_face_data(id, Charmap::of).flatten()
+}
 
 fn font_face_info(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> FontFaceInfo {
     db.with_face_data(id, |data, face_index| {

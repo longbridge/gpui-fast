@@ -33,6 +33,9 @@ const COLOR_V1_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor
 const FALLBACK_REGULAR: &[u8] =
     include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Regular.ttf");
 const FALLBACK_BOLD: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Bold.ttf");
+/// Maps printable ASCII and the Private Use Area to one glyph with only a format 13 `cmap`
+/// subtable. See `crates/gpui/test_fonts/make_test_format_13_font.py`.
+const FORMAT_13_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFormat13.ttf");
 
 /// Whether a text system applies an OpenType feature when the font doesn't mention it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -978,6 +981,37 @@ fn fallback_fonts_shape_characters_the_font_lacks() -> Result<()> {
     assert_eq!(
         shaped_glyph_at(&*text_system, &layout, 1),
         expected_glyph(&*text_system, lilex_id, 'b')
+    );
+    Ok(())
+}
+
+#[test]
+fn fallback_fonts_with_a_format_13_cmap_shape_characters_the_font_lacks() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(FORMAT_13_FONT),
+    ])?;
+    let font_id = text_system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "GpuiTestFormat13".into(),
+            "Lilex".into(),
+        ])),
+        ..font("GpuiTestColor")
+    })?;
+    let format_13_id = text_system.font_id(&font("GpuiTestFormat13"))?;
+
+    let layout = text_system.layout_line("Ab", px(16.), &[FontRun { font_id, len: 2 }]);
+
+    assert_eq!(
+        shaped_glyph_at(&*text_system, &layout, 0),
+        expected_glyph(&*text_system, font_id, 'A')
+    );
+    assert_eq!(
+        shaped_glyph_at(&*text_system, &layout, 1),
+        expected_glyph(&*text_system, format_13_id, 'b'),
+        "the first fallback font covers the character"
     );
     Ok(())
 }
