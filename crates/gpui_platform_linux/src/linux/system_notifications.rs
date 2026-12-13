@@ -63,7 +63,6 @@ impl SystemNotificationState {
         // `show` connects to the session bus and `wait_for_action` blocks
         // until the notification closes, so both run off the UI thread.
         executor
-            .scheduler_executor()
             .dedicated()
             .name("system-notification")
             .spawn(move |_| async move {

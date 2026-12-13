@@ -1042,7 +1042,7 @@ impl WaylandConnection {
             calloop::ping::make_ping().context("failed to create Wayland frame ping")?;
         let seat = seat.context("Wayland compositor does not provide wl_seat")?;
         let foreground_executor = common.borrow().foreground_executor.clone();
-        let background_executor = common.borrow().background_executor.clone();
+        let background_executor = foreground_executor.background_executor();
         let globals = Globals::new(
             globals,
             foreground_executor,
@@ -1412,7 +1412,11 @@ impl WaylandConnection {
             token.set_surface(&context.requesting_surface);
             token.commit();
         } else {
-            let executor = state.common.borrow().background_executor.clone();
+            let executor = state
+                .common
+                .borrow()
+                .foreground_executor
+                .background_executor();
             open_uri_internal(executor, uri, None, state.graphical_environment.clone());
         }
     }
@@ -1429,7 +1433,11 @@ impl WaylandConnection {
             token.set_surface(&context.requesting_surface);
             token.commit();
         } else {
-            let executor = state.common.borrow().background_executor.clone();
+            let executor = state
+                .common
+                .borrow()
+                .foreground_executor
+                .background_executor();
             reveal_path_internal(executor, path, None, state.graphical_environment.clone());
         }
     }
@@ -1921,7 +1929,11 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
         let mut state = client.borrow_mut();
 
         if let xdg_activation_token_v1::Event::Done { token } = event {
-            let executor = state.common.borrow().background_executor.clone();
+            let executor = state
+                .common
+                .borrow()
+                .foreground_executor
+                .background_executor();
             let environment = state.graphical_environment.clone();
             match pending_activation {
                 PendingActivation::Uri(uri) => {
@@ -2946,7 +2958,12 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let fd = pipe.read;
                     drop(pipe.write);
 
-                    let read_task = state.common.borrow().background_executor.spawn(async {
+                    let executor = state
+                        .common
+                        .borrow()
+                        .foreground_executor
+                        .background_executor();
+                    let read_task = executor.spawn(async {
                         let buffer = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT)?;
                         let text = String::from_utf8(buffer)?;
                         anyhow::Ok(text)

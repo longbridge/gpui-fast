@@ -665,7 +665,6 @@ enum FrameSource {
 struct MacWindowState {
     handle: AnyWindowHandle,
     foreground_executor: ForegroundExecutor,
-    background_executor: BackgroundExecutor,
     native_window: *mut AnyObject,
     native_view: NonNull<AnyObject>,
     blurred_view: Option<*mut AnyObject>,
@@ -1041,7 +1040,6 @@ impl MacWindow {
         }: WindowParams,
         cursor_visible: Arc<AtomicBool>,
         foreground_executor: ForegroundExecutor,
-        background_executor: BackgroundExecutor,
         renderer_context: renderer::Context,
         marker: MainThreadMarker,
     ) -> Result<Self> {
@@ -1188,7 +1186,6 @@ impl MacWindow {
                 Mutex::new(MacWindowState {
                     handle,
                     foreground_executor,
-                    background_executor,
                     native_window,
                     native_view: native_view_ptr,
                     blurred_view: None,
@@ -3294,7 +3291,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                             weak_window_state,
                             lock.synthetic_drag_counter,
                             event.clone(),
-                            lock.background_executor.clone(),
+                            executor.background_executor(),
                         ))
                         .detach();
                 }

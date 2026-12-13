@@ -15,10 +15,9 @@ fn main() {}
 #[wasm_bindgen]
 pub async fn test_worker_fetch(url: String) -> Result<(), JsValue> {
     let platform = WebPlatform::new(true);
-    let client = Arc::new(FetchHttpClient::new(
-        platform.foreground_executor().to_send(),
-    ));
-    let background = platform.background_executor();
+    let foreground = platform.foreground_executor();
+    let client = Arc::new(FetchHttpClient::new(foreground.to_send()));
+    let background = foreground.background_executor();
     let main_thread = std::thread::current().id();
     let readers = (0..8).map(|_| {
         let client = client.clone();
@@ -55,8 +54,9 @@ pub async fn test_fetch_abort(url: String) -> Result<(), JsValue> {
     const TEST_DEADLINE: Duration = Duration::from_secs(5);
 
     let platform = WebPlatform::new(true);
-    let client = FetchHttpClient::new(platform.foreground_executor().to_send());
-    let background = platform.background_executor();
+    let foreground = platform.foreground_executor();
+    let client = FetchHttpClient::new(foreground.to_send());
+    let background = foreground.background_executor();
     let test = async {
         {
             let request = Request::get(format!("{url}/stalled-headers"))

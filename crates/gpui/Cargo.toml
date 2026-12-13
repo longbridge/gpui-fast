@@ -180,6 +180,7 @@ gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
 gpui_util.workspace = true
 lyon_extra = "1.1.0"
 rand = { workspace = true, default-features = true }
+static_assertions = "1.1"
 gpui_scheduler = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]

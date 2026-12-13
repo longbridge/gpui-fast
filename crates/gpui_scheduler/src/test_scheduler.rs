@@ -21,7 +21,7 @@ use std::{
     ops::RangeInclusive,
     pin::Pin,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
@@ -236,12 +236,7 @@ impl TestScheduler {
 
     /// Create a local executor for this scheduler.
     pub fn foreground(self: &Arc<Self>) -> LocalExecutor {
-        let session_id = self.allocate_session_id();
-        LocalExecutor::new(
-            session_id,
-            self.clone(),
-            schedule_local_dispatch(Arc::downgrade(self), session_id),
-        )
+        LocalExecutor::for_session(self.clone(), self.allocate_session_id())
     }
 
     /// Create a background executor for this scheduler
@@ -673,7 +668,7 @@ impl Scheduler for TestScheduler {
             _notify: tx,
         });
         state.timers.sort_by_key(|timer| timer.expiration);
-        Timer(rx)
+        Timer::new(rx)
     }
 
     fn clock(&self) -> Arc<dyn Clock> {
@@ -695,13 +690,9 @@ impl Scheduler for TestScheduler {
                 + 'static,
         >,
     ) -> Task<Box<dyn Any + Send + Sync>> {
-        let session_id = self.allocate_session_id();
+        let spawner = self.foreground();
+        let session_id = spawner.session_id();
         let weak_scheduler = Arc::downgrade(&self);
-        let spawner = LocalExecutor::new(
-            session_id,
-            self,
-            schedule_local_dispatch(weak_scheduler.clone(), session_id),
-        );
         // The dedicated future sits in this scheduler's own queue until its
         // first poll. A `LocalExecutor` holds the scheduler strongly, so
         // capturing one here would create a reference cycle
@@ -713,30 +704,13 @@ impl Scheduler for TestScheduler {
             let scheduler = weak_scheduler
                 .upgrade()
                 .expect("dedicated tasks are only polled by their scheduler, which is still alive when polled");
-            let executor = LocalExecutor::new(
-                session_id,
-                scheduler,
-                schedule_local_dispatch(weak_scheduler, session_id),
-            );
+            let executor = LocalExecutor::for_session(scheduler, session_id);
             f(executor).await
         })
     }
 
     fn as_test(&self) -> Option<&TestScheduler> {
         Some(self)
-    }
-}
-
-/// Dispatch closure for `LocalExecutor`s backed by a `TestScheduler`. Holds
-/// the scheduler weakly so queued runnables don't keep it alive.
-fn schedule_local_dispatch(
-    scheduler: Weak<TestScheduler>,
-    session_id: SessionId,
-) -> impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static {
-    move |runnable| {
-        if let Some(scheduler) = scheduler.upgrade() {
-            scheduler.schedule_local(session_id, runnable);
-        }
     }
 }
 

@@ -1,4 +1,6 @@
-use crate::{DedicatedOptions, Instant, Priority, RunnableMeta, Scheduler, SessionId, Timer};
+use crate::{
+    DedicatedOptions, Instant, Priority, RunnableMeta, Scheduler, SessionId, SystemTime, Timer,
+};
 use async_task::Runnable;
 use std::{
     any::Any,
@@ -30,14 +32,22 @@ pub struct LocalExecutor {
 }
 
 impl LocalExecutor {
+    /// Routes local tasks through the scheduler's queue for an existing session.
+    pub fn for_session(scheduler: Arc<dyn Scheduler>, session_id: SessionId) -> Self {
+        let weak = Arc::downgrade(&scheduler);
+        Self::new(session_id, scheduler, move |runnable| {
+            if let Some(scheduler) = weak.upgrade() {
+                scheduler.schedule_local(session_id, runnable);
+            }
+        })
+    }
+
     /// Constructs a local executor that runs spawned tasks by sending their
     /// runnables through `dispatch`. The `scheduler` is retained for access to
     /// clocks, timers, and other scheduler-level services.
     ///
-    /// For the common case of routing runnables through
-    /// `Scheduler::schedule_local`, callers pass a closure that does exactly
-    /// that. `spawn_dedicated_thread` instead passes a closure that sends to
-    /// the dedicated thread's channel.
+    /// Prefer [`Self::for_session`] unless the destination is custom, such as
+    /// the channel of a dedicated thread.
     pub fn new(
         session_id: SessionId,
         scheduler: Arc<dyn Scheduler>,
@@ -78,18 +88,8 @@ impl LocalExecutor {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let schedule = self.schedule();
-        let location = Location::caller();
-        let (runnable, task) = spawn_local_with_source_location(
-            future,
-            schedule,
-            RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            },
-        );
-        runnable.schedule();
-        Task(TaskState::Spawned(task))
+        let dispatch = self.dispatch.clone();
+        self.spawn_with_dispatch(future, move |runnable| dispatch(runnable))
     }
 
     /// Like [`Self::spawn`], but routes the task's runnables through the
@@ -165,9 +165,10 @@ impl LocalExecutor {
         }
     }
 
+    /// Starts a timer now. A zero duration is immediately ready.
     #[track_caller]
     pub fn timer(&self, duration: Duration) -> Timer {
-        self.scheduler.timer(duration)
+        Timer::after(self.scheduler.as_ref(), duration)
     }
 
     pub fn now(&self) -> Instant {
@@ -195,11 +196,6 @@ impl LocalExecutor {
     /// Returns a builder for dedicated work, which can name the thread it runs on.
     pub fn dedicated(&self) -> DedicatedBuilder {
         DedicatedBuilder::new(self.scheduler.clone())
-    }
-
-    fn schedule(&self) -> impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static {
-        let dispatch = self.dispatch.clone();
-        move |runnable| dispatch(runnable)
     }
 }
 
@@ -320,6 +316,9 @@ impl BackgroundExecutor {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        if priority == Priority::RealtimeAudio {
+            return self.spawn_realtime(future);
+        }
         let schedule = self.schedule_with_priority(priority);
         let location = Location::caller();
         let (runnable, task) = async_task::Builder::new()
@@ -363,13 +362,19 @@ impl BackgroundExecutor {
         Task(TaskState::Spawned(task))
     }
 
+    /// Starts a timer now. A zero duration is immediately ready.
     #[track_caller]
     pub fn timer(&self, duration: Duration) -> Timer {
-        self.scheduler.timer(duration)
+        Timer::after(self.scheduler.as_ref(), duration)
     }
 
     pub fn now(&self) -> Instant {
         self.scheduler.clock().now()
+    }
+
+    /// Returns UTC wall-clock time, using the virtual clock in tests.
+    pub fn utc_now(&self) -> SystemTime {
+        self.scheduler.clock().utc_now()
     }
 
     pub fn scheduler(&self) -> &Arc<dyn Scheduler> {

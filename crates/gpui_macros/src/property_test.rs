@@ -1,3 +1,4 @@
+use crate::test::{ContextKind, TestHarness};
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::{
@@ -40,29 +41,17 @@ pub(crate) fn test(args: TokenStream, item: TokenStream) -> TokenStream {
     let arg_errors = parsed_args.errors;
     let proptest_args = parsed_args.proptest_args;
     let inner_args = parsed_args.inner_fn_args;
-    let cx_vars = parsed_args.cx_vars;
-    let cx_teardowns = parsed_args.cx_teardowns;
 
     let proptest_args = quote! {
         #[strategy = ::gpui::seed_strategy()] __seed: u64,
         #proptest_args
     };
 
-    let run_test_body = match &asyncness {
-        None => quote! {
-            #cx_vars
-            let result = #inner_fn_name(#inner_args);
-            #cx_teardowns
-            result
-        },
-        Some(_) => quote! {
-            let foreground_executor = ::gpui::ForegroundExecutor::new(std::sync::Arc::new(dispatcher.clone()));
-            #cx_vars
-            let result = foreground_executor.block_test(#inner_fn_name(#inner_args));
-            #cx_teardowns
-            result
-        },
-    };
+    let run_test_body = parsed_args.harness.run(
+        asyncness,
+        quote!(#inner_fn_name(#inner_args)),
+        Some(format_ident!("result")),
+    );
 
     let fixed_macro_invocation = args.render();
 
@@ -143,8 +132,7 @@ impl Parse for Args {
 
 #[derive(Default)]
 struct ParsedArgs {
-    cx_vars: TokenStream,
-    cx_teardowns: TokenStream,
+    harness: TestHarness,
     proptest_args: TokenStream,
     errors: TokenStream,
 
@@ -175,24 +163,11 @@ fn remove_cxs(parsed: &mut ParsedArgs, args: &mut Vec<FnArg>, test_name: &Ident)
             return true;
         }
 
-        let cx_varname = format_ident!("cx_{ix}");
+        let context = parsed.harness.context(test_name, ix, ContextKind::TestApp);
         ix += 1;
 
-        parsed.cx_vars.extend(quote!(
-            let mut #cx_varname = ::gpui::TestAppContext::build(
-                dispatcher.clone(),
-                Some(stringify!(#test_name)),
-            );
-        ));
-        parsed.cx_teardowns.extend(quote!(
-            dispatcher.run_until_parked();
-            #cx_varname.executor().forbid_parking();
-            #cx_varname.quit();
-            dispatcher.run_until_parked();
-        ));
-
         parsed.inner_fn_decl_args.extend(quote!(#arg,));
-        parsed.inner_fn_args.extend(quote!(&mut #cx_varname,));
+        parsed.inner_fn_args.extend(quote!(#context,));
 
         false
     });
@@ -219,11 +194,8 @@ fn remove_background_executor(parsed: &mut ParsedArgs, args: &mut Vec<FnArg>) {
         }
 
         parsed.inner_fn_decl_args.extend(quote!(#arg,));
-        parsed
-            .inner_fn_args
-            .extend(quote!(::gpui::BackgroundExecutor::new(
-                std::sync::Arc::new(dispatcher.clone())
-            ),));
+        let executor = parsed.harness.background_executor();
+        parsed.inner_fn_args.extend(quote!(#executor,));
 
         false
     });

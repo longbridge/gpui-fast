@@ -67,8 +67,8 @@ impl VisualTestAppContext {
 
         // Get the dispatcher and executors from the platform
         let dispatcher = platform.dispatcher().clone();
-        let background_executor = platform.background_executor();
         let foreground_executor = platform.foreground_executor();
+        let background_executor = foreground_executor.background_executor();
 
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
 

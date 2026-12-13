@@ -58,14 +58,9 @@ pub fn bench_platform(
         cell.get_or_init(|| Arc::new(ThreadedDispatcher::new()))
             .clone()
     });
-    let background_executor = BackgroundExecutor::new(dispatcher.clone());
     let foreground_executor = ForegroundExecutor::new(dispatcher);
-    TestPlatform::with_platform(
-        background_executor,
-        foreground_executor,
-        text_system,
-        headless_renderer_factory,
-    ) as Rc<dyn Platform>
+    TestPlatform::with_platform(foreground_executor, text_system, headless_renderer_factory)
+        as Rc<dyn Platform>
 }
 
 /// Default target frame rate when a benchmark doesn't specify `fps = N`.
@@ -638,7 +633,8 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
         report: BenchReport,
     ) -> Self {
-        let background_executor = platform.background_executor();
+        let foreground_executor = platform.foreground_executor();
+        let background_executor = foreground_executor.background_executor();
         // Validate up front so misconfiguration fails at construction with a
         // clear message instead of deep inside `run_until_idle`.
         assert!(
@@ -646,7 +642,6 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             "BenchAppContext requires a platform whose executors are backed by a \
              ThreadedDispatcher; construct one with gpui::bench_platform"
         );
-        let foreground_executor = platform.foreground_executor();
         let asset_source = Arc::new(());
         // Benchmark setup must not make accidental network requests. The
         // production `BlockedHttpClient` reports them without enabling a
@@ -2007,8 +2002,8 @@ mod tests {
     #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn task_completion_supports_non_send_foreground_output() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let background_executor = foreground_executor.background_executor();
         let (sender, receiver) = futures::channel::oneshot::channel();
 
         background_executor

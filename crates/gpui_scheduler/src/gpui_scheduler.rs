@@ -294,11 +294,21 @@ impl SessionId {
     }
 }
 
-pub struct Timer(oneshot::Receiver<()>);
+/// A delay registered when the timer is created, not when it is first polled.
+pub struct Timer(Option<oneshot::Receiver<()>>);
 
 impl Timer {
+    #[track_caller]
+    fn after(scheduler: &dyn Scheduler, duration: Duration) -> Self {
+        if duration.is_zero() {
+            return Self(None);
+        }
+        scheduler.timer(duration)
+    }
+
+    /// Creates a timer that completes when the sender signals or is dropped.
     pub fn new(rx: oneshot::Receiver<()>) -> Self {
-        Timer(rx)
+        Self(Some(rx))
     }
 }
 
@@ -306,9 +316,9 @@ impl Future for Timer {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
-        match Pin::new(&mut self.0).poll(cx) {
-            Poll::Ready(_) => Poll::Ready(()),
-            Poll::Pending => Poll::Pending,
-        }
+        let Some(receiver) = &mut self.0 else {
+            return Poll::Ready(());
+        };
+        Pin::new(receiver).poll(cx).map(|_| ())
     }
 }

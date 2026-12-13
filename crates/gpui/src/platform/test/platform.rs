@@ -1,9 +1,9 @@
 use crate::{
-    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem,
-    CursorStyle, DummyKeyboardMapper, ForegroundExecutor, Keymap, OwnedMenu, Platform,
-    PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PromptButton, SharedString, SystemNotification, SystemNotificationResponse,
-    Task, TestDisplay, TestWindow, ThermalState, WindowAppearance, WindowParams,
+    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle,
+    DummyKeyboardMapper, ForegroundExecutor, Keymap, OwnedMenu, Platform, PlatformDisplay,
+    PlatformHeadlessRenderer, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    PromptButton, SharedString, SystemNotification, SystemNotificationResponse, Task, TestDisplay,
+    TestWindow, ThermalState, WindowAppearance, WindowParams,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
@@ -26,7 +26,6 @@ use std::{
 /// TestPlatform implements the Platform trait for use in tests.
 pub(crate) struct TestPlatform {
     pub(crate) platform_info: Cell<crate::PlatformInfo>,
-    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
 
     pub(crate) active_window: RefCell<Option<TestWindow>>,
@@ -92,25 +91,16 @@ impl TestPlatform {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn new(
-        executor: BackgroundExecutor,
-        foreground_executor: ForegroundExecutor,
-    ) -> Rc<Self> {
-        Self::with_platform(
-            executor,
-            foreground_executor,
-            Arc::new(NoopTextSystem),
-            None,
-        )
+    pub(crate) fn new(foreground_executor: ForegroundExecutor) -> Rc<Self> {
+        Self::with_platform(foreground_executor, Arc::new(NoopTextSystem), None)
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_text_system(
-        executor: BackgroundExecutor,
         foreground_executor: ForegroundExecutor,
         text_system: Arc<dyn PlatformTextSystem>,
     ) -> Rc<Self> {
-        Self::with_platform(executor, foreground_executor, text_system, None)
+        Self::with_platform(foreground_executor, text_system, None)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -170,7 +160,6 @@ impl TestPlatform {
     }
 
     pub(crate) fn with_platform(
-        executor: BackgroundExecutor,
         foreground_executor: ForegroundExecutor,
         text_system: Arc<dyn PlatformTextSystem>,
         headless_renderer_factory: Option<
@@ -205,7 +194,6 @@ impl TestPlatform {
                     _ => { compile_error!("unsupported test platform target") }
                 },
             }),
-            background_executor: executor,
             foreground_executor,
             #[cfg(any(test, feature = "test-support"))]
             prompts: Default::default(),
@@ -433,10 +421,6 @@ impl Platform for TestPlatform {
         self.platform_info.get()
     }
 
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
-    }
-
     fn foreground_executor(&self) -> ForegroundExecutor {
         self.foreground_executor.clone()
     }
@@ -479,7 +463,7 @@ impl Platform for TestPlatform {
         if delay.is_zero() {
             Task::ready(acquire())
         } else {
-            let delay = self.background_executor.timer(delay);
+            let delay = self.foreground_executor.background_executor().timer(delay);
             self.foreground_executor.spawn(async move {
                 delay.await;
                 acquire()

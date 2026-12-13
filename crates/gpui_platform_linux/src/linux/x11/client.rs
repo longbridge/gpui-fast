@@ -499,7 +499,7 @@ impl X11Connection {
             None
         };
 
-        let background_executor = common.borrow().background_executor.clone();
+        let background_executor = common.borrow().foreground_executor.background_executor();
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
             RefCell::new(X11ClientState {
                 this: X11ClientStatePtr(this.clone()),
@@ -1800,7 +1800,7 @@ impl X11Client {
 
     pub(crate) fn open_uri(&self, uri: &str) {
         open_uri_internal(
-            self.with_common(|c| c.background_executor.clone()),
+            self.with_common(|c| c.foreground_executor.background_executor()),
             uri,
             None,
             self.graphical_environment(),
@@ -1809,7 +1809,7 @@ impl X11Client {
 
     pub(crate) fn reveal_path(&self, path: PathBuf) {
         reveal_path_internal(
-            self.with_common(|c| c.background_executor.clone()),
+            self.with_common(|c| c.foreground_executor.background_executor()),
             path,
             None,
             self.graphical_environment(),

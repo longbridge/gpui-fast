@@ -494,7 +494,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
-    use crate::{BackgroundExecutor, ForegroundExecutor};
+    use crate::ForegroundExecutor;
 
     #[test]
     fn is_idle_tracks_queued_work_but_ignores_undue_timers() {
@@ -507,11 +507,8 @@ mod tests {
         dispatcher.run_until_idle();
         assert!(dispatcher.is_idle());
 
-        let background = BackgroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
         let timer = background.timer(Duration::from_secs(60));
-        // The timer future's initial poll runs on a worker thread; wait for
-        // it so only the armed, not-yet-due timer remains.
-        dispatcher.run_until_idle();
         assert!(
             dispatcher.is_idle(),
             "a timer that is not due yet should not count as pending work"
@@ -525,8 +522,8 @@ mod tests {
     #[test]
     fn run_ready_main_tasks_does_not_wait_for_background_handoffs() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = BackgroundExecutor::new(dispatcher.clone());
         let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
 
         let (sender, receiver) = futures::channel::oneshot::channel();
         // The background task hands off only once the test releases it, so the
@@ -561,8 +558,8 @@ mod tests {
     #[test]
     fn run_until_idle_completes_background_to_main_handoffs() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = BackgroundExecutor::new(dispatcher.clone());
         let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
 
         let (sender, receiver) = futures::channel::oneshot::channel();
         // The background task hands off only once the foreground task is
@@ -710,7 +707,7 @@ mod tests {
     #[test]
     fn timers_fire_in_real_time() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = BackgroundExecutor::new(dispatcher);
+        let background = ForegroundExecutor::new(dispatcher).background_executor();
 
         let (fired, fired_receiver) = std::sync::mpsc::channel();
         let timer = background.timer(Duration::from_millis(10));
@@ -729,7 +726,7 @@ mod tests {
     #[test]
     fn cancel_pending_timers_wakes_waiters_without_waiting_for_deadline() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = BackgroundExecutor::new(dispatcher.clone());
+        let background = ForegroundExecutor::new(dispatcher.clone()).background_executor();
 
         let fired = Arc::new(AtomicBool::new(false));
         let timer = background.timer(Duration::from_secs(10));

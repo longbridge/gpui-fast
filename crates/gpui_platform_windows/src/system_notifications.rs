@@ -108,7 +108,6 @@ impl SystemNotificationState {
             };
             // The task ends once this state drops its command sender.
             self.background_executor
-                .scheduler_executor()
                 .dedicated()
                 .name("system-notifications")
                 .spawn(move |_| toasts.run(pending_commands))

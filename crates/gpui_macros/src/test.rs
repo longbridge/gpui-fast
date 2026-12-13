@@ -1,5 +1,5 @@
 use proc_macro::TokenStream;
-use proc_macro2::Ident;
+use proc_macro2::{Ident, TokenStream as Tokens};
 use quote::{format_ident, quote};
 use std::mem;
 use syn::{
@@ -116,6 +116,90 @@ pub(crate) fn test(args: TokenStream, function: TokenStream) -> TokenStream {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TestHarness {
+    setup: Tokens,
+    teardown: Tokens,
+    needs_executor: bool,
+}
+
+pub(crate) enum ContextKind {
+    App,
+    TestApp,
+}
+
+impl TestHarness {
+    pub(crate) fn context(&mut self, test_name: &Ident, ix: usize, kind: ContextKind) -> Tokens {
+        let cx = format_ident!("cx_{ix}");
+        self.setup.extend(quote! {
+            let mut #cx = ::gpui::TestAppContext::build(
+                dispatcher.clone(),
+                Some(stringify!(#test_name)),
+            );
+            let _entity_refcounts = #cx.app.borrow().ref_counts_drop_handle();
+        });
+        let argument = match kind {
+            ContextKind::App => {
+                let lock = format_ident!("cx_{ix}_lock");
+                self.setup
+                    .extend(quote!(let mut #lock = #cx.app.borrow_mut();));
+                self.teardown.extend(quote!(drop(#lock);));
+                quote!(&mut #lock)
+            }
+            ContextKind::TestApp => quote!(&mut #cx),
+        };
+        self.teardown.extend(quote! {
+            #cx.run_until_parked();
+            #cx.executor().forbid_parking();
+            #cx.quit();
+            #cx.run_until_parked();
+            drop(#cx);
+        });
+        argument
+    }
+
+    pub(crate) fn background_executor(&mut self) -> Tokens {
+        self.needs_executor = true;
+        quote!(foreground_executor.background_executor())
+    }
+
+    pub(crate) fn run(
+        self,
+        asyncness: Option<Token![async]>,
+        call: Tokens,
+        result: Option<Ident>,
+    ) -> Tokens {
+        let Self {
+            setup,
+            teardown,
+            needs_executor,
+        } = self;
+        let needs_executor = needs_executor || asyncness.is_some();
+        let executor = needs_executor.then(|| quote! {
+            let foreground_executor = ::gpui::ForegroundExecutor::new(std::sync::Arc::new(dispatcher.clone()));
+        });
+        let call = match asyncness {
+            Some(_) => quote!(foreground_executor.block_test(#call)),
+            None => call,
+        };
+        let binding = result.as_ref().map(|name| quote!(let #name =));
+        let drop_executor = needs_executor.then(|| quote!(drop(foreground_executor);));
+
+        // Keep every context's refcounts alive through the final drain: pending
+        // tasks can hold entity handles even after all runnable work has stopped.
+        quote! {
+            #executor
+            #setup
+            #binding #call;
+            #drop_executor
+            #teardown
+            dispatcher.drain_tasks();
+            drop(dispatcher);
+            #result
+        }
+    }
+}
+
 fn generate_test_function(
     args: Args,
     inner_fn: ItemFn,
@@ -129,176 +213,56 @@ fn generate_test_function(
     let on_failure_fn_name = &args.on_failure_fn_name;
     let seeds = quote!( #(#seeds),* );
 
-    let mut outer_fn: ItemFn = if inner_fn.sig.asyncness.is_some() {
-        // Pass to the test function the number of app contexts that it needs,
-        // based on its parameter list.
-        let mut cx_vars = proc_macro2::TokenStream::new();
-        let mut cx_teardowns = proc_macro2::TokenStream::new();
-        let mut inner_fn_args = proc_macro2::TokenStream::new();
-        for (ix, arg) in inner_fn.sig.inputs.iter().enumerate() {
-            if let FnArg::Typed(arg) = arg {
-                if let Type::Path(ty) = &*arg.ty {
-                    let last_segment = ty.path.segments.last();
-                    match last_segment.map(|s| s.ident.to_string()).as_deref() {
-                        Some("StdRng") => {
-                            inner_fn_args
-                                .extend(quote!(::rand::SeedableRng::seed_from_u64(_seed),));
-                            continue;
-                        }
-                        Some("BackgroundExecutor") => {
-                            inner_fn_args.extend(quote!(::gpui::BackgroundExecutor::new(
-                                std::sync::Arc::new(dispatcher.clone()),
-                            ),));
-                            continue;
-                        }
-                        _ => {}
-                    }
-                } else if let Type::Reference(ty) = &*arg.ty
-                    && let Type::Path(ty) = &*ty.elem
-                {
-                    let last_segment = ty.path.segments.last();
-                    if let Some("TestAppContext") =
-                        last_segment.map(|s| s.ident.to_string()).as_deref()
-                    {
-                        let cx_varname = format_ident!("cx_{}", ix);
-                        cx_vars.extend(quote!(
-                            let mut #cx_varname = ::gpui::TestAppContext::build(
-                                dispatcher.clone(),
-                                Some(stringify!(#outer_fn_name)),
-                            );
-                            let _entity_refcounts = #cx_varname.app.borrow().ref_counts_drop_handle();
-                        ));
-                        cx_teardowns.extend(quote!(
-                            #cx_varname.run_until_parked();
-                            #cx_varname.update(|cx| { cx.background_executor().forbid_parking(); cx.quit(); });
-                            #cx_varname.run_until_parked();
-                            drop(#cx_varname);
-                        ));
-                        inner_fn_args.extend(quote!(&mut #cx_varname,));
-                        continue;
-                    }
-                }
-            }
-
-            return Err(error_with_message("invalid function signature", arg));
-        }
-
-        parse_quote! {
-            #[test]
-            fn #outer_fn_name() {
-                #inner_fn
-
-                ::gpui::run_test(
-                    #num_iterations,
-                    &[#seeds],
-                    #max_retries,
-                    &mut |dispatcher, _seed| {
-                        let exec = std::sync::Arc::new(dispatcher.clone());
-                        #cx_vars
-                        ::gpui::ForegroundExecutor::new(exec.clone()).block_test(#inner_fn_name(#inner_fn_args));
-                        drop(exec);
-                        #cx_teardowns
-                        // Ideally we would only drop cancelled tasks, that way we could detect leaks due to task <-> entity
-                        // cycles as cancelled tasks will be dropped properly once the runnable gets run again
-                        //
-                        // async-task does not give us the power to do this just yet though
-                        dispatcher.drain_tasks();
-                        drop(dispatcher);
-                    },
-                    #on_failure_fn_name
-                );
-            }
-        }
-    } else {
-        // Pass to the test function the number of app contexts that it needs,
-        // based on its parameter list.
-        let mut cx_vars = proc_macro2::TokenStream::new();
-        let mut cx_teardowns = proc_macro2::TokenStream::new();
-        let mut inner_fn_args = proc_macro2::TokenStream::new();
-        for (ix, arg) in inner_fn.sig.inputs.iter().enumerate() {
-            if let FnArg::Typed(arg) = arg {
-                if let Type::Path(ty) = &*arg.ty {
-                    let last_segment = ty.path.segments.last();
-
-                    if let Some("StdRng") = last_segment.map(|s| s.ident.to_string()).as_deref() {
+    let asyncness = inner_fn.sig.asyncness;
+    let mut harness = TestHarness::default();
+    let mut inner_fn_args = Tokens::new();
+    for (ix, arg) in inner_fn.sig.inputs.iter().enumerate() {
+        if let FnArg::Typed(arg) = arg {
+            if let Type::Path(ty) = &*arg.ty {
+                let last_segment = ty.path.segments.last();
+                match last_segment.map(|s| s.ident.to_string()).as_deref() {
+                    Some("StdRng") => {
                         inner_fn_args.extend(quote!(::rand::SeedableRng::seed_from_u64(_seed),));
                         continue;
                     }
-                } else if let Type::Reference(ty) = &*arg.ty
-                    && let Type::Path(ty) = &*ty.elem
-                {
-                    let last_segment = ty.path.segments.last();
-                    match last_segment.map(|s| s.ident.to_string()).as_deref() {
-                        Some("App") => {
-                            let cx_varname = format_ident!("cx_{}", ix);
-                            let cx_varname_lock = format_ident!("cx_{}_lock", ix);
-                            cx_vars.extend(quote!(
-                                let mut #cx_varname = ::gpui::TestAppContext::build(
-                                   dispatcher.clone(),
-                                   Some(stringify!(#outer_fn_name))
-                                );
-                                let mut #cx_varname_lock = #cx_varname.app.borrow_mut();
-                                let _entity_refcounts = #cx_varname_lock.ref_counts_drop_handle();
-                            ));
-                            inner_fn_args.extend(quote!(&mut #cx_varname_lock,));
-                            cx_teardowns.extend(quote!(
-                                    drop(#cx_varname_lock);
-                                    #cx_varname.run_until_parked();
-                                    #cx_varname.update(|cx| { cx.background_executor().forbid_parking(); cx.quit(); });
-                                    #cx_varname.run_until_parked();
-                                    drop(#cx_varname);
-                                ));
-                            continue;
-                        }
-                        Some("TestAppContext") => {
-                            let cx_varname = format_ident!("cx_{}", ix);
-                            cx_vars.extend(quote!(
-                                let mut #cx_varname = ::gpui::TestAppContext::build(
-                                    dispatcher.clone(),
-                                    Some(stringify!(#outer_fn_name))
-                                );
-                                let _entity_refcounts = #cx_varname.app.borrow().ref_counts_drop_handle();
-                            ));
-                            cx_teardowns.extend(quote!(
-                                #cx_varname.run_until_parked();
-                                #cx_varname.update(|cx| { cx.background_executor().forbid_parking(); cx.quit(); });
-                                #cx_varname.run_until_parked();
-                                drop(#cx_varname);
-                            ));
-                            inner_fn_args.extend(quote!(&mut #cx_varname,));
-                            continue;
-                        }
-                        _ => {}
+                    Some("BackgroundExecutor") if asyncness.is_some() => {
+                        let executor = harness.background_executor();
+                        inner_fn_args.extend(quote!(#executor,));
+                        continue;
                     }
+                    _ => {}
                 }
+            } else if let Type::Reference(ty) = &*arg.ty
+                && let Type::Path(ty) = &*ty.elem
+            {
+                let last_segment = ty.path.segments.last();
+                let kind = match last_segment.map(|s| s.ident.to_string()).as_deref() {
+                    Some("App") if asyncness.is_none() => ContextKind::App,
+                    Some("TestAppContext") => ContextKind::TestApp,
+                    _ => return Err(error_with_message("invalid function signature", arg)),
+                };
+                let context = harness.context(&outer_fn_name, ix, kind);
+                inner_fn_args.extend(quote!(#context,));
+                continue;
             }
-
-            return Err(error_with_message("invalid function signature", arg));
         }
 
-        parse_quote! {
-            #[test]
-            fn #outer_fn_name() {
-                #inner_fn
+        return Err(error_with_message("invalid function signature", arg));
+    }
 
-                ::gpui::run_test(
-                    #num_iterations,
-                    &[#seeds],
-                    #max_retries,
-                    &mut |dispatcher, _seed| {
-                        #cx_vars
-                        #inner_fn_name(#inner_fn_args);
-                        #cx_teardowns
-                        // Ideally we would only drop cancelled tasks, that way we could detect leaks due to task <-> entity
-                        // cycles as cancelled tasks will be dropped properly once they runnable gets run again
-                        //
-                        // async-task does not give us the power to do this just yet though
-                        dispatcher.drain_tasks();
-                        drop(dispatcher);
-                    },
-                    #on_failure_fn_name,
-                );
-            }
+    let body = harness.run(asyncness, quote!(#inner_fn_name(#inner_fn_args)), None);
+    let mut outer_fn: ItemFn = parse_quote! {
+        #[test]
+        fn #outer_fn_name() {
+            #inner_fn
+
+            ::gpui::run_test(
+                #num_iterations,
+                &[#seeds],
+                #max_retries,
+                &mut |dispatcher, _seed| { #body },
+                #on_failure_fn_name,
+            );
         }
     };
     outer_fn.attrs.extend(inner_fn_attributes);

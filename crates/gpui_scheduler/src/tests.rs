@@ -20,6 +20,18 @@ use std::{
 };
 
 #[test]
+fn realtime_priority_bypasses_the_background_queue() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let task = scheduler
+        .background()
+        .spawn_with_priority(Priority::RealtimeAudio, async {
+            std::thread::current().id()
+        });
+    assert_eq!(scheduler.pending_task_counts(), (0, 0));
+    assert_ne!(block_on(task), std::thread::current().id());
+}
+
+#[test]
 fn test_foreground_executor_spawn() {
     let result = TestScheduler::once(async |scheduler| {
         let task = scheduler.foreground().spawn(async move { 42 });
@@ -246,6 +258,20 @@ fn test_foreground_ordering() {
     });
 
     assert!(traces.len() > 1, "Expected at least two traces");
+}
+
+#[test]
+fn zero_duration_timers_are_ready_without_scheduling() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    assert_eq!(
+        scheduler.background().timer(Duration::ZERO).now_or_never(),
+        Some(())
+    );
+    assert_eq!(
+        scheduler.foreground().timer(Duration::ZERO).now_or_never(),
+        Some(())
+    );
+    assert!(!scheduler.has_pending_tasks());
 }
 
 #[test]

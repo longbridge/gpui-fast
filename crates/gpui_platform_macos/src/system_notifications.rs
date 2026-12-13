@@ -17,8 +17,8 @@ use block2::RcBlock;
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use gpui::{
-    BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
-    SystemNotificationAction, SystemNotificationResponse, Task,
+    ForegroundExecutor, SharedString, SystemNotification, SystemNotificationAction,
+    SystemNotificationResponse, Task,
 };
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{Bool, ProtocolObject};
@@ -64,7 +64,6 @@ impl SystemNotificationState {
     pub(crate) fn send(
         &mut self,
         foreground_executor: &ForegroundExecutor,
-        background_executor: &BackgroundExecutor,
         command: NotificationCommand,
     ) -> Task<()> {
         self.initialize(foreground_executor);
@@ -76,7 +75,7 @@ impl SystemNotificationState {
             log::error!("system notification worker disconnected: {error}");
             return Task::ready(());
         }
-        background_executor.spawn(async move {
+        foreground_executor.background_executor().spawn(async move {
             if let Err(error) = completion.await {
                 log::error!(
                     "system notification worker stopped before completing a command: {error}"
@@ -124,7 +123,7 @@ impl SystemNotificationState {
             mpsc::unbounded::<(NotificationCommand, oneshot::Sender<()>)>();
         // The task ends once this state drops its command sender.
         executor
-            .scheduler_executor()
+            .background_executor()
             .dedicated()
             .name("system-notifications")
             .spawn(move |_| async move {
@@ -376,17 +375,14 @@ mod tests {
         let mut tasks = [
             state.send(
                 &cx.foreground_executor,
-                &cx.background_executor,
                 NotificationCommand::Show(notification.clone()),
             ),
             state.send(
                 &cx.foreground_executor,
-                &cx.background_executor,
                 NotificationCommand::Dismiss("thread".into()),
             ),
             state.send(
                 &cx.foreground_executor,
-                &cx.background_executor,
                 NotificationCommand::Show(notification.clone()),
             ),
         ];

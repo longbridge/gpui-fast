@@ -2,15 +2,15 @@ use crate::{ActivityGuard, App, PlatformDispatcher, PlatformScheduler};
 #[cfg(not(target_family = "wasm"))]
 use futures::channel::mpsc;
 use futures::prelude::*;
-use gpui_scheduler::Scheduler;
+use gpui_scheduler::{Scheduler, SystemTime};
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
-use std::{future::Future, marker::PhantomData, rc::Rc, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 #[cfg(not(target_family = "wasm"))]
-use std::{mem, pin::Pin};
+use std::{marker::PhantomData, mem, pin::Pin};
 
 pub use gpui_scheduler::{
-    DedicatedExecutor, FallibleTask, Instant, LocalExecutor as SchedulerLocalExecutor, Priority,
-    Task,
+    DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
+    LocalExecutor as SchedulerLocalExecutor, Priority, Task, Timer,
 };
 
 /// A pointer to the executor that is currently running,
@@ -29,7 +29,6 @@ pub struct ForegroundExecutor {
     dispatcher: Arc<dyn PlatformDispatcher>,
     #[cfg(feature = "profiler")]
     foreground_runnables: Option<crate::profiler::journal::ForegroundRunnableCounter>,
-    not_send: PhantomData<Rc<()>>,
 }
 
 /// A thread-safe handle for spawning `Send` futures on the main thread.
@@ -83,27 +82,18 @@ where
 }
 
 impl BackgroundExecutor {
-    /// Creates a new BackgroundExecutor from the given PlatformDispatcher.
+    #[doc(hidden)]
+    #[deprecated(note = "use ForegroundExecutor::background_executor() instead")]
     pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
-        #[cfg(any(test, feature = "test-support"))]
-        let scheduler: Arc<dyn Scheduler> = if let Some(test_dispatcher) = dispatcher.as_test() {
-            test_dispatcher.scheduler().clone()
-        } else {
-            Arc::new(PlatformScheduler::new(dispatcher.clone()))
-        };
-
-        #[cfg(not(any(test, feature = "test-support")))]
-        let scheduler: Arc<dyn Scheduler> = Arc::new(PlatformScheduler::new(dispatcher.clone()));
-
-        Self {
-            inner: gpui_scheduler::BackgroundExecutor::new(scheduler),
-            dispatcher,
-        }
+        ForegroundExecutor::new(dispatcher).background_executor()
     }
 
-    /// Returns the underlying gpui_scheduler::BackgroundExecutor.
-    ///
-    /// This is used by Ex to pass the executor to thread/worktree code.
+    /// Configures work on a dedicated thread, or a simulated session in tests.
+    pub fn dedicated(&self) -> DedicatedBuilder {
+        self.inner.dedicated()
+    }
+
+    /// Returns an owned executor for code that depends only on `gpui_scheduler`.
     pub fn scheduler_executor(&self) -> gpui_scheduler::BackgroundExecutor {
         self.inner.clone()
     }
@@ -121,7 +111,7 @@ impl BackgroundExecutor {
     where
         R: Send + 'static,
     {
-        self.spawn_with_priority(Priority::default(), future.boxed())
+        self.inner.spawn(future.boxed())
     }
 
     /// Enqueues the given future to be run to completion on a background thread with the given priority.
@@ -137,11 +127,7 @@ impl BackgroundExecutor {
     where
         R: Send + 'static,
     {
-        if priority == Priority::RealtimeAudio {
-            self.inner.spawn_realtime(future)
-        } else {
-            self.inner.spawn_with_priority(priority, future)
-        }
+        self.inner.spawn_with_priority(priority, future)
     }
 
     /// Runs background tasks that may borrow from their environment and waits for all of them to complete.
@@ -153,15 +139,7 @@ impl BackgroundExecutor {
     where
         F: FnOnce(&mut Scope<'scope>),
     {
-        let mut scope = Scope::new(self.clone(), Priority::default());
-        (scheduler)(&mut scope);
-        let spawned = mem::take(&mut scope.futures)
-            .into_iter()
-            .map(|f| self.spawn_with_priority(scope.priority, f))
-            .collect::<Vec<_>>();
-        for task in spawned {
-            task.await;
-        }
+        self.scoped_priority(Priority::default(), scheduler).await;
     }
 
     /// Runs prioritized background tasks that may borrow from their environment and waits for all
@@ -174,23 +152,25 @@ impl BackgroundExecutor {
     where
         F: FnOnce(&mut Scope<'scope>),
     {
-        let mut scope = Scope::new(self.clone(), priority);
+        let mut scope = Scope::new(self.clone());
         (scheduler)(&mut scope);
         let spawned = mem::take(&mut scope.futures)
             .into_iter()
-            .map(|f| self.spawn_with_priority(scope.priority, f))
+            .map(|f| self.spawn_with_priority(priority, f))
             .collect::<Vec<_>>();
         for task in spawned {
             task.await;
         }
     }
 
-    /// Get the current time.
-    ///
-    /// Calling this instead of `std::time::Instant::now` allows the use
-    /// of fake timers in tests.
+    /// Returns monotonic time, using the virtual clock in tests.
     pub fn now(&self) -> Instant {
-        self.inner.scheduler().clock().now()
+        self.inner.now()
+    }
+
+    /// Returns UTC wall-clock time, using the virtual clock in tests.
+    pub fn utc_now(&self) -> SystemTime {
+        self.inner.utc_now()
     }
 
     /// The scheduler's clock.
@@ -199,55 +179,49 @@ impl BackgroundExecutor {
         self.inner.scheduler().clock()
     }
 
-    /// Returns a task that will complete after the given duration.
-    /// Depending on other concurrent tasks the elapsed duration may be longer
-    /// than requested.
+    /// Starts a timer now. A zero duration is immediately ready.
     #[track_caller]
-    pub fn timer(&self, duration: Duration) -> Task<()> {
-        if duration.is_zero() {
-            return Task::ready(());
-        }
-        self.spawn(self.inner.scheduler().timer(duration))
+    pub fn timer(&self, duration: Duration) -> Timer {
+        self.inner.timer(duration)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[track_caller]
+    fn test_scheduler(&self) -> &gpui_scheduler::TestScheduler {
+        self.inner
+            .scheduler()
+            .as_test()
+            .expect("expected a test executor")
     }
 
     /// In tests, run an arbitrary number of tasks (determined by the SEED environment variable)
     #[cfg(any(test, feature = "test-support"))]
     pub fn simulate_random_delay(&self) -> impl Future<Output = ()> + use<> {
-        self.dispatcher.as_test().unwrap().simulate_random_delay()
+        self.test_scheduler().yield_random()
     }
 
-    /// In tests, move time forward. This does not run any tasks, but does make `timer`s ready.
+    /// In tests, advance virtual time and run tasks as timers expire.
     #[cfg(any(test, feature = "test-support"))]
     pub fn advance_clock(&self, duration: Duration) {
-        self.dispatcher.as_test().unwrap().advance_clock(duration)
+        self.test_scheduler().advance_clock(duration)
     }
 
     /// In tests, run one task.
     #[cfg(any(test, feature = "test-support"))]
     pub fn tick(&self) -> bool {
-        self.dispatcher.as_test().unwrap().scheduler().tick()
+        self.test_scheduler().tick()
     }
 
-    /// In tests, run tasks until the scheduler would park.
-    ///
-    /// Under the scheduler-backed test dispatcher, `tick()` will not advance the clock, so a pending
-    /// timer can keep `has_pending_tasks()` true even after all currently-runnable tasks have been
-    /// drained. To preserve the historical semantics that tests relied on (drain all work that can
-    /// make progress), we advance the clock to the next timer when no runnable tasks remain.
+    /// In tests, drain runnable tasks without advancing virtual time.
     #[cfg(any(test, feature = "test-support"))]
     pub fn run_until_parked(&self) {
-        let scheduler = self.dispatcher.as_test().unwrap().scheduler();
-        scheduler.run();
+        self.test_scheduler().run();
     }
 
     /// In tests, prevents `run_until_parked` from panicking if there are outstanding tasks.
     #[cfg(any(test, feature = "test-support"))]
     pub fn allow_parking(&self) {
-        self.dispatcher
-            .as_test()
-            .unwrap()
-            .scheduler()
-            .allow_parking();
+        self.test_scheduler().allow_parking();
 
         if std::env::var("GPUI_RUN_UNTIL_PARKED_LOG").ok().as_deref() == Some("1") {
             log::warn!("[gpui::executor] allow_parking: enabled");
@@ -257,27 +231,19 @@ impl BackgroundExecutor {
     /// Sets the range of ticks to run before timing out in block_on.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_block_on_ticks(&self, range: std::ops::RangeInclusive<usize>) {
-        self.dispatcher
-            .as_test()
-            .unwrap()
-            .scheduler()
-            .set_timeout_ticks(range);
+        self.test_scheduler().set_timeout_ticks(range);
     }
 
     /// Undoes the effect of [`Self::allow_parking`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn forbid_parking(&self) {
-        self.dispatcher
-            .as_test()
-            .unwrap()
-            .scheduler()
-            .forbid_parking();
+        self.test_scheduler().forbid_parking();
     }
 
     /// In tests, returns the rng used by the dispatcher.
     #[cfg(any(test, feature = "test-support"))]
     pub fn rng(&self) -> gpui_scheduler::SharedRng {
-        self.dispatcher.as_test().unwrap().scheduler().rng()
+        self.test_scheduler().rng()
     }
 
     /// How many CPUs are available to the dispatcher.
@@ -320,6 +286,19 @@ impl BackgroundExecutor {
 }
 
 impl ForegroundExecutor {
+    /// Returns the scheduler for this foreground session.
+    pub(crate) fn scheduler(&self) -> &Arc<dyn Scheduler> {
+        self.inner.scheduler()
+    }
+
+    /// Returns a background executor that shares this executor's scheduler and dispatcher.
+    pub fn background_executor(&self) -> BackgroundExecutor {
+        BackgroundExecutor {
+            inner: gpui_scheduler::BackgroundExecutor::new(self.scheduler().clone()),
+            dispatcher: self.dispatcher.clone(),
+        }
+    }
+
     /// Creates a thread-safe handle that submits `Send` futures to this foreground executor.
     pub fn to_send(&self) -> SendForegroundExecutor {
         SendForegroundExecutor {
@@ -330,52 +309,24 @@ impl ForegroundExecutor {
     /// Creates a new ForegroundExecutor from the given PlatformDispatcher.
     pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
         #[cfg(any(test, feature = "test-support"))]
-        let (scheduler, session_id): (Arc<dyn Scheduler>, _) =
-            if let Some(test_dispatcher) = dispatcher.as_test() {
-                (
-                    test_dispatcher.scheduler().clone(),
-                    test_dispatcher.session_id(),
-                )
-            } else {
-                let platform_scheduler = Arc::new(PlatformScheduler::new(dispatcher.clone()));
-                let inner = platform_scheduler.foreground_executor();
-                return Self {
-                    inner,
-                    dispatcher,
-                    #[cfg(feature = "profiler")]
-                    foreground_runnables: Some(platform_scheduler.foreground_runnable_counter()),
-                    not_send: PhantomData,
-                };
+        if let Some(test) = dispatcher.as_test() {
+            return Self {
+                inner: SchedulerLocalExecutor::for_session(
+                    test.scheduler().clone(),
+                    test.session_id(),
+                ),
+                dispatcher,
+                #[cfg(feature = "profiler")]
+                foreground_runnables: None,
             };
+        }
 
-        #[cfg(not(any(test, feature = "test-support")))]
         let platform_scheduler = Arc::new(PlatformScheduler::new(dispatcher.clone()));
-        #[cfg(not(any(test, feature = "test-support")))]
-        let inner = platform_scheduler.foreground_executor();
-        #[cfg(all(not(any(test, feature = "test-support")), feature = "profiler"))]
-        let foreground_runnables = Some(platform_scheduler.foreground_runnable_counter());
-
-        #[cfg(any(test, feature = "test-support"))]
-        let inner = {
-            let scheduler_for_dispatch = Arc::downgrade(&scheduler);
-            gpui_scheduler::LocalExecutor::new(session_id, scheduler, move |runnable| {
-                if let Some(scheduler) = scheduler_for_dispatch.upgrade() {
-                    scheduler.schedule_local(session_id, runnable);
-                }
-            })
-        };
-
-        #[cfg(all(any(test, feature = "test-support"), feature = "profiler"))]
-        // The deterministic test scheduler does not invoke GPUI's task profiler
-        // hooks, so an increment here would have no matching decrement.
-        let foreground_runnables = None;
-
         Self {
-            inner,
+            inner: platform_scheduler.foreground_executor(),
             dispatcher,
             #[cfg(feature = "profiler")]
-            foreground_runnables,
-            not_send: PhantomData,
+            foreground_runnables: Some(platform_scheduler.foreground_runnable_counter()),
         }
     }
 
@@ -448,7 +399,7 @@ impl ForegroundExecutor {
     pub fn block_test<R>(&self, future: impl Future<Output = R>) -> R {
         use std::cell::Cell;
 
-        let scheduler = self.inner.scheduler();
+        let scheduler = self.scheduler();
 
         let output = Cell::new(None);
         let future = async {
@@ -487,6 +438,7 @@ impl ForegroundExecutor {
     }
 
     #[doc(hidden)]
+    #[deprecated(note = "use background_executor().dedicated() for dedicated work")]
     pub fn scheduler_executor(&self) -> SchedulerLocalExecutor {
         self.inner.clone()
     }
@@ -496,7 +448,6 @@ impl ForegroundExecutor {
 #[cfg(not(target_family = "wasm"))]
 pub struct Scope<'a> {
     executor: BackgroundExecutor,
-    priority: Priority,
     futures: Vec<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
     tx: Option<mpsc::Sender<()>>,
     rx: mpsc::Receiver<()>,
@@ -505,11 +456,10 @@ pub struct Scope<'a> {
 
 #[cfg(not(target_family = "wasm"))]
 impl<'a> Scope<'a> {
-    fn new(executor: BackgroundExecutor, priority: Priority) -> Self {
+    fn new(executor: BackgroundExecutor) -> Self {
         let (tx, rx) = mpsc::channel(1);
         Self {
             executor,
-            priority,
             tx: Some(tx),
             rx,
             futures: Default::default(),
@@ -566,23 +516,122 @@ impl Drop for Scope<'_> {
 #[cfg(test)]
 mod test {
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::TestAppContext;
     use crate::{App, TestDispatcher, TestPlatform};
-    use std::cell::RefCell;
+    use std::{cell::RefCell, rc::Rc};
+
+    static_assertions::assert_not_impl_any!(ForegroundExecutor: Send, Sync);
+    static_assertions::assert_impl_all!(SendForegroundExecutor: Send, Sync);
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    async fn injected_background_executor_runs_on_the_test_scheduler(executor: BackgroundExecutor) {
+        assert!(executor.is_test());
+        assert_eq!(executor.spawn(async { 42 }).await, 42);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn retain_entity_in_pending_task(cx: &mut TestAppContext, executor: &BackgroundExecutor) {
+        use crate::AppContext;
+        let entity = cx.new(|_| ());
+        let timer = executor.timer(Duration::from_secs(60));
+        executor
+            .spawn(async move {
+                timer.await;
+                drop(entity);
+            })
+            .detach();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::property_test(config = proptest::test_runner::Config { cases: 1, ..Default::default() })]
+    fn sync_property_test_drains_tasks_before_checking_leaks(
+        cx: &mut TestAppContext,
+        other: &mut TestAppContext,
+        executor: BackgroundExecutor,
+    ) {
+        retain_entity_in_pending_task(cx, &executor);
+        retain_entity_in_pending_task(other, &executor);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::property_test(config = proptest::test_runner::Config { cases: 1, ..Default::default() })]
+    async fn async_property_test_drains_tasks_before_checking_leaks(
+        cx: &mut TestAppContext,
+        executor: BackgroundExecutor,
+    ) {
+        retain_entity_in_pending_task(cx, &executor);
+        assert_eq!(executor.spawn(async { 42 }).await, 42);
+    }
 
     /// Helper to create test infrastructure.
     /// Returns (dispatcher, background_executor, app).
     fn create_test_app() -> (TestDispatcher, BackgroundExecutor, Rc<crate::AppCell>) {
         let dispatcher = TestDispatcher::new(0);
-        let arc_dispatcher = Arc::new(dispatcher.clone());
-        let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
-
-        let platform = TestPlatform::new(background_executor.clone(), foreground_executor);
+        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let platform = TestPlatform::new(foreground_executor);
         let asset_source = Arc::new(());
         let http_client = http_client::FakeHttpClient::with_404_response();
 
         let app = App::new_app(platform, asset_source, http_client);
+        let background_executor = app.borrow().background_executor().clone();
         (dispatcher, background_executor, app)
+    }
+
+    #[test]
+    fn timer_completes_at_expiration_without_a_background_task() {
+        let dispatcher = Arc::new(TestDispatcher::new(0));
+        let scheduler = dispatcher.scheduler();
+        let executor = ForegroundExecutor::new(dispatcher.clone()).background_executor();
+        assert_eq!(executor.timer(Duration::ZERO).now_or_never(), Some(()));
+        assert!(!scheduler.has_pending_tasks());
+
+        let mut timer = executor.timer(Duration::from_secs(1));
+        assert_eq!(scheduler.pending_task_counts(), (0, 0));
+        assert!((&mut timer).now_or_never().is_none());
+        assert!(scheduler.advance_clock_to_next_timer());
+        assert!(scheduler.tick());
+        assert_eq!(timer.now_or_never(), Some(()));
+        assert!(!scheduler.has_pending_tasks());
+    }
+
+    #[test]
+    fn executor_reads_monotonic_and_utc_time_from_the_test_clock() {
+        let dispatcher = TestDispatcher::new(0);
+        let clock = dispatcher.scheduler().clock();
+        let executor = ForegroundExecutor::new(Arc::new(dispatcher)).background_executor();
+        let start = executor.now();
+        clock.set_utc_now(SystemTime::UNIX_EPOCH);
+        let elapsed = Duration::from_secs(10);
+        executor.advance_clock(elapsed);
+        assert_eq!(executor.now(), start + elapsed);
+        assert_eq!(executor.utc_now(), SystemTime::UNIX_EPOCH + elapsed);
+    }
+
+    #[test]
+    fn app_executors_use_the_test_scheduler_and_dispatcher_session() {
+        let (dispatcher, background, app) = create_test_app();
+        let app = app.borrow();
+        let foreground = app.foreground_executor();
+        assert!(Arc::ptr_eq(
+            background.dispatcher(),
+            foreground.dispatcher()
+        ));
+        let scheduler: Arc<dyn Scheduler> = dispatcher.scheduler().clone();
+        assert!(Arc::ptr_eq(background.inner.scheduler(), &scheduler));
+        assert!(Arc::ptr_eq(foreground.scheduler(), &scheduler));
+        assert_eq!(
+            foreground.inner.session_id(),
+            foreground.dispatcher().as_test().unwrap().session_id()
+        );
+
+        let task = background.dedicated().spawn(|local| async move {
+            assert!(local.is_test());
+            local.session_id()
+        });
+        background.run_until_parked();
+        assert_ne!(task.now_or_never().unwrap(), foreground.inner.session_id());
     }
 
     #[test]

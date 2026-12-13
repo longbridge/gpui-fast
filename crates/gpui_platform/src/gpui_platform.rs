@@ -10,7 +10,9 @@ use std::rc::Rc;
 
 /// Returns a background executor for the current platform.
 pub fn background_executor() -> gpui::BackgroundExecutor {
-    current_platform(true).background_executor()
+    current_platform(true)
+        .foreground_executor()
+        .background_executor()
 }
 
 pub fn application() -> gpui::Application {
