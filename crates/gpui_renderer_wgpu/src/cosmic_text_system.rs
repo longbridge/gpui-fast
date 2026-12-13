@@ -290,7 +290,12 @@ impl PlatformTextSystem for CosmicTextSystem {
             state.font_ids_by_family_cache[&key].as_ref()
         };
 
-        let ix = find_best_match(font, candidates, &state)?;
+        let candidates: SmallVec<[FontId; 4]> = candidates
+            .iter()
+            .copied()
+            .filter(|&font_id| state.can_be_primary(font_id))
+            .collect();
+        let ix = find_best_match(font, &candidates, &state)?;
         let font_id = candidates[ix];
 
         state.instance_for_weight(font_id, key, font.weight)
@@ -369,6 +374,22 @@ impl PlatformTextSystem for CosmicTextSystem {
 }
 
 impl CosmicTextSystemState {
+    /// Whether a face can be a primary font. The editor measures layout with the width of 'm'
+    /// and would panic without it. Faces without one, such as Arabic, Devanagari and emoji
+    /// fonts, still serve as fallback fonts.
+    fn can_be_primary(&self, font_id: FontId) -> bool {
+        // HACK: To let the storybook run and render Windows caption icons. We should actually do better font fallback.
+        let allowed_bad_font_names = [
+            "SegoeFluentIcons", // NOTE: Segoe fluent icons postscript name is inconsistent
+            "Segoe Fluent Icons",
+        ];
+        let LoadedFont { font, charmap, .. } = self.loaded_font(font_id);
+        charmap.and_then(|charmap| charmap.map(font, 'm')).is_some()
+            || self.font_system.db().face(font.id()).is_some_and(|face| {
+                allowed_bad_font_names.contains(&face.post_script_name.as_str())
+            })
+    }
+
     fn loaded_font(&self, font_id: FontId) -> &LoadedFont {
         &self.loaded_fonts[font_id.0]
     }
@@ -477,7 +498,7 @@ impl CosmicTextSystemState {
             .db()
             .faces()
             .filter(|face| face.families.iter().any(|family| *name == family.0))
-            .map(|face| (face.id, face.post_script_name.clone()))
+            .map(|face| face.id)
             .collect::<SmallVec<[_; 4]>>();
 
         // Load a variable face once per named instance weight, so that
@@ -485,17 +506,13 @@ impl CosmicTextSystemState {
         // default instance for every weight.
         let families = families
             .into_iter()
-            .flat_map(|(id, name)| {
-                self.weights_of(id)
-                    .into_iter()
-                    .map(move |w| (id, name.clone(), w))
-            })
+            .flat_map(|id| self.weights_of(id).into_iter().map(move |w| (id, w)))
             .collect::<SmallVec<[_; 4]>>();
 
         let cosmic_features = cosmic_font_features(features);
 
         let mut loaded_font_ids = SmallVec::new();
-        for (database_id, postscript_name, (weight, weight_axis)) in families {
+        for (database_id, (weight, weight_axis)) in families {
             let key = LoadedFontKey {
                 database_id,
                 font: loaded_font_key.clone(),
@@ -525,29 +542,6 @@ impl CosmicTextSystemState {
                 )
                 .context("Could not load font")?;
 
-            // HACK: To let the storybook run and render Windows caption icons. We should actually do better font fallback.
-            let allowed_bad_font_names = [
-                "SegoeFluentIcons", // NOTE: Segoe fluent icons postscript name is inconsistent
-                "Segoe Fluent Icons",
-            ];
-
-            // This only decides whether a face can be a primary font. The
-            // editor measures layout with the width of 'm' and would panic
-            // without it.
-            //
-            // Don't remove the face from the font database. Arabic, Devanagari
-            // and emoji fonts often have no Latin glyphs, and they are exactly
-            // what cosmic-text falls back to when the primary font lacks a
-            // glyph.
-            let charmap = charmap_of(self.font_system.db(), database_id);
-            if charmap
-                .and_then(|charmap| charmap.map(&font, 'm'))
-                .is_none()
-                && !allowed_bad_font_names.contains(&postscript_name.as_str())
-            {
-                continue;
-            };
-
             let font_id = FontId(self.loaded_fonts.len());
             loaded_font_ids.push(font_id);
             let coords = coords_of(&font, weight, weight_axis);
@@ -555,7 +549,7 @@ impl CosmicTextSystemState {
                 font,
                 features: cosmic_features.clone(),
                 face_info: font_face_info(self.font_system.db(), database_id),
-                charmap,
+                charmap: charmap_of(self.font_system.db(), database_id),
                 user_fallback_chain,
                 weight,
                 requested_weight: weight,

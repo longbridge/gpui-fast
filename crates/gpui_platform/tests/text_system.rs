@@ -36,6 +36,9 @@ const FALLBACK_BOLD: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFallb
 /// Maps printable ASCII and the Private Use Area to one glyph with only a format 13 `cmap`
 /// subtable. See `crates/gpui/test_fonts/make_test_format_13_font.py`.
 const FORMAT_13_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFormat13.ttf");
+/// Has a glyph for "x" but none for "m", and 1024 units per em. See
+/// `crates/gpui/test_fonts/make_test_without_m_font.py`.
+const WITHOUT_M_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWithoutM.ttf");
 
 /// Whether a text system applies an OpenType feature when the font doesn't mention it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1011,6 +1014,42 @@ fn fallback_fonts_with_a_format_13_cmap_shape_characters_the_font_lacks() -> Res
     assert_eq!(
         shaped_glyph_at(&*text_system, &layout, 1),
         expected_glyph(&*text_system, format_13_id, 'b'),
+        "the first fallback font covers the character"
+    );
+    Ok(())
+}
+
+/// Script and emoji fonts often lack Latin glyphs, which a primary font needs on some
+/// platforms. They still shape the characters they cover as fallback fonts.
+#[test]
+fn fallback_fonts_without_an_m_shape_characters_the_font_lacks() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(WITHOUT_M_FONT),
+    ])?;
+    let font_id = text_system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "GpuiTestWithoutM".into(),
+            "Lilex".into(),
+        ])),
+        ..font("GpuiTestColor")
+    })?;
+
+    let layout = text_system.layout_line("Ax", px(16.), &[FontRun { font_id, len: 2 }]);
+
+    let Some(FaceGlyph {
+        glyph_id,
+        units_per_em,
+        ..
+    }) = shaped_glyph_at(&*text_system, &layout, 1)
+    else {
+        panic!("no glyph shaped for x");
+    };
+    assert_eq!(
+        (glyph_id, units_per_em),
+        (GlyphId(2), 1024),
         "the first fallback font covers the character"
     );
     Ok(())
