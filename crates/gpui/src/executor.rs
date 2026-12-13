@@ -1,12 +1,8 @@
 use crate::{ActivityGuard, App, PlatformDispatcher, PlatformScheduler};
-#[cfg(not(target_family = "wasm"))]
-use futures::channel::mpsc;
-use futures::prelude::*;
+use futures::FutureExt as _;
 use gpui_scheduler::{Scheduler, SystemTime};
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
 use std::{future::Future, sync::Arc, time::Duration};
-#[cfg(not(target_family = "wasm"))]
-use std::{marker::PhantomData, mem, pin::Pin};
 
 pub use gpui_scheduler::{
     DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
@@ -154,39 +150,6 @@ impl BackgroundExecutor {
         R: Send + 'static,
     {
         self.inner.spawn_with_priority(priority, future)
-    }
-
-    /// Runs background tasks that may borrow from their environment and waits for all of them to complete.
-    ///
-    /// Dropping the returned future cancels its tasks and synchronously waits for their futures to
-    /// be destroyed before returning.
-    #[cfg(not(target_family = "wasm"))]
-    pub async fn scoped<'scope, F>(&self, scheduler: F)
-    where
-        F: FnOnce(&mut Scope<'scope>),
-    {
-        self.scoped_priority(Priority::default(), scheduler).await;
-    }
-
-    /// Runs prioritized background tasks that may borrow from their environment and waits for all
-    /// of them to complete.
-    ///
-    /// Dropping the returned future cancels its tasks and synchronously waits for their futures to
-    /// be destroyed before returning.
-    #[cfg(not(target_family = "wasm"))]
-    pub async fn scoped_priority<'scope, F>(&self, priority: Priority, scheduler: F)
-    where
-        F: FnOnce(&mut Scope<'scope>),
-    {
-        let mut scope = Scope::new(self.clone());
-        (scheduler)(&mut scope);
-        let spawned = mem::take(&mut scope.futures)
-            .into_iter()
-            .map(|f| self.spawn_with_priority(priority, f))
-            .collect::<Vec<_>>();
-        for task in spawned {
-            task.await;
-        }
     }
 
     /// Returns monotonic time, using the virtual clock in tests.
@@ -485,75 +448,6 @@ impl ForegroundExecutor {
     #[doc(hidden)]
     pub fn scheduler_executor(&self) -> SchedulerLocalExecutor {
         self.into()
-    }
-}
-
-/// Scope manages a set of tasks that are enqueued and waited on together. See [`BackgroundExecutor::scoped`].
-#[cfg(not(target_family = "wasm"))]
-pub struct Scope<'a> {
-    executor: BackgroundExecutor,
-    futures: Vec<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
-    tx: Option<mpsc::Sender<()>>,
-    rx: mpsc::Receiver<()>,
-    lifetime: PhantomData<&'a ()>,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl<'a> Scope<'a> {
-    fn new(executor: BackgroundExecutor) -> Self {
-        let (tx, rx) = mpsc::channel(1);
-        Self {
-            executor,
-            tx: Some(tx),
-            rx,
-            futures: Default::default(),
-            lifetime: PhantomData,
-        }
-    }
-
-    /// How many CPUs are available to the dispatcher.
-    pub fn num_cpus(&self) -> usize {
-        self.executor.num_cpus()
-    }
-
-    /// Spawn a future into this scope.
-    #[track_caller]
-    pub fn spawn<F>(&mut self, f: F)
-    where
-        F: Future<Output = ()> + Send + 'a,
-    {
-        let tx = self.tx.clone().unwrap();
-
-        // SAFETY: The 'a lifetime is guaranteed to outlive any of these futures because
-        // dropping this `Scope` blocks until all of the futures have resolved.
-        let f = unsafe {
-            mem::transmute::<
-                Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
-                Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-            >(Box::pin(async move {
-                f.await;
-                drop(tx);
-            }))
-        };
-        self.futures.push(f);
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Drop for Scope<'_> {
-    fn drop(&mut self) {
-        self.tx.take().unwrap();
-
-        // Wait until the channel is closed, which means that all of the spawned
-        // futures have resolved.
-        let future = async {
-            self.rx.next().await;
-        };
-        let mut future = std::pin::pin!(future);
-        self.executor
-            .inner
-            .scheduler()
-            .block(None, future.as_mut(), None);
     }
 }
 
