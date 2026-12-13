@@ -835,7 +835,10 @@ impl From<image::ImageError> for ImageCacheError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{IntoElement, ParentElement as _, TestAppContext, canvas, div, point, px, size};
+    use crate::{
+        AppContext as _, Context, IntoElement, ParentElement as _, Render, TestAppContext, canvas,
+        div, point, px, size,
+    };
     use image::{Frame, ImageBuffer, Rgba};
     use smallvec::SmallVec;
 
@@ -993,6 +996,59 @@ mod tests {
             )
         });
         assert_eq!(corner_radius, Some(expected_corner_radius));
+    }
+
+    #[gpui::test]
+    fn rounded_image_radii_fit_snapped_bounds(cx: &mut TestAppContext) {
+        struct RoundedImages {
+            wide: Arc<RenderImage>,
+            tall: Arc<RenderImage>,
+        }
+
+        impl Render for RoundedImages {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let sides = [17., 18., 19., 21., 23., 25., 29., 31.];
+                div().size_full().children(
+                    [self.wide.clone(), self.tall.clone()]
+                        .into_iter()
+                        .enumerate()
+                        .flat_map(|(row, image)| {
+                            sides.into_iter().enumerate().map(move |(column, side)| {
+                                img(ImageSource::Render(image.clone()))
+                                    .absolute()
+                                    .left(px(column as f32 * 40.))
+                                    .top(px(row as f32 * 40.))
+                                    .size(px(side))
+                                    .rounded_full()
+                            })
+                        }),
+                )
+            }
+        }
+
+        let window = cx.add_window(|_, _| RoundedImages {
+            wide: test_image_with_size(16, 11),
+            tall: test_image_with_size(11, 16),
+        });
+        for scale_factor in [1., 1.25, 1.5, 1.75, 2., 2.5, 3.] {
+            cx.simulate_window_scale_factor_change(window.into(), scale_factor);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                assert_eq!(sprites.len(), 16);
+                for sprite in sprites {
+                    assert_eq!(
+                        sprite.corner_radii,
+                        sprite
+                            .corner_radii
+                            .clamp_radii_for_quad_size(sprite.bounds.size),
+                        "scale={scale_factor}, bounds={:?}",
+                        sprite.bounds,
+                    );
+                }
+            })
+            .unwrap();
+        }
     }
 
     #[gpui::test]
