@@ -670,6 +670,7 @@ struct MonochromeSpriteFragmentInput {
   float2 tile_position;
   float4 color [[flat]];
   float4 clip_distance;
+  float4 tile_texel_centers [[flat]];
 };
 
 vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
@@ -691,7 +692,8 @@ vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
       device_position,
       tile_position,
       color,
-      {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
+      {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w},
+      tile_texel_centers(sprite.tile, atlas_size)};
 }
 
 fragment float4 monochrome_sprite_fragment(
@@ -704,8 +706,10 @@ fragment float4 monochrome_sprite_fragment(
 
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
-  float4 sample =
-      atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+  // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
+  float2 tile_position = clamp(input.tile_position, input.tile_texel_centers.xy,
+                               input.tile_texel_centers.zw);
+  float4 sample = atlas_texture.sample(atlas_texture_sampler, tile_position);
   float4 color = input.color;
   color.a *= sample.a;
   return color;

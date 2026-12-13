@@ -8,9 +8,9 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result};
 use gpui::{
     AtlasKey, AtlasTile, BorderStyle, Bounds, ColorSpace, ContentMask, Corners, DevicePixels,
-    Edges, Hsla, ImageId, PlatformAtlas, PlatformHeadlessRenderer, Point, PolychromeSprite, Quad,
-    RenderImageParams, RenderSvgParams, ScaledPixels, Scene, SharedString, Size, linear_color_stop,
-    linear_gradient,
+    Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas, PlatformHeadlessRenderer, Point,
+    PolychromeSprite, Quad, RenderImageParams, RenderSvgParams, ScaledPixels, Scene, SharedString,
+    Size, TransformationMatrix, linear_color_stop, linear_gradient,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
@@ -192,6 +192,46 @@ fn images_sample_only_inside_their_tile() -> Result<()> {
     for along in [0, 32, 63] {
         for (x, y) in [(along, 0), (along, 63), (0, along), (63, along)] {
             assert_pixel(&image, x, y, RED);
+        }
+    }
+    Ok(())
+}
+
+/// A monochrome sprite, such as an SVG icon, drawn bigger than its tile shows only its own
+/// coverage up to its edges, where filtering could otherwise blend in the coverage of the
+/// sprite next to it in the atlas.
+#[test]
+fn monochrome_sprites_sample_only_inside_their_tile() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let blank = insert_svg(&*atlas, "blank", device_size(2, 2), &[0; 4])?;
+    let solid = insert_svg(&*atlas, "solid", device_size(2, 2), &[255; 4])?;
+    assert_eq!(blank.texture_id, solid.texture_id);
+
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 128., 64., gpui::black()));
+    for (tile, x) in [(blank, 0.), (solid, 64.)] {
+        let bounds = Bounds {
+            origin: Point::new(ScaledPixels(x), ScaledPixels(0.)),
+            size: Size::new(ScaledPixels(64.), ScaledPixels(64.)),
+        };
+        scene.insert_primitive(MonochromeSprite {
+            order: 1,
+            animation: Default::default(),
+            tile,
+            bounds,
+            content_mask: ContentMask { bounds },
+            color: gpui::red(),
+            transformation: TransformationMatrix::unit(),
+        });
+    }
+    scene.finish();
+
+    let image = renderer.render_scene_to_image(&scene, device_size(128, 64))?;
+    for along in [0, 32, 63] {
+        for (x, y) in [(along, 0), (along, 63), (0, along), (63, along)] {
+            assert_pixel(&image, x, y, BLACK);
+            assert_pixel(&image, x + 64, y, RED);
         }
     }
     Ok(())
@@ -389,6 +429,22 @@ fn insert_image(
             Ok(Some((size, Cow::Borrowed(bytes))))
         })?
         .context("the image wasn't added to the atlas")
+}
+
+/// Adds a monochrome tile of one coverage byte per pixel, as an SVG icon would be.
+fn insert_svg(
+    atlas: &dyn PlatformAtlas,
+    path: &'static str,
+    size: Size<DevicePixels>,
+    coverage: &[u8],
+) -> Result<AtlasTile> {
+    let key = AtlasKey::Svg(RenderSvgParams {
+        path: SharedString::from(path),
+        size,
+    });
+    atlas
+        .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(coverage)))))?
+        .context("the SVG wasn't added to the atlas")
 }
 
 fn insert_blank_image(
