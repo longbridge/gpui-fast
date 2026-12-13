@@ -37,9 +37,9 @@ pub(crate) struct AddedFace {
 }
 
 impl AddedFace {
-    pub(crate) fn new(descriptor: CTFontDescriptor, font: &CTFont) -> Self {
+    pub(crate) fn new(descriptor: CTFontDescriptor, family: String, font: &CTFont) -> Self {
         Self {
-            family: font.family_name(),
+            family,
             weight: normalized_weight(font),
             italic: font.symbolic_traits() & kCTFontItalicTrait != 0,
             descriptor,
