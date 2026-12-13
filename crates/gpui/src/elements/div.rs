@@ -41,7 +41,7 @@ use std::{
     time::Duration,
 };
 
-use super::ImageCacheProvider;
+use super::{ImageCacheProvider, uniform_list::UniformChildBounds};
 
 #[cfg(feature = "stacker")]
 type StackSafe<T> = stacksafe::StackSafe<T>;
@@ -2102,16 +2102,19 @@ impl Element for Div {
             *handle.last_origin.borrow_mut() = bounds.origin - window.element_offset();
         }
         let content_size = if request_layout.child_layout_ids.is_empty() {
+            if let Some(handle) = &self.interactivity.tracked_scroll_handle {
+                handle.0.borrow_mut().child_bounds = ChildBounds::default();
+            }
             bounds.size
         } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
-            let mut state = scroll_handle.0.borrow_mut();
-            state.child_bounds = Vec::with_capacity(request_layout.child_layout_ids.len());
+            let mut children = Vec::with_capacity(request_layout.child_layout_ids.len());
             for child_layout_id in &request_layout.child_layout_ids {
                 let child_bounds = window.layout_bounds(*child_layout_id);
                 child_min = child_min.min(&child_bounds.origin);
                 child_max = child_max.max(&child_bounds.bottom_right());
-                state.child_bounds.push(child_bounds);
+                children.push(child_bounds);
             }
+            scroll_handle.0.borrow_mut().child_bounds = ChildBounds::Explicit(children);
             (child_max - child_min).into()
         } else {
             for child_layout_id in &request_layout.child_layout_ids {
@@ -4386,10 +4389,101 @@ struct ScrollHandleState {
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
     max_offset: Point<Pixels>,
-    child_bounds: Vec<Bounds<Pixels>>,
+    child_bounds: ChildBounds,
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
+}
+
+#[derive(Debug)]
+enum ChildBounds {
+    Explicit(Vec<Bounds<Pixels>>),
+    Uniform(UniformChildBounds),
+}
+
+impl Default for ChildBounds {
+    fn default() -> Self {
+        Self::Explicit(Vec::new())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ViewportEdge {
+    Top,
+    Bottom,
+}
+
+impl ViewportEdge {
+    fn position(self, bounds: &Bounds<Pixels>) -> Pixels {
+        match self {
+            Self::Top => bounds.top(),
+            Self::Bottom => bounds.bottom(),
+        }
+    }
+}
+
+impl ChildBounds {
+    fn len(&self) -> usize {
+        match self {
+            Self::Explicit(children) => children.len(),
+            Self::Uniform(children) => children.count,
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<Bounds<Pixels>> {
+        match self {
+            Self::Explicit(children) => children.get(index).copied(),
+            Self::Uniform(children) => {
+                if index >= children.count {
+                    return None;
+                }
+                let mut bounds = children.first;
+                bounds.origin.y += bounds.size.height * children.flip_index(index);
+                Some(bounds)
+            }
+        }
+    }
+}
+
+impl ScrollHandleState {
+    fn logical_position(&self, edge: ViewportEdge) -> (usize, Pixels) {
+        let viewport = edge.position(&self.bounds);
+        let offset = self.offset.borrow().y;
+        match &self.child_bounds {
+            ChildBounds::Explicit(children) => {
+                let position = viewport - offset;
+                let index = match children.binary_search_by(|bounds| {
+                    if position < bounds.top() {
+                        Ordering::Greater
+                    } else if position > bounds.bottom() {
+                        Ordering::Less
+                    } else {
+                        Ordering::Equal
+                    }
+                }) {
+                    Ok(ix) => ix,
+                    Err(ix) => ix.min(children.len().saturating_sub(1)),
+                };
+                let distance = children.get(index).map_or(Pixels::ZERO, |child| {
+                    edge.position(child) + offset - viewport
+                });
+                (index, distance)
+            }
+            ChildBounds::Uniform(children) => {
+                let rows = children.visible_rows(offset);
+                if rows.is_empty() {
+                    return (0, Pixels::ZERO);
+                }
+                let (row, boundary) = match edge {
+                    ViewportEdge::Top => (rows.start, rows.start),
+                    ViewportEdge::Bottom => (rows.end - 1, rows.end),
+                };
+                let y = boundary as f64 * children.first.size.height.to_f64() + offset.to_f64();
+                let distance = children.first.top() - viewport + Pixels::from(y);
+                (children.flip_index(row), distance)
+            }
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -4418,6 +4512,10 @@ impl Default for ScrollHandle {
 }
 
 impl ScrollHandle {
+    pub(super) fn set_uniform_children(&self, children: UniformChildBounds) {
+        self.0.borrow_mut().child_bounds = ChildBounds::Uniform(children);
+    }
+
     /// Construct a new scroll handle.
     pub fn new() -> Self {
         Self(Rc::default())
@@ -4435,40 +4533,12 @@ impl ScrollHandle {
 
     /// Get the top child that's scrolled into view.
     pub fn top_item(&self) -> usize {
-        let state = self.0.borrow();
-        let top = state.bounds.top() - state.offset.borrow().y;
-
-        match state.child_bounds.binary_search_by(|bounds| {
-            if top < bounds.top() {
-                Ordering::Greater
-            } else if top > bounds.bottom() {
-                Ordering::Less
-            } else {
-                Ordering::Equal
-            }
-        }) {
-            Ok(ix) => ix,
-            Err(ix) => ix.min(state.child_bounds.len().saturating_sub(1)),
-        }
+        self.logical_scroll_top().0
     }
 
     /// Get the bottom child that's scrolled into view.
     pub fn bottom_item(&self) -> usize {
-        let state = self.0.borrow();
-        let bottom = state.bounds.bottom() - state.offset.borrow().y;
-
-        match state.child_bounds.binary_search_by(|bounds| {
-            if bottom < bounds.top() {
-                Ordering::Greater
-            } else if bottom > bounds.bottom() {
-                Ordering::Less
-            } else {
-                Ordering::Equal
-            }
-        }) {
-            Ok(ix) => ix,
-            Err(ix) => ix.min(state.child_bounds.len().saturating_sub(1)),
-        }
+        self.logical_scroll_bottom().0
     }
 
     /// Return the bounds into which this child is painted
@@ -4478,7 +4548,7 @@ impl ScrollHandle {
 
     /// Get the bounds for a specific child.
     pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
-        self.0.borrow().child_bounds.get(ix).cloned()
+        self.0.borrow().child_bounds.get(ix)
     }
 
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
@@ -4567,32 +4637,12 @@ impl ScrollHandle {
 
     /// Get the logical scroll top, based on a child index and a pixel offset.
     pub fn logical_scroll_top(&self) -> (usize, Pixels) {
-        let ix = self.top_item();
-        let state = self.0.borrow();
-
-        if let Some(child_bounds) = state.child_bounds.get(ix) {
-            (
-                ix,
-                child_bounds.top() + state.offset.borrow().y - state.bounds.top(),
-            )
-        } else {
-            (ix, px(0.))
-        }
+        self.0.borrow().logical_position(ViewportEdge::Top)
     }
 
     /// Get the logical scroll bottom, based on a child index and a pixel offset.
     pub fn logical_scroll_bottom(&self) -> (usize, Pixels) {
-        let ix = self.bottom_item();
-        let state = self.0.borrow();
-
-        if let Some(child_bounds) = state.child_bounds.get(ix) {
-            (
-                ix,
-                child_bounds.bottom() + state.offset.borrow().y - state.bounds.bottom(),
-            )
-        } else {
-            (ix, px(0.))
-        }
+        self.0.borrow().logical_position(ViewportEdge::Bottom)
     }
 
     /// Get the count of children for scrollable item.
@@ -5053,12 +5103,33 @@ mod tests {
     }
 
     #[test]
+    fn scroll_handle_resolves_variable_height_children() {
+        let handle = ScrollHandle::new();
+        {
+            let mut state = handle.0.borrow_mut();
+            state.bounds = Bounds::new(point(px(0.), px(10.)), size(px(80.), px(40.)));
+            state.child_bounds = ChildBounds::Explicit(vec![
+                Bounds::new(point(px(0.), px(10.)), size(px(80.), px(10.))),
+                Bounds::new(point(px(0.), px(20.)), size(px(80.), px(30.))),
+                Bounds::new(point(px(0.), px(50.)), size(px(80.), px(20.))),
+            ]);
+        }
+        handle.set_offset(point(px(0.), px(-15.)));
+        assert_eq!(handle.logical_scroll_top(), (1, px(-5.)));
+        assert_eq!(handle.logical_scroll_bottom(), (2, px(5.)));
+        assert_eq!(handle.children_count(), 3);
+    }
+
+    #[test]
     fn scroll_handle_aligns_wide_children_to_left_edge() {
         let handle = ScrollHandle::new();
         {
             let mut state = handle.0.borrow_mut();
             state.bounds = Bounds::new(point(px(0.), px(0.)), size(px(80.), px(20.)));
-            state.child_bounds = vec![Bounds::new(point(px(25.), px(0.)), size(px(200.), px(20.)))];
+            state.child_bounds = ChildBounds::Explicit(vec![Bounds::new(
+                point(px(25.), px(0.)),
+                size(px(200.), px(20.)),
+            )]);
             state.overflow.x = Overflow::Scroll;
             state.active_item = Some(ScrollActiveItem {
                 index: 0,
@@ -5077,7 +5148,10 @@ mod tests {
         {
             let mut state = handle.0.borrow_mut();
             state.bounds = Bounds::new(point(px(0.), px(0.)), size(px(20.), px(80.)));
-            state.child_bounds = vec![Bounds::new(point(px(0.), px(25.)), size(px(20.), px(200.)))];
+            state.child_bounds = ChildBounds::Explicit(vec![Bounds::new(
+                point(px(0.), px(25.)),
+                size(px(20.), px(200.)),
+            )]);
             state.overflow.y = Overflow::Scroll;
             state.active_item = Some(ScrollActiveItem {
                 index: 0,
