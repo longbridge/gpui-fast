@@ -1,10 +1,13 @@
 //! Conversion from UIKit events to GPUI input events.
 
+use std::time::Duration;
+
 use gpui::{
-    BackGestureEvent, BackGesturePhase, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent,
-    ScrollSource, TouchId, TouchPhase, px,
+    BackGestureEvent, BackGesturePhase, Instant, Modifiers, Pixels, Point, ScrollDelta,
+    ScrollEvent, ScrollSource, TouchId, TouchPhase, px,
 };
 use objc2_core_foundation::CGPoint;
+use objc2_foundation::NSProcessInfo;
 use objc2_ui_kit::{
     UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
     UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UIView,
@@ -117,6 +120,17 @@ fn modifiers(flags: UIKeyModifierFlags) -> Modifiers {
         platform: flags.contains(UIKeyModifierFlags::Command),
         function: false,
     }
+}
+
+/// When UIKit sampled `touch`, as an [`Instant`].
+///
+/// `UITouch.timestamp` counts from system boot, as
+/// `NSProcessInfo.systemUptime` does, so their difference is the sample's
+/// age, which is taken off [`Instant::now`].
+pub fn touch_sampled_at(touch: &UITouch) -> Option<Instant> {
+    let age = NSProcessInfo::processInfo().systemUptime() - touch.timestamp();
+    let age = Duration::try_from_secs_f64(age.max(0.)).ok()?;
+    Instant::now().checked_sub(age)
 }
 
 pub fn touch_force(touch: &UITouch) -> Option<f32> {

@@ -1,6 +1,6 @@
 use crate::{
-    BackGestureEvent, Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent,
-    Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
+    BackGestureEvent, Bounds, Capslock, Context, Empty, Instant, IntoElement, Keystroke,
+    LongPressEvent, Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
@@ -134,6 +134,22 @@ pub struct TouchEvent {
     pub predicted_position: Option<Point<Pixels>>,
     /// Normalized touch force in `0.0..=1.0`, if the hardware reports it.
     pub force: Option<f32>,
+    /// When the hardware sampled this contact, if the platform reports it;
+    /// `None` means the moment the event is dispatched.
+    ///
+    /// Release velocity is estimated from these times. A platform that
+    /// drains its input queue between frames hands over the samples that
+    /// queued during a slow frame all at once: stamped on arrival, samples
+    /// taken a frame apart look simultaneous, and a release flings much
+    /// faster than the finger moved.
+    ///
+    /// A platform whose clock is not [`Instant::now`] converts by age: the
+    /// sample's age on the platform clock, taken off [`Instant::now`]. A
+    /// timestamp later than dispatch time is treated as dispatch time, and
+    /// one earlier than the touch's previous sample as that sample's time.
+    /// Set it on every event of a touch or on none: dispatch times and
+    /// sample times do not mix.
+    pub timestamp: Option<Instant>,
 }
 
 impl Sealed for TouchEvent {}

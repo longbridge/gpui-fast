@@ -2,7 +2,6 @@ use crate::{ActivityGuard, App, PlatformDispatcher, PlatformScheduler};
 #[cfg(not(target_family = "wasm"))]
 use futures::channel::mpsc;
 use futures::prelude::*;
-use gpui_scheduler::Instant;
 use gpui_scheduler::Scheduler;
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
 use std::{future::Future, marker::PhantomData, rc::Rc, sync::Arc, time::Duration};
@@ -10,7 +9,8 @@ use std::{future::Future, marker::PhantomData, rc::Rc, sync::Arc, time::Duration
 use std::{mem, pin::Pin};
 
 pub use gpui_scheduler::{
-    DedicatedExecutor, FallibleTask, LocalExecutor as SchedulerLocalExecutor, Priority, Task,
+    DedicatedExecutor, FallibleTask, Instant, LocalExecutor as SchedulerLocalExecutor, Priority,
+    Task,
 };
 
 /// A pointer to the executor that is currently running,

@@ -1,12 +1,12 @@
 use gpui_util::collections::FxHashMap;
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
-    Image, ImageFormat, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent, TouchId,
-    TouchPhase, point, px,
+    Image, ImageFormat, Instant, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent,
+    ScrollSource, TouchEvent, TouchId, TouchPhase, point, px,
 };
 use wasm_bindgen::prelude::*;
 
@@ -275,6 +275,7 @@ impl WebWindowInner {
                     position,
                     predicted_position: None,
                     force: None,
+                    timestamp: event_sampled_at(&event),
                 }));
                 // Keyboard and IME focus intentionally do not change here:
                 // whether this touch is a tap or a pan is only known at
@@ -348,6 +349,7 @@ impl WebWindowInner {
                     position,
                     predicted_position: None,
                     force: None,
+                    timestamp: event_sampled_at(&event),
                 }));
 
                 // A keyboard opening or closing mid-gesture reflows the
@@ -464,6 +466,7 @@ impl WebWindowInner {
                     position: pointer_position_in_element(&event),
                     predicted_position: None,
                     force: None,
+                    timestamp: event_sampled_at(&event),
                 }));
             } else {
                 this.pressed_button.set(None);
@@ -598,6 +601,7 @@ impl WebWindowInner {
                     position,
                     predicted_position: predicted_pointer_position(&event, position),
                     force: None,
+                    timestamp: event_sampled_at(&event),
                 }));
                 return;
             }
@@ -1474,6 +1478,18 @@ fn predicted_pointer_position(
         position.x + px((predicted.client_x() - event.client_x()) as f32 * scale),
         position.y + px((predicted.client_y() - event.client_y()) as f32 * scale),
     ))
+}
+
+/// When the browser sampled `event`, as an [`Instant`].
+///
+/// An event's `timeStamp` and `performance.now()` count from the same time
+/// origin, so their difference is the sample's age, which is taken off
+/// [`Instant::now`].
+fn event_sampled_at(event: &web_sys::Event) -> Option<Instant> {
+    let performance = web_sys::window()?.performance()?;
+    let age_ms = (performance.now() - event.time_stamp()).max(0.);
+    let age = Duration::try_from_secs_f64(age_ms / 1000.).ok()?;
+    Instant::now().checked_sub(age)
 }
 
 fn mouse_position_in_element(event: &web_sys::MouseEvent) -> Point<Pixels> {
