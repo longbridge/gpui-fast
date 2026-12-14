@@ -256,7 +256,7 @@ pub struct WgpuRenderer {
     #[allow(dead_code)]
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
-    surface_config: wgpu::SurfaceConfiguration,
+    pub(crate) surface_config: wgpu::SurfaceConfiguration,
     pub(crate) atlas: Arc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
@@ -330,17 +330,6 @@ impl SurfaceFormats {
             vec![self.view]
         }
     }
-}
-
-/// Returns `preferred` when the surface supports it, else `Fifo`, which every
-/// surface supports.
-fn supported_present_mode(
-    preferred: Option<wgpu::PresentMode>,
-    supported: &[wgpu::PresentMode],
-) -> wgpu::PresentMode {
-    preferred
-        .filter(|mode| supported.contains(mode))
-        .unwrap_or(wgpu::PresentMode::Fifo)
 }
 
 impl WgpuRenderer {
@@ -542,10 +531,10 @@ impl WgpuRenderer {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
             height: clamped_height.max(1),
-            present_mode: supported_present_mode(
-                config.preferred_present_mode,
-                &surface_caps.present_modes,
-            ),
+            present_mode: config
+                .preferred_present_mode
+                .filter(|mode| surface_caps.present_modes.contains(mode))
+                .unwrap_or(wgpu::PresentMode::Fifo),
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: formats.view_formats(),
@@ -2205,23 +2194,6 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
         instance: &wgpu::Instance,
     ) -> anyhow::Result<()> {
-        self.replace_surface_checked(window, config, instance, None)
-    }
-
-    /// Like [`Self::replace_surface`], but when `adapter` is given the
-    /// preferred present mode is checked against the new surface's
-    /// capabilities, falling back to `Fifo` as [`Self::new`] does. A reused
-    /// renderer otherwise asks a new surface for a mode it may not support
-    /// (e.g. `Mailbox` on a Wayland popup that only offers `Fifo`), and the
-    /// next frame panics with "Surface is not configured for presentation".
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn replace_surface_checked<W: HasWindowHandle>(
-        &mut self,
-        window: &W,
-        config: WgpuSurfaceConfig,
-        instance: &wgpu::Instance,
-        adapter: Option<&wgpu::Adapter>,
-    ) -> anyhow::Result<()> {
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
@@ -2241,18 +2213,10 @@ impl WgpuRenderer {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
-        match adapter {
-            Some(adapter) => {
-                let supported = surface.get_capabilities(adapter).present_modes;
-                self.surface_config.present_mode =
-                    supported_present_mode(config.preferred_present_mode, &supported);
-            }
-            None => {
-                if let Some(mode) = config.preferred_present_mode {
-                    self.surface_config.present_mode = mode;
-                }
-            }
+        if let Some(mode) = config.preferred_present_mode {
+            self.surface_config.present_mode = mode;
         }
+        crate::fast::composition::clamp_present_mode(self, &surface);
 
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready {
@@ -3316,36 +3280,6 @@ mod tests {
                 texture: Bgra8UnormSrgb,
                 view: Bgra8UnormSrgb,
             })
-        );
-    }
-}
-
-#[cfg(test)]
-mod present_mode_tests {
-    use super::supported_present_mode;
-    use wgpu::PresentMode;
-
-    #[test]
-    fn falls_back_to_fifo_when_preferred_mode_is_unsupported() {
-        // A Wayland popup surface on Mesa/AMD that only offers Fifo (gpui-kit#4788).
-        assert_eq!(
-            supported_present_mode(Some(PresentMode::Mailbox), &[PresentMode::Fifo]),
-            PresentMode::Fifo
-        );
-        assert_eq!(
-            supported_present_mode(None, &[PresentMode::Mailbox]),
-            PresentMode::Fifo
-        );
-    }
-
-    #[test]
-    fn keeps_preferred_mode_when_supported() {
-        assert_eq!(
-            supported_present_mode(
-                Some(PresentMode::Mailbox),
-                &[PresentMode::Fifo, PresentMode::Mailbox]
-            ),
-            PresentMode::Mailbox
         );
     }
 }
