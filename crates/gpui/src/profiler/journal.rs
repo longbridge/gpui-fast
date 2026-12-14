@@ -22,11 +22,11 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use gpui_scheduler::{Clock, Instant};
 use gpui_util::ResultExt;
-use scheduler::Instant;
 
 use super::{ActionTiming, FrameTiming, PresentTiming, TaskTiming, ViewTiming};
-use crate::{App, WindowId, WindowVisibility};
+use crate::{App, BackgroundExecutor, WindowId, WindowVisibility};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PowerState {
@@ -476,6 +476,12 @@ impl WindowFrameState {
 struct ForegroundJournalWriter {
     foreground_runnables: ForegroundRunnableCounter,
     publisher: JournalPublisher,
+    /// The clock of the app recording to this journal, which timestamps the
+    /// entries the journal stamps itself.
+    clock: Arc<dyn Clock>,
+    /// The executor whose scheduler owns `clock`, for the handles this
+    /// writer hands out.
+    executor: gpui_scheduler::BackgroundExecutor,
     turn_depth: usize,
     windows: FxHashMap<WindowId, WindowFrameState>,
     power: PowerState,
@@ -487,10 +493,16 @@ struct ForegroundJournalWriter {
 }
 
 impl ForegroundJournalWriter {
-    fn new(foreground_runnables: ForegroundRunnableCounter, publisher: JournalPublisher) -> Self {
+    fn new(
+        foreground_runnables: ForegroundRunnableCounter,
+        publisher: JournalPublisher,
+        executor: gpui_scheduler::BackgroundExecutor,
+    ) -> Self {
         Self {
             foreground_runnables,
             publisher,
+            clock: executor.scheduler().clock(),
+            executor,
             turn_depth: 0,
             windows: FxHashMap::default(),
             power: PowerState::Awake,
@@ -735,24 +747,32 @@ pub(crate) fn foreground_runnable_counter() -> ForegroundRunnableCounter {
     FOREGROUND_RUNNABLES.with(Clone::clone)
 }
 
-/// Starts journaling on the calling thread. Called once by `App` construction
-/// on the main thread; every other thread's recording calls are no-ops.
-/// Idempotent so that multiple `App`s on one thread (tests) share one journal.
-pub(crate) fn install_foreground_journal() -> ForegroundJournal {
+/// Starts journaling on the calling thread, timestamped with the clock of
+/// `executor`'s scheduler. Called once by `App` construction on the main
+/// thread; every other thread's recording calls are no-ops. Idempotent so
+/// that multiple `App`s on one thread (tests) share one journal. It keeps the
+/// first app's clock, which the others share since they share its scheduler.
+pub(crate) fn install_foreground_journal(executor: &BackgroundExecutor) -> ForegroundJournal {
     let foreground_runnables = foreground_runnable_counter();
     FOREGROUND_JOURNAL.with(|journal| {
         let mut journal = journal.borrow_mut();
         if let Some(journal) = journal.as_ref() {
             return ForegroundJournal {
                 ring: Arc::clone(&journal.publisher.ring),
+                executor: journal.executor.clone(),
             };
         }
 
-        let (handle, publisher) =
-            ForegroundJournal::new(MAX_JOURNAL_ENTRIES, MAX_PENDING_JOURNAL_ENTRIES);
+        let executor = gpui_scheduler::BackgroundExecutor::from(executor);
+        let (handle, publisher) = ForegroundJournal::new(
+            MAX_JOURNAL_ENTRIES,
+            MAX_PENDING_JOURNAL_ENTRIES,
+            executor.clone(),
+        );
         *journal = Some(ForegroundJournalWriter::new(
             foreground_runnables,
             publisher,
+            executor,
         ));
         handle
     })
@@ -776,20 +796,24 @@ impl Drop for TestForegroundJournalGuard {
     }
 }
 
-/// Installs a fresh journal for the duration of a test, isolated from
-/// whatever a previous test left on this thread. Used by tests outside this
-/// module (e.g. `bench_context`) that need to observe journal entries
-/// without interference from the shared per-thread journal.
+/// Installs a fresh journal timestamped with `clock` for the duration of a
+/// test, isolated from whatever a previous test left on this thread. Used by
+/// tests outside this module (e.g. `bench_context`) that need to observe
+/// journal entries without interference from the shared per-thread journal.
+/// Tests with an app pass its executor, so the journal agrees with the
+/// window profilers recording to it; tests without one use [`test_executor`].
 #[cfg(test)]
 pub(crate) fn install_test_foreground_journal(
     capacity: usize,
     pending_capacity: usize,
+    executor: gpui_scheduler::BackgroundExecutor,
 ) -> (ForegroundJournal, TestForegroundJournalGuard) {
     let foreground_runnables = foreground_runnable_counter();
-    let (handle, publisher) = ForegroundJournal::new(capacity, pending_capacity);
+    let (handle, publisher) = ForegroundJournal::new(capacity, pending_capacity, executor.clone());
     let previous = FOREGROUND_JOURNAL.with(|journal| {
         journal.borrow_mut().replace(
-            ForegroundJournalWriter::new(foreground_runnables, publisher).with_test_suspend_clock(),
+            ForegroundJournalWriter::new(foreground_runnables, publisher, executor)
+                .with_test_suspend_clock(),
         )
     });
     (
@@ -799,6 +823,18 @@ pub(crate) fn install_test_foreground_journal(
             _not_send: std::marker::PhantomData,
         },
     )
+}
+
+/// An executor on a fresh test scheduler, for tests without an app, with the
+/// scheduler's clock, which only moves when the test advances it.
+#[cfg(test)]
+pub(crate) fn test_executor() -> (
+    gpui_scheduler::BackgroundExecutor,
+    Arc<gpui_scheduler::TestClock>,
+) {
+    let scheduler = Arc::new(gpui_scheduler::TestScheduler::new(Default::default()));
+    let clock = scheduler.clock();
+    (gpui_scheduler::BackgroundExecutor::new(scheduler), clock)
 }
 
 #[cfg(test)]
@@ -865,48 +901,69 @@ pub(crate) fn observe_power(cx: &App) {
 /// time and one that doesn't. The suspend-excluding clock is read first so
 /// read latency can't make the difference negative. Every read is served from
 /// memory the kernel maps into the process, without a syscall.
-#[cfg(any(target_os = "linux", target_os = "android"))]
 fn system_suspended_time() -> Option<Duration> {
-    // CLOCK_BOOTTIME is CLOCK_MONOTONIC plus time spent suspended:
-    // https://man7.org/linux/man-pages/man2/clock_gettime.2.html
-    let awake = read_clock(libc::CLOCK_MONOTONIC)?;
-    let total = read_clock(libc::CLOCK_BOOTTIME)?;
-    Some(total.saturating_sub(awake))
-}
+    cfg_select! {
+        any(target_os = "linux", target_os = "android") => {
+            // CLOCK_BOOTTIME is CLOCK_MONOTONIC plus time spent suspended:
+            // https://man7.org/linux/man-pages/man2/clock_gettime.2.html
+            let awake = read_clock(libc::CLOCK_MONOTONIC)?;
+            let total = read_clock(libc::CLOCK_BOOTTIME)?;
+            Some(total.saturating_sub(awake))
+        }
+        target_os = "macos" => {
+            use std::sync::OnceLock;
 
-#[cfg(target_os = "macos")]
-fn system_suspended_time() -> Option<Duration> {
-    use std::sync::OnceLock;
+            // Declared here because libc deprecates its mach bindings, and these
+            // three functions don't justify a `mach2` dependency. `<mach/mach_time.h>`
+            // documents `mach_continuous_time` as "like mach_absolute_time, but
+            // advances during sleep", so both count the same ticks:
+            // https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/mach_time.h
+            #[repr(C)]
+            struct MachTimebaseInfo {
+                numer: u32,
+                denom: u32,
+            }
+            unsafe extern "C" {
+                fn mach_absolute_time() -> u64;
+                fn mach_continuous_time() -> u64;
+                fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+            }
 
-    // Declared here because libc deprecates its mach bindings, and these
-    // three functions don't justify a `mach2` dependency. `<mach/mach_time.h>`
-    // documents `mach_continuous_time` as "like mach_absolute_time, but
-    // advances during sleep", so both count the same ticks:
-    // https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/mach_time.h
-    #[repr(C)]
-    struct MachTimebaseInfo {
-        numer: u32,
-        denom: u32,
+            static TIMEBASE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+            let (numer, denom) = (*TIMEBASE.get_or_init(|| {
+                let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+                // SAFETY: `info` is a valid, writable mach_timebase_info.
+                let succeeded = unsafe { mach_timebase_info(&mut info) } == 0;
+                (succeeded && info.denom != 0).then_some((info.numer, info.denom))
+            }))?;
+            // SAFETY: neither function has preconditions.
+            let awake = unsafe { mach_absolute_time() };
+            // SAFETY: as above.
+            let total = unsafe { mach_continuous_time() };
+            let nanos =
+                u128::from(total.saturating_sub(awake)) * u128::from(numer) / u128::from(denom);
+            Some(Duration::from_nanos(u64::try_from(nanos).ok()?))
+        }
+        target_os = "windows" => {
+            use windows::Win32::System::WindowsProgramming::{
+                QueryInterruptTime, QueryUnbiasedInterruptTime,
+            };
+            let mut awake = 0;
+            // SAFETY: `awake` is a valid, writable u64.
+            if !unsafe { QueryUnbiasedInterruptTime(&mut awake) }.as_bool() {
+                return None;
+            }
+            // SAFETY: no preconditions.
+            let total = unsafe { QueryInterruptTime() };
+            // Both count 100 ns units; unbiased interrupt time excludes sleep and
+            // hibernation:
+            // https://learn.microsoft.com/en-us/windows/win32/sysinfo/interrupt-time
+            Some(Duration::from_nanos(
+                total.saturating_sub(awake).saturating_mul(100),
+            ))
+        }
+        _ => None,
     }
-    unsafe extern "C" {
-        fn mach_absolute_time() -> u64;
-        fn mach_continuous_time() -> u64;
-        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
-    }
-
-    static TIMEBASE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
-    let (numer, denom) = (*TIMEBASE.get_or_init(|| {
-        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
-        // SAFETY: `info` is a valid, writable mach_timebase_info.
-        let succeeded = unsafe { mach_timebase_info(&mut info) } == 0;
-        (succeeded && info.denom != 0).then_some((info.numer, info.denom))
-    }))?;
-    // SAFETY: neither function has preconditions.
-    let awake = unsafe { mach_absolute_time() };
-    // SAFETY: as above.
-    let total = unsafe { mach_continuous_time() };
-    let nanos = u128::from(total.saturating_sub(awake)) * u128::from(numer) / u128::from(denom);
-    Some(Duration::from_nanos(u64::try_from(nanos).ok()?))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -925,38 +982,8 @@ fn read_clock(clock: libc::clockid_t) -> Option<Duration> {
     ))
 }
 
-#[cfg(target_os = "windows")]
-fn system_suspended_time() -> Option<Duration> {
-    use windows::Win32::System::WindowsProgramming::{
-        QueryInterruptTime, QueryUnbiasedInterruptTime,
-    };
-    let mut awake = 0;
-    // SAFETY: `awake` is a valid, writable u64.
-    if !unsafe { QueryUnbiasedInterruptTime(&mut awake) }.as_bool() {
-        return None;
-    }
-    // SAFETY: no preconditions.
-    let total = unsafe { QueryInterruptTime() };
-    // Both count 100 ns units; unbiased interrupt time excludes sleep and
-    // hibernation:
-    // https://learn.microsoft.com/en-us/windows/win32/sysinfo/interrupt-time
-    Some(Duration::from_nanos(
-        total.saturating_sub(awake).saturating_mul(100),
-    ))
-}
-
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "windows"
-)))]
-fn system_suspended_time() -> Option<Duration> {
-    None
-}
-
 pub(crate) fn record_power_transition(state: PowerState) {
-    with_journal(|journal| journal.power_transition(state, Instant::now()));
+    with_journal(|journal| journal.power_transition(state, journal.clock.now()));
 }
 
 /// Whether work that started at `start` spans a sleep or a wake. Such work
@@ -964,14 +991,14 @@ pub(crate) fn record_power_transition(state: PowerState) {
 pub(crate) fn power_interrupted_since(start: Instant) -> bool {
     let mut interrupted = false;
     with_journal(|journal| {
-        journal.detect_suspend(Instant::now());
+        journal.detect_suspend(journal.clock.now());
         interrupted = journal.power_interrupted_since(start);
     });
     interrupted
 }
 
 pub(crate) fn record_window_visibility(id: WindowId, visibility: WindowVisibility) {
-    with_journal(|journal| journal.set_visibility(id, visibility, Instant::now()));
+    with_journal(|journal| journal.set_visibility(id, visibility, journal.clock.now()));
 }
 
 /// Whether a frame sample that started at `start` was measured while the
@@ -979,7 +1006,7 @@ pub(crate) fn record_window_visibility(id: WindowId, visibility: WindowVisibilit
 pub(crate) fn frame_sample_is_valid(id: WindowId, start: Instant) -> bool {
     let mut valid = true;
     with_journal(|journal| {
-        journal.detect_suspend(Instant::now());
+        journal.detect_suspend(journal.clock.now());
         valid = !journal.power_interrupted_since(start)
             && journal.windows.get(&id).is_none_or(|window| {
                 window.visibility.is_visible()
@@ -1013,13 +1040,13 @@ pub(crate) fn begin_foreground_turn() {
     // Observing before the turn's work takes its start time means a suspend
     // detected here never invalidates the work that follows it.
     with_journal(|journal| {
-        journal.detect_suspend(Instant::now());
+        journal.detect_suspend(journal.clock.now());
         journal.begin_turn();
     });
 }
 
 pub(crate) fn end_foreground_turn() {
-    with_journal(|journal| journal.end_turn(Instant::now()));
+    with_journal(|journal| journal.end_turn(journal.clock.now()));
 }
 
 pub(crate) fn record_task_poll(timing: TaskTiming) {
@@ -1084,8 +1111,7 @@ pub(crate) fn record_frame_pending(window_id: WindowId, dirty_at: Instant) {
 }
 
 pub(crate) fn record_window_closed(window_id: WindowId) {
-    let at = Instant::now();
-    with_journal(|journal| journal.record_window_closed(window_id, at));
+    with_journal(|journal| journal.record_window_closed(window_id, journal.clock.now()));
 }
 
 const SLOT_WRITER: usize = 1 << (usize::BITS - 1);
@@ -1307,17 +1333,29 @@ impl JournalPublisher {
 #[derive(Clone)]
 pub struct ForegroundJournal {
     ring: Arc<JournalRing>,
+    /// The executor whose scheduler's clock timestamps this journal.
+    executor: gpui_scheduler::BackgroundExecutor,
 }
 
 impl ForegroundJournal {
-    fn new(capacity: usize, pending_capacity: usize) -> (Self, JournalPublisher) {
+    fn new(
+        capacity: usize,
+        pending_capacity: usize,
+        executor: gpui_scheduler::BackgroundExecutor,
+    ) -> (Self, JournalPublisher) {
         let ring = Arc::new(JournalRing::new(capacity));
         (
             Self {
                 ring: Arc::clone(&ring),
+                executor,
             },
             JournalPublisher::new(ring, pending_capacity),
         )
+    }
+
+    /// The executor whose scheduler's clock timestamps this journal.
+    pub(crate) fn executor(&self) -> gpui_scheduler::BackgroundExecutor {
+        self.executor.clone()
     }
 
     /// Creates an independent collector that observes entries offered after
@@ -1514,15 +1552,16 @@ impl IntervalSealer {
 
 #[cfg(test)]
 mod tests {
+    use gpui_scheduler::SpawnTime;
     use proptest::prelude::*;
-    use scheduler::SpawnTime;
 
     use super::*;
     use crate::{WindowId, profiler::YieldTime};
 
     #[test]
     fn platform_signals_are_journaled_without_sealing_or_occupying_time() {
-        let (journal, _guard) = install_test_foreground_journal(32, 4);
+        let (journal, _guard) =
+            install_test_foreground_journal(32, 4, crate::profiler::journal::test_executor().0);
         let mut collector = journal.collector();
         let start = Instant::now();
         let mut sealer = IntervalSealer::new(start);
@@ -1658,7 +1697,8 @@ mod tests {
 
     #[test]
     fn reentrant_skip_does_not_seal_the_enclosing_draw() {
-        let (journal, _guard) = install_test_foreground_journal(32, 4);
+        let (journal, _guard) =
+            install_test_foreground_journal(32, 4, crate::profiler::journal::test_executor().0);
         let mut collector = journal.collector();
         let start = Instant::now();
         let window_id = WindowId::from(1);
@@ -1727,9 +1767,10 @@ mod tests {
 
     #[test]
     fn power_interruption_drops_the_poll_before_small_poll_folding() {
-        let (journal, _guard) = install_test_foreground_journal(32, 4);
+        let (executor, clock) = test_executor();
+        let (journal, _guard) = install_test_foreground_journal(32, 4, executor);
         let mut collector = journal.collector();
-        let start = Instant::now();
+        let start = clock.now();
         begin_foreground_turn();
         record_power_transition(PowerState::Suspended);
         record_power_transition(PowerState::Awake);
@@ -1746,8 +1787,9 @@ mod tests {
                 ))
         );
         with_journal(|writer| assert!(writer.small_polls.is_none()));
+        clock.advance(Duration::from_micros(1));
         begin_foreground_turn();
-        let start = Instant::now();
+        let start = clock.now();
         assert!(!power_interrupted_since(start));
         record_task_poll(task_timing(start, start + TASK_POLL_FLOOR));
         assert!(
@@ -1764,7 +1806,8 @@ mod tests {
 
     #[test]
     fn a_poll_spanning_an_unnotified_suspend_is_dropped() {
-        let (journal, _guard) = install_test_foreground_journal(32, 4);
+        let (journal, _guard) =
+            install_test_foreground_journal(32, 4, crate::profiler::journal::test_executor().0);
         let mut collector = journal.collector();
         let window = WindowId::from(1);
         record_frame_pending(window, Instant::now());
@@ -1799,7 +1842,8 @@ mod tests {
 
     #[test]
     fn suspend_clock_ignores_jitter_and_notified_suspends() {
-        let (journal, _guard) = install_test_foreground_journal(32, 4);
+        let (journal, _guard) =
+            install_test_foreground_journal(32, 4, crate::profiler::journal::test_executor().0);
         let mut collector = journal.collector();
         record_power_transition(PowerState::Suspended);
         advance_test_suspended_time(Duration::from_secs(60));
@@ -2403,7 +2447,8 @@ mod tests {
     #[test]
     fn collect_unseen_returns_each_entry_once_in_order() {
         let start = Instant::now();
-        let (journal, mut publisher) = ForegroundJournal::new(32, 4);
+        let (journal, mut publisher) =
+            ForegroundJournal::new(32, 4, crate::profiler::journal::test_executor().0);
         let mut collector = journal.collector();
         let timestamps: Vec<Instant> = (0..19)
             .map(|i| start + Duration::from_micros(i as u64 + 1))
@@ -2438,7 +2483,8 @@ mod tests {
         const ENTRY_COUNT: u64 = 20_000;
 
         let origin = Instant::now();
-        let (journal, mut publisher) = ForegroundJournal::new(8, 4);
+        let (journal, mut publisher) =
+            ForegroundJournal::new(8, 4, crate::profiler::journal::test_executor().0);
         let mut collector = journal.collector();
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let collector_done = Arc::clone(&done);
@@ -3130,7 +3176,7 @@ mod tests {
             ),
         ) {
             let origin = Instant::now();
-            let (journal, mut publisher) = ForegroundJournal::new(capacity, pending_capacity);
+            let (journal, mut publisher) = ForegroundJournal::new(capacity, pending_capacity, crate::profiler::journal::test_executor().0);
             let mut collectors = vec![journal.collector()];
             let mut model_collectors = vec![0];
             let mut model = ModelRing::new(capacity, pending_capacity);
@@ -3471,10 +3517,16 @@ mod tests {
     fn test_journal(
         foreground_runnables: ForegroundRunnableCounter,
     ) -> (ForegroundJournalWriter, ForegroundJournalCollector) {
-        let (journal, publisher) = ForegroundJournal::new(256, 8);
+        let (journal, publisher) =
+            ForegroundJournal::new(256, 8, crate::profiler::journal::test_executor().0);
         let collector = journal.collector();
         (
-            ForegroundJournalWriter::new(foreground_runnables, publisher).with_test_suspend_clock(),
+            ForegroundJournalWriter::new(
+                foreground_runnables,
+                publisher,
+                crate::profiler::journal::test_executor().0,
+            )
+            .with_test_suspend_clock(),
             collector,
         )
     }

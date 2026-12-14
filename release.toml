@@ -5,26 +5,22 @@ upstream_version = "0.3.0"
 repository = "https://github.com/longbridge/gpui-fast"
 # zed-scap's Windows backend requires the five-argument capture settings API.
 windows_capture_version = "=1.4.2"
-# Upstream pins a wgpu git revision for its unreleased Vulkan surface-drop fix
-# (gfx-rs/wgpu#10230), which crates.io cannot take. Releases use this registry
-# version instead, with gpui_wgpu adapted to it; drop both once a release
-# ships the fix and upstream moves to it.
-# A caret requirement, like official GPUI's, so both cores can share one lockfile.
-wgpu_version = "30.0.1"
+# Upstream depends on registry wgpu; releases use the same version.
+wgpu_version = "31.0.1"
 
 # Dependencies come before their consumers.
 crates = [
-    "scheduler",
+    "gpui_scheduler",
     "gpui_macros",
     "gpui",
-    "gpui_apple",
-    "gpui_wgpu",
-    "gpui_d3d11",
-    "gpui_macos",
-    "gpui_linux",
-    "gpui_windows",
-    "gpui_web",
+    "gpui_platform_apple",
+    "gpui_renderer_wgpu",
+    "gpui_renderer_d3d11",
+    "gpui_platform_macos",
+    "gpui_platform_linux",
+    "gpui_platform_windows",
+    "gpui_platform_web",
     # No official GPUI crate exists for it, so it ships as gpui-fast-ios.
-    "gpui_ios",
+    "gpui_platform_ios",
     "gpui_platform",
 ]

@@ -354,7 +354,7 @@ fn translation_moves_every_position_a_primitive_carries() {
 
     let underline = Underline {
         order: 0,
-        pad: 0,
+        wave_thickness: ScaledPixels(1.),
         bounds: sp(1., 2., 3., 4.),
         content_mask: mask,
         color: Hsla::red(),

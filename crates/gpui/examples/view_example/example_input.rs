@@ -23,7 +23,7 @@ enum Source {
 }
 
 #[derive(IntoElement)]
-pub struct Input {
+pub(super) struct Input {
     source: Source,
     width: Option<Pixels>,
     color: Option<Hsla>,
@@ -31,7 +31,7 @@ pub struct Input {
 
 impl Input {
     /// Backed by a bare string; the editor is allocated internally.
-    pub fn new(value: Entity<String>) -> Self {
+    pub(super) fn new(value: Entity<String>) -> Self {
         Self {
             source: Source::Value(value),
             width: None,
@@ -40,7 +40,7 @@ impl Input {
     }
 
     /// Backed by an editor you own (so you can read/drive its cursor).
-    pub fn editor(editor: Entity<Editor>) -> Self {
+    pub(super) fn editor(editor: Entity<Editor>) -> Self {
         Self {
             source: Source::Editor(editor),
             width: None,
@@ -48,12 +48,12 @@ impl Input {
         }
     }
 
-    pub fn width(mut self, width: Pixels) -> Self {
+    pub(super) fn width(mut self, width: Pixels) -> Self {
         self.width = Some(width);
         self
     }
 
-    pub fn color(mut self, color: Hsla) -> Self {
+    pub(super) fn color(mut self, color: Hsla) -> Self {
         self.color = Some(color);
         self
     }

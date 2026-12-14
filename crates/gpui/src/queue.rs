@@ -140,6 +140,12 @@ impl<T> PriorityQueueState<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Wait {
+    Blocking,
+    NonBlocking,
+}
+
 #[doc(hidden)]
 pub struct PriorityQueueSender<T> {
     state: Arc<PriorityQueueState<T>>,
@@ -302,7 +308,7 @@ impl<T> PriorityQueueReceiver<T> {
     ///
     /// If the sender was dropped
     pub fn try_pop(&mut self) -> Result<Option<T>, RecvError> {
-        self.pop_inner(false)
+        self.pop_inner(Wait::NonBlocking)
     }
 
     /// Pops an item if available, spinning until the queue lock is acquired.
@@ -360,7 +366,7 @@ impl<T> PriorityQueueReceiver<T> {
     ///
     /// If the sender was dropped
     pub fn pop(&mut self) -> Result<T, RecvError> {
-        self.pop_inner(true).map(|e| e.unwrap())
+        self.pop_inner(Wait::Blocking).map(|e| e.unwrap())
     }
 
     /// Returns an iterator over the elements of the queue
@@ -381,16 +387,17 @@ impl<T> PriorityQueueReceiver<T> {
     #[inline(always)]
     // algorithm is the loaded die from biased coin from
     // https://www.keithschwarz.com/darts-dice-coins/
-    fn pop_inner(&mut self, block: bool) -> Result<Option<T>, RecvError> {
+    fn pop_inner(&mut self, wait: Wait) -> Result<Option<T>, RecvError> {
         use Priority as P;
 
-        let mut queues = if !block {
-            let Some(queues) = self.state.try_recv()? else {
-                return Ok(None);
-            };
-            queues
-        } else {
-            self.state.recv()?
+        let mut queues = match wait {
+            Wait::NonBlocking => {
+                let Some(queues) = self.state.try_recv()? else {
+                    return Ok(None);
+                };
+                queues
+            }
+            Wait::Blocking => self.state.recv()?,
         };
 
         let high = P::High.weight() * !queues.high_priority.is_empty() as u32;
@@ -474,21 +481,30 @@ mod tests {
     #[test]
     fn blocked_receivers_end_when_the_sender_drops() {
         let (sender, receiver) = PriorityQueueReceiver::<u32>::new();
+        let (item_sender, item_receiver) = std::sync::mpsc::channel();
         let (done_sender, done_receiver) = std::sync::mpsc::channel();
         let workers = (0..2)
             .map(|_| {
                 let receiver = receiver.clone();
+                let item_sender = item_sender.clone();
                 let done_sender = done_sender.clone();
                 std::thread::spawn(move || {
-                    let received: Vec<u32> = receiver.iter().collect();
+                    let received: Vec<u32> = receiver
+                        .iter()
+                        .inspect(|item| item_sender.send(*item).unwrap())
+                        .collect();
                     done_sender.send(received).ok();
                 })
             })
             .collect::<Vec<_>>();
         drop(receiver);
 
-        sender.send(Priority::Medium, 7).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Once the queue is empty, a receiver still takes the next item, so
+        // receivers keep waiting while the sender is alive.
+        for item in [7, 8] {
+            sender.send(Priority::Medium, item).unwrap();
+            assert_eq!(item_receiver.recv().unwrap(), item);
+        }
         assert!(
             done_receiver.try_recv().is_err(),
             "receivers keep waiting while the sender is alive"
@@ -503,7 +519,8 @@ mod tests {
                     .expect("a waiting receiver should end once the sender is dropped"),
             );
         }
-        assert_eq!(received, [7]);
+        received.sort_unstable();
+        assert_eq!(received, [7, 8]);
         for worker in workers {
             worker.join().expect("worker should exit cleanly");
         }

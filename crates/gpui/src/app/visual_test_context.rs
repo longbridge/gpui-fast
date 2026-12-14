@@ -16,7 +16,8 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 /// `VisualTestAppContext` uses the real `MacPlatform` to produce actual rendered output.
 ///
 /// Windows created through this context are positioned off-screen (at coordinates like -10000, -10000)
-/// so they are invisible to the user but still fully rendered by the compositor.
+/// so they are invisible to the user. Screenshots come from GPUI's own render through
+/// [`Window::render_to_image`], not from the compositor, so they don't need the window on screen.
 #[derive(Clone)]
 pub struct VisualTestAppContext {
     /// The underlying app cell
@@ -66,8 +67,8 @@ impl VisualTestAppContext {
 
         // Get the dispatcher and executors from the platform
         let dispatcher = platform.dispatcher().clone();
-        let background_executor = platform.background_executor();
         let foreground_executor = platform.foreground_executor();
+        let background_executor = foreground_executor.background_executor();
 
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
 
@@ -88,8 +89,9 @@ impl VisualTestAppContext {
 
     /// Opens a window positioned off-screen for invisible rendering.
     ///
-    /// The window is positioned at (-10000, -10000) so it's not visible on any display,
-    /// but it's still fully rendered by the compositor and can be captured via ScreenCaptureKit.
+    /// The window is positioned at (-10000, -10000) so it's not visible on any display.
+    /// [`Self::capture_screenshot`] still captures it, since it renders the window's scene
+    /// to a texture.
     ///
     /// # Arguments
     /// * `size` - The size of the window to create
@@ -125,11 +127,6 @@ impl VisualTestAppContext {
     ) -> Result<WindowHandle<V>> {
         use crate::{px, size};
         self.open_offscreen_window(size(px(1280.0), px(800.0)), build_root)
-    }
-
-    /// Returns whether screen capture is supported on this platform.
-    pub fn is_screen_capture_supported(&self) -> bool {
-        self.platform.is_screen_capture_supported()
     }
 
     /// Returns the text system used by this context.

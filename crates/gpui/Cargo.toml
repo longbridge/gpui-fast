@@ -1,6 +1,6 @@
 [package]
 name = "gpui"
-version = "0.2.2"
+version.workspace = true
 edition.workspace = true
 description = "Zed's GPU-accelerated UI framework"
 repository = "https://github.com/sunli829/gpui-fast"
@@ -10,49 +10,49 @@ homepage = "https://gpui.rs"
 readme = "README.md"
 keywords = ["desktop", "gui", "immediate"]
 categories = ["gui"]
-autobenches = false
+# The examples load this at runtime; it is most of the packaged size.
+exclude = ["examples/image/black-cat-typing.gif"]
+# Links no native library. `links` lets `build.rs` pass this crate's source
+# directory to `gpui_platform_apple`'s build script as `DEP_GPUI_ROOT`.
+links = "gpui"
 
 
 [lints]
 workspace = true
 
 [features]
-default = ["font-kit", "wayland", "x11", "windows-manifest"]
+default = ["font-kit", "wayland", "x11"]
 test-support = [
+    "headless-renderer",
     "bench_metrics?/test-support",
     "http_client/test-support",
     "wayland",
     "x11",
     "proptest",
+    "dep:env_logger",
     "dep:futures-concurrency",
     "dep:postage",
     "dep:web-time",
 ]
-bench-support = ["profiler", "dep:criterion", "dep:bench_metrics"]
+bench-support = ["headless-renderer", "profiler", "dep:criterion", "dep:bench_metrics"]
 # Preserve the published feature name while consumers migrate to `bench-support`.
 bench = ["bench-support"]
 inspector = ["gpui_macros/inspector"]
 # Tracks every entity handle so tests can assert nothing leaked. Also enabled
 # by setting `GPUI_LEAK_DETECTION` when building; see `build.rs`.
 leak-detection = []
+# `PlatformHeadlessRenderer`, which renderer tests and benchmarks draw scenes with.
+headless-renderer = []
 font-kit = []
 wayland = []
-x11 = [
-    "scap?/x11",
-]
-screen-capture = [
-    "scap",
-]
-windows-manifest = ["dep:embed-resource"]
-# The host (e.g. an app that also links upstream GPUI) already embeds the identical manifest.
-windows-manifest-provided-by-host = []
+x11 = []
 profiler = ["dep:hdrhistogram"]
 stacker = ["dep:stacksafe"]
 hot-reload = [
+    "dep:async-io",
     "dep:async-tungstenite",
     "dep:dioxus-cli-config",
     "dep:dioxus-devtools-types",
-    "dep:smol",
     "dep:subsecond",
 ]
 
@@ -69,12 +69,14 @@ bitflags.workspace = true
 bench_metrics = { workspace = true, optional = true }
 criterion = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["add", "add_assign", "mul", "mul_assign", "not"] }
+env_logger = { workspace = true, optional = true }
 etagere.workspace = true
 futures.workspace = true
 futures-concurrency = { workspace = true, optional = true }
 gpui_macros.workspace = true
 gpui_shared_string.workspace = true
 http_client.workspace = true
+icu_properties.workspace = true
 icu_segmenter.workspace = true
 image.workspace = true
 inventory.workspace = true
@@ -89,9 +91,8 @@ proptest = { workspace = true, optional = true }
 profiling.workspace = true
 rand = { workspace = true, features = ["small_rng", "thread_rng"] }
 raw-window-handle.workspace = true
-regex = { workspace = true, default-features = true }
 refineable.workspace = true
-scheduler.workspace = true
+gpui_scheduler.workspace = true
 resvg.workspace = true
 usvg.workspace = true
 ttf-parser = "0.25"
@@ -135,10 +136,10 @@ async-channel = { workspace = true, features = ["std"] }
 pollster.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies]
+async-io = { workspace = true, optional = true }
 async-tungstenite = { workspace = true, optional = true }
 dioxus-cli-config = { version = "=0.7.10", optional = true }
 dioxus-devtools-types = { version = "=0.7.10", optional = true }
-smol = { workspace = true, optional = true }
 subsecond = { version = "=0.7.10", optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
@@ -155,9 +156,6 @@ objc2-core-video = { workspace = true, features = ["CVPixelBuffer"] }
 log.workspace = true
 objc2 = { workspace = true, optional = true }
 objc2-metal = { version = "0.3", optional = true }
-
-[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))'.dependencies]
-scap = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc.workspace = true
@@ -181,7 +179,8 @@ gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
 gpui_util.workspace = true
 lyon_extra = "1.1.0"
 rand = { workspace = true, default-features = true }
-scheduler = { workspace = true, features = ["test-support"] }
+static_assertions = "1.1"
+gpui_scheduler = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 http_client = { workspace = true, features = ["test-support"] }
@@ -191,12 +190,9 @@ proptest.workspace = true
 objc2.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
-gpui_web.workspace = true
+gpui_platform_web.workspace = true
 wasm-bindgen.workspace = true
 web-sys.workspace = true
-
-[build-dependencies]
-embed-resource = { version = "3.0", optional = true }
 
 [package.metadata.cargo-shear]
 ignored = [
@@ -204,7 +200,6 @@ ignored = [
     "objc2",
     "objc2-metal",
 ]
-ignored-paths = ["src/_ownership_and_data_flow.rs", "benches/focus_cleanup.rs"]
 
 [[example]]
 name = "native_view"

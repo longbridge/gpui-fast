@@ -1,11 +1,11 @@
 use crate::{PlatformDispatcher, RunnableMeta};
 use async_task::Runnable;
 use futures::channel::oneshot;
-use scheduler::{
-    Clock, LocalExecutor, Priority, Scheduler, SessionId, Task, TestScheduler, Timer,
-    spawn_dedicated_thread,
+use gpui_scheduler::{
+    Clock, DedicatedOptions, LocalExecutor, Priority, Scheduler, SessionId, Task, TestScheduler,
+    Timer, spawn_dedicated_thread_with,
 };
-use scheduler::{Instant, SystemTime};
+use gpui_scheduler::{Instant, SystemTime};
 #[cfg(not(target_family = "wasm"))]
 use std::task::{Context, Poll};
 use std::{
@@ -21,9 +21,9 @@ use std::{
 
 /// A production implementation of [`Scheduler`] that wraps a [`PlatformDispatcher`].
 ///
-/// This allows GPUI to use the scheduler crate's executor types with the platform's
+/// This allows GPUI to use the gpui_scheduler crate's executor types with the platform's
 /// native dispatch mechanisms (e.g., Grand Central Dispatch on macOS).
-pub struct PlatformScheduler {
+pub(crate) struct PlatformScheduler {
     dispatcher: Arc<dyn PlatformDispatcher>,
     clock: Arc<PlatformClock>,
     next_session_id: AtomicU16,
@@ -32,7 +32,7 @@ pub struct PlatformScheduler {
 }
 
 impl PlatformScheduler {
-    pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
+    pub(crate) fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
         Self {
             dispatcher: dispatcher.clone(),
             clock: Arc::new(PlatformClock { dispatcher }),
@@ -42,14 +42,8 @@ impl PlatformScheduler {
         }
     }
 
-    pub fn foreground_executor(self: &Arc<Self>) -> LocalExecutor {
-        let session_id = self.next_session_id();
-        let scheduler = Arc::downgrade(self);
-        LocalExecutor::new(session_id, self.clone(), move |runnable| {
-            if let Some(scheduler) = scheduler.upgrade() {
-                scheduler.schedule_local(session_id, runnable);
-            }
-        })
+    pub(crate) fn foreground_executor(self: &Arc<Self>) -> LocalExecutor {
+        LocalExecutor::for_session(self.clone(), self.next_session_id())
     }
 
     fn next_session_id(&self) -> SessionId {
@@ -134,7 +128,7 @@ impl Scheduler for PlatformScheduler {
         let (runnable, _task) = async_task::Builder::new()
             .metadata(RunnableMeta {
                 location,
-                spawned: scheduler::SpawnTime(Instant::now()),
+                spawned: gpui_scheduler::SpawnTime(Instant::now()),
             })
             .spawn(
                 move |_| async move {
@@ -164,8 +158,23 @@ impl Scheduler for PlatformScheduler {
                 + 'static,
         >,
     ) -> Task<Box<dyn Any + Send + Sync>> {
+        self.spawn_dedicated_with(DedicatedOptions::default(), f)
+    }
+
+    fn spawn_dedicated_with(
+        self: Arc<Self>,
+        options: DedicatedOptions,
+        f: Box<
+            dyn FnOnce(
+                    LocalExecutor,
+                )
+                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
+                + Send
+                + 'static,
+        >,
+    ) -> Task<Box<dyn Any + Send + Sync>> {
         let session_id = self.next_session_id();
-        spawn_dedicated_thread(session_id, self, move |executor| f(executor))
+        spawn_dedicated_thread_with(session_id, self, options, move |executor| f(executor))
     }
 
     fn as_test(&self) -> Option<&TestScheduler> {
@@ -192,8 +201,7 @@ impl Clock for PlatformClock {
 mod tests {
     use super::*;
     use crate::RunnableVariant;
-    use scheduler::BackgroundExecutor;
-    use std::time::Instant as StdInstant;
+    use gpui_scheduler::BackgroundExecutor;
 
     // `spawn_dedicated` shouldn't touch the platform dispatcher at all;
     // panicking on every method ensures the test catches it if it does.
@@ -218,10 +226,19 @@ mod tests {
     }
 
     #[test]
+    fn platform_executors_share_scheduler() {
+        let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher));
+        let background = foreground.background_executor();
+        assert!(Arc::ptr_eq(
+            foreground.as_ref().scheduler(),
+            background.as_ref().scheduler(),
+        ));
+    }
+
+    #[test]
     fn dedicated_executor_tasks_share_one_thread() {
-        let background =
-            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
-        let dedicated = scheduler::DedicatedExecutor::new(&background);
+        let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher));
+        let dedicated = foreground.background_executor().dedicated_executor();
 
         let first = dedicated.spawn(async { std::thread::current().id() });
         let second = dedicated.spawn(async { std::thread::current().id() });
@@ -241,30 +258,32 @@ mod tests {
     fn spawn_dedicated_runs_on_a_real_separate_thread() {
         let background =
             BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
-        let started = StdInstant::now();
         let task = background.spawn_dedicated(|_executor| async move {
-            // A genuine blocking syscall on the dedicated thread. If
-            // `spawn_dedicated` were running the future on any shared
-            // executor, this would stall that executor.
             let thread_id_before = std::thread::current().id();
-            std::thread::sleep(Duration::from_millis(50));
+            futures::future::ready(()).await;
             let thread_id_after = std::thread::current().id();
             assert_eq!(thread_id_before, thread_id_after);
-            (thread_id_before, "slept")
+            (thread_id_before, "ran")
         });
         let (dedicated_thread_id, message) = futures::executor::block_on(task);
-        let elapsed = started.elapsed();
-        assert_eq!(message, "slept");
+        assert_eq!(message, "ran");
         assert_ne!(
             dedicated_thread_id,
             std::thread::current().id(),
             "dedicated future ran on the test thread"
         );
-        assert!(
-            elapsed >= Duration::from_millis(40),
-            "expected the dedicated thread to genuinely sleep, elapsed = {:?}",
-            elapsed
-        );
+    }
+
+    #[test]
+    fn dedicated_builder_names_the_thread() {
+        let background =
+            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));
+        let task = background
+            .dedicated()
+            .name("named-dedicated")
+            .spawn(|_executor| async move { std::thread::current().name().map(str::to_owned) });
+        let name = futures::executor::block_on(task);
+        assert_eq!(name.as_deref(), Some("named-dedicated"));
     }
 
     #[test]

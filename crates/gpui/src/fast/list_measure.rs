@@ -41,7 +41,7 @@
 
 use std::time::Duration;
 
-use scheduler::Instant;
+use gpui_scheduler::Instant;
 use sum_tree::{Bias, SumTree};
 
 use crate::geometry::Along as _;

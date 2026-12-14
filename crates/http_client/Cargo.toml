@@ -1,9 +1,11 @@
 [package]
-name = "http_client"
-version = "0.1.0"
+name = "gpui_http_client"
+version.workspace = true
 edition.workspace = true
-publish = false
+publish.workspace = true
 license = "Apache-2.0"
+repository.workspace = true
+readme = "README.md"
 description = "A HTTP client library for Zed and GPUI"
 
 [lints]

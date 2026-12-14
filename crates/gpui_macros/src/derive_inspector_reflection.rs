@@ -11,7 +11,7 @@ use syn::{
     visit_mut::{self, VisitMut},
 };
 
-pub fn derive_inspector_reflection(_args: TokenStream, input: TokenStream) -> TokenStream {
+pub(crate) fn derive_inspector_reflection(_args: TokenStream, input: TokenStream) -> TokenStream {
     let mut item = parse_macro_input!(input as Item);
 
     // First, expand any macros in the trait

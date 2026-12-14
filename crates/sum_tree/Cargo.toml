@@ -1,9 +1,11 @@
 [package]
-name = "sum_tree"
-version = "0.1.0"
+name = "gpui_sum_tree"
+version.workspace = true
 edition.workspace = true
-publish = false
+publish.workspace = true
 license = "Apache-2.0"
+repository.workspace = true
+readme = "README.md"
 description = "A sum tree data structure, a concurrency-friendly B-tree"
 
 [lints]
