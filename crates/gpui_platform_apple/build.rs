@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[path = "src/fast/rounded_clip_shader.rs"]
 mod fast_rounded_clip_shader;
 

@@ -154,7 +154,7 @@ impl From<xim::ClientError> for EventHandlerError {
 }
 
 #[derive(Debug, Default)]
-struct Xdnd {
+pub(crate) struct Xdnd {
     other_window: xproto::Window,
     drag_type: u32,
     retrieved: bool,

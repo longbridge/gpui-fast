@@ -770,11 +770,6 @@ impl LineLayoutCache {
         crate::fast::text::carry_over_line_layouts(previous_frame, current_frame);
     }
 
-    #[cfg(test)]
-    pub(super) fn last_frame_wrapped_line_count(&self) -> usize {
-        self.state.borrow().previous_frame.used_wrapped_lines.len()
-    }
-
     pub(super) fn layout_wrapped_line<Text>(
         &self,
         text: Text,

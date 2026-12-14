@@ -6,8 +6,6 @@
 //! Text meant to be read keeps 4.5:1 against the surface it sits on in either
 //! theme, and text on a colored fill keeps it against the fill.
 
-use std::sync::Arc;
-
 use gpui::{
     App, FontFeatureTag, FontFeatures, Global, Hsla, Pixels, Window, WindowAppearance, hsla, px,
     rgb,

@@ -592,7 +592,7 @@ pub(crate) struct WaylandWindowStatePtr {
 }
 
 impl WaylandWindowState {
-    pub(crate) fn new(
+    pub(super) fn new(
         handle: AnyWindowHandle,
         surface: wl_surface::WlSurface,
         surface_state: WaylandSurfaceState,

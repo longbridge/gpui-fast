@@ -1,7 +1,7 @@
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
-    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WindowTextSystem,
-    WrapBoundary, WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
+    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -537,19 +537,6 @@ fn paint_line(
     ),
 ) -> Result<()> {
     window.invalidator.debug_assert_paint();
-    let content_mask = window.content_mask();
-    if is_outside_content_mask(
-        origin,
-        layout,
-        line_height,
-        decoration_runs,
-        wrap_boundaries,
-        &content_mask.bounds,
-        window.text_system(),
-    ) {
-        return Ok(());
-    }
-
     let line_bounds = crate::fast::text::line_paint_bounds(
         origin,
         layout,
@@ -829,6 +816,8 @@ fn paint_line(
 /// This mirrors the per-glyph check in `paint_line`: rows only move down, by `line_height` at
 /// each wrap, so the first row and the tallest run on the last row bound every glyph. Lines
 /// with underlines or strikethroughs are always painted, since those report to callers.
+// Unused outside tests: fast::text::line_paint_bounds culls lines by their glyphs' painted bounds.
+#[cfg(test)]
 fn is_outside_content_mask(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -836,7 +825,7 @@ fn is_outside_content_mask(
     decoration_runs: &[DecorationRun],
     wrap_boundaries: &[WrapBoundary],
     mask: &Bounds<Pixels>,
-    text_system: &WindowTextSystem,
+    text_system: &crate::WindowTextSystem,
 ) -> bool {
     // Culling relies on wrapped rows only moving down, which a negative or NaN line height breaks.
     if line_height < px(0.) || line_height.0.is_nan() {
