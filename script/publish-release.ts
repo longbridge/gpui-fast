@@ -54,8 +54,8 @@ export function validate(config: ReleaseConfig, dest = DEST): string {
     ], true).trim().split(/\r?\n/).map(file => file.replaceAll("\\", "/"));
     requireCondition(files.includes("LICENSE") && files.includes("README.md"), `${crate}: missing license or README`);
     requireCondition(!files.some(file => /^(examples|benches|tests)\//.test(file)), `${crate}: development files included in package`);
-    if (crate === "gpui") {
-      for (const resource of ["resources/windows/gpui.rc", "resources/windows/gpui.manifest.xml"]) {
+    if (crate === "gpui_platform_windows") {
+      for (const resource of ["resources/gpui.rc", "resources/gpui.manifest.xml"]) {
         requireCondition(files.includes(resource), `${crate}: missing Windows build resource ${resource}`);
       }
     }

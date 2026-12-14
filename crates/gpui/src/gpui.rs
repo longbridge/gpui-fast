@@ -1,5 +1,12 @@
 #![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
+#![cfg_attr(
+    test,
+    expect(
+        unreachable_pub,
+        reason = "actions! generates public actions in private test modules"
+    )
+)]
 #![allow(clippy::type_complexity)] // Not useful, GPUI makes heavy use of callbacks
 
 pub extern crate accesskit;
@@ -72,14 +79,6 @@ pub use debug_overlay::*;
 
 #[cfg(gpui_hot_reload)]
 mod hot_reload;
-#[cfg(any(
-    test,
-    target_os = "windows",
-    target_os = "linux",
-    target_family = "wasm",
-    feature = "test-support",
-    feature = "bench-support"
-))]
 pub mod queue;
 
 #[cfg(any(test, feature = "bench-support"))]
@@ -97,15 +96,12 @@ pub mod test;
 #[cfg(any(test, feature = "test-support"))]
 pub use test::*;
 
-#[cfg(doc)]
-pub mod _accessibility;
-#[cfg(doc)]
-pub mod _ownership_and_data_flow;
-
 /// Do not touch, here be dragons for use by gpui_macros and such.
 #[doc(hidden)]
 pub mod private {
     pub use anyhow;
+    #[cfg(feature = "bench-support")]
+    pub use criterion;
     pub use inventory;
     pub use rand;
     pub use schemars;
@@ -113,7 +109,6 @@ pub mod private {
     pub use serde_json;
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_family = "wasm"))]
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 
 pub use accesskit::{Action as AccessibleAction, Orientation, Role, Toggled};

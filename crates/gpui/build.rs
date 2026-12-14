@@ -1,12 +1,17 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
-#[cfg(feature = "windows-manifest")]
-#[path = "src/fast/windows_manifest.rs"]
-mod fast_manifest;
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo::rustc-check-cfg=cfg(gles)");
+
+    // `gpui_platform_apple` generates its Metal shader header from this
+    // crate's sources and reads this directory as `DEP_GPUI_ROOT`.
+    let manifest_dir =
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR");
+    println!(
+        "cargo::metadata=root={}",
+        std::path::Path::new(&manifest_dir).display()
+    );
 
     // Leak detection does bookkeeping on every entity handle, so `test-support`
     // does not enable it: that feature must stay cheap enough to compile into
@@ -30,10 +35,5 @@ fn main() {
         && matches!(target_os.as_str(), "macos" | "linux" | "windows" | "ios")
     {
         println!("cargo::rustc-cfg=gpui_hot_reload");
-    }
-
-    if target_os == "windows" {
-        #[cfg(feature = "windows-manifest")]
-        fast_manifest::embed_resource_unless_host_provides_it();
     }
 }

@@ -7,7 +7,7 @@
 # out of Zed's with that history, and its f17d76b891 holds the same
 # crates byte for byte.)
 upstream_repository = "https://github.com/zed-industries/gpui"
-upstream_commit = "f17d76b89100d3d9e15afa234b30ebecb3339345"
+upstream_commit = "b0c463b31c2548c3387f92b499a9b180a73968be"
 
 # Published releases depend on, and stay compatible with, the official GPUI
 # crates on crates.io at this version (also `upstream_version` in release.toml).
@@ -15,7 +15,7 @@ official_release = "0.3.0"
 
 # Our commit holding that import unchanged: `git show <import_commit>:<path>`
 # is upstream's version of <path> without needing an upstream checkout.
-import_commit = "f0f83e0fd54b2c3c9b3ba65ae765128a78ee8016"
+import_commit = "c618f2fbb665e8ad6775b2922d6ad65da547adfc"
 
 # Directories that are copies of upstream's directories at the same paths.
 # script/import-upstream follows upstream when it renames one. Apart from
@@ -24,21 +24,21 @@ import_commit = "f0f83e0fd54b2c3c9b3ba65ae765128a78ee8016"
 tracked = [
     "crates/bench_metrics",
     "crates/gpui",
-    "crates/gpui_apple",
-    "crates/gpui_d3d11",
-    "crates/gpui_ios",
-    "crates/gpui_linux",
-    "crates/gpui_macos",
     "crates/gpui_macros",
     "crates/gpui_platform",
+    "crates/gpui_platform_apple",
+    "crates/gpui_platform_ios",
+    "crates/gpui_platform_linux",
+    "crates/gpui_platform_macos",
+    "crates/gpui_platform_web",
+    "crates/gpui_platform_windows",
+    "crates/gpui_renderer_d3d11",
+    "crates/gpui_renderer_wgpu",
+    "crates/gpui_scheduler",
     "crates/gpui_shared_string",
     "crates/gpui_util",
-    "crates/gpui_web",
-    "crates/gpui_wgpu",
-    "crates/gpui_windows",
     "crates/http_client",
     "crates/refineable",
-    "crates/scheduler",
     "crates/sum_tree",
 ]
 

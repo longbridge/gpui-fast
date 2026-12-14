@@ -1,7 +1,7 @@
 //! `LayoutStats`: counters and timings describing the work a frame did, for benchmarks and profiling.
 
 use crate::{Window, taffy::TaffyLayoutEngine};
-use scheduler::Instant;
+use gpui_scheduler::Instant;
 use std::time::Duration;
 
 /// Counters describing the work the layout engine performed, for benchmarking
@@ -100,13 +100,13 @@ pub(crate) struct FramePhaseTimes {
     prepaint: Duration,
     paint: Duration,
     /// When the phase being timed began.
-    phase_started_at: Option<scheduler::Instant>,
+    phase_started_at: Option<gpui_scheduler::Instant>,
 }
 
 impl FramePhaseTimes {
     /// Starts timing the first phase of a frame.
     pub(crate) fn begin(&mut self) {
-        self.phase_started_at = Some(scheduler::Instant::now());
+        self.phase_started_at = Some(gpui_scheduler::Instant::now());
     }
 
     /// Ends the build phase, which [`LayoutStats::build_time`] reports, and
@@ -131,7 +131,7 @@ impl FramePhaseTimes {
 
     /// The time since the phase being timed began, starting the next one.
     fn lap(&mut self) -> Duration {
-        let now = scheduler::Instant::now();
+        let now = gpui_scheduler::Instant::now();
         let started_at = self.phase_started_at.replace(now).unwrap_or(now);
         now - started_at
     }

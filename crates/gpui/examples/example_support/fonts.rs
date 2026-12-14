@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use gpui::App;
 
 #[cfg(target_family = "wasm")]
-pub fn load_fonts(cx: &App) -> bool {
+pub(crate) fn load_fonts(cx: &App) -> bool {
     let fonts = [
         Cow::Borrowed(
             include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf")
@@ -39,6 +39,6 @@ pub fn load_fonts(cx: &App) -> bool {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn load_fonts(_cx: &App) -> bool {
+pub(crate) fn load_fonts(_cx: &App) -> bool {
     true
 }

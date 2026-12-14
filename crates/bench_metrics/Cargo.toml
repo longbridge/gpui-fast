@@ -1,9 +1,12 @@
 [package]
-name = "bench_metrics"
-version = "0.1.0"
+name = "gpui_bench_metrics"
+version.workspace = true
 edition.workspace = true
-publish = false
+publish.workspace = true
 license = "Apache-2.0"
+description = "Criterion measurements beyond wall time, such as hardware counters and allocations"
+repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true
@@ -24,3 +27,6 @@ libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 perf-event.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = ["Win32_System_WindowsProgramming"] }

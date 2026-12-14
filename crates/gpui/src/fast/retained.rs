@@ -170,6 +170,8 @@ pub(crate) struct RetainedContext {
     pub(crate) element_offset: crate::Point<Pixels>,
     pub(crate) content_mask: ContentMask<Pixels>,
     pub(crate) text_style: TextStyle,
+    /// The rem size it was drawn with (upstream keys a cached view on it too).
+    pub(crate) rem_size: Pixels,
     pub(crate) opacity: f32,
 }
 
@@ -679,6 +681,7 @@ impl Window {
             && context.opacity == self.element_opacity
             && context.content_mask == self.content_mask()
             && context.text_style == self.text_style()
+            && context.rem_size == self.rem_size()
             && context.composition_surface == crate::fast::composition::input_surface(self)
             && context.popup_band == crate::fast::beyond_window::bands::prepaint_band(self)
     }
@@ -897,6 +900,8 @@ impl Window {
         let hovers = record.hover_dependencies.clone();
         let id = record.id.clone();
         let opacity_changed = record.context.opacity.to_bits() != self.element_opacity.to_bits();
+        let offset_changed =
+            crate::fast::layers::invalidate::offset_read_changed(self, &record.dependencies);
 
         let start = self.paint_index();
         self.reuse_paint(source.clone());
@@ -926,10 +931,10 @@ impl Window {
         // The hovers were checked against last frame's hitboxes; this
         // frame's could put something over the subtree. That is found out
         // only now, too late to build it again, so it is built on the next
-        // frame, which is asked for. The same goes for paint drawn again
-        // under another opacity than it was painted with, as an ancestor's
-        // hover style can change it after prepaint.
-        if opacity_changed || !self.hovers_unchanged(&hovers) {
+        // frame, which is asked for. An ancestor's hover style can also
+        // change opacity after prepaint, and another view can change an
+        // offset after the reuse check.
+        if opacity_changed || offset_changed || !self.hovers_unchanged(&hovers) {
             self.retained_state
                 .subtrees_dirty_next_frame
                 .extend(self.retained_state.subtree_stack.iter().cloned());
@@ -986,6 +991,7 @@ impl Window {
                     element_offset: crate::Point::default(),
                     content_mask: ContentMask::default(),
                     text_style: TextStyle::default(),
+                    rem_size: Pixels::default(),
                     opacity: 1.,
                 }),
                 dependencies: RenderDependencies::default(),
@@ -1058,6 +1064,7 @@ impl Window {
             element_offset: self.element_offset(),
             content_mask: self.content_mask(),
             text_style: self.text_style(),
+            rem_size: self.rem_size(),
             opacity: self.element_opacity,
         };
         let end = self.prepaint_index();
@@ -2131,7 +2138,7 @@ pub(crate) fn request_view_layout<V: View>(
 #[cfg(feature = "profiler")]
 fn end_view_profile<V: View>(
     view: &ViewElement<V>,
-    start: Option<scheduler::Instant>,
+    start: Option<gpui_scheduler::Instant>,
     phase: crate::profiler::ViewPhase,
     window: &mut Window,
 ) {

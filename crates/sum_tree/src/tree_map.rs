@@ -10,13 +10,13 @@ where
     V: Clone;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MapEntry<K, V> {
+struct MapEntry<K, V> {
     key: K,
     value: V,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct MapKey<K>(Option<K>);
+struct MapKey<K>(Option<K>);
 
 impl<K> Default for MapKey<K> {
     fn default() -> Self {
@@ -25,7 +25,7 @@ impl<K> Default for MapKey<K> {
 }
 
 #[derive(Clone, Debug)]
-pub struct MapKeyRef<'a, K>(Option<&'a K>);
+struct MapKeyRef<'a, K>(Option<&'a K>);
 
 impl<K> Default for MapKeyRef<'_, K> {
     fn default() -> Self {
@@ -475,7 +475,7 @@ mod tests {
         use std::path::{Path, PathBuf};
 
         #[derive(Debug)]
-        pub struct PathDescendants<'a>(&'a Path);
+        struct PathDescendants<'a>(&'a Path);
 
         impl MapSeekTarget<PathBuf> for PathDescendants<'_> {
             fn cmp_cursor(&self, key: &PathBuf) -> Ordering {

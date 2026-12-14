@@ -46,7 +46,7 @@
 //! without the freeze tells those no longer under the pointer. See
 //! [`HoveredListener`].
 
-use scheduler::Instant;
+use gpui_scheduler::Instant;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use crate::{

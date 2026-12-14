@@ -692,7 +692,7 @@ pub(crate) struct LineLayoutIndex {
 }
 
 impl LineLayoutCache {
-    pub fn new(
+    pub(super) fn new(
         platform_text_system: Arc<dyn PlatformTextSystem>,
         font_generation: Arc<AtomicUsize>,
     ) -> Self {
@@ -707,7 +707,7 @@ impl LineLayoutCache {
         }
     }
 
-    pub fn layout_index(&self) -> LineLayoutIndex {
+    pub(super) fn layout_index(&self) -> LineLayoutIndex {
         let font_generation = self.clear_if_font_generation_changed();
         let state = self.state.borrow();
         let frame = &state.current_frame;
@@ -718,7 +718,7 @@ impl LineLayoutCache {
         }
     }
 
-    pub fn reuse_layouts(&self, range: Range<LineLayoutIndex>) {
+    pub(super) fn reuse_layouts(&self, range: Range<LineLayoutIndex>) {
         let font_generation = self.clear_if_font_generation_changed();
         if range.start.font_generation != font_generation
             || range.end.font_generation != font_generation
@@ -748,7 +748,7 @@ impl LineLayoutCache {
         }
     }
 
-    pub fn truncate_layouts(&self, index: LineLayoutIndex) {
+    pub(super) fn truncate_layouts(&self, index: LineLayoutIndex) {
         let font_generation = self.clear_if_font_generation_changed();
         if index.font_generation != font_generation {
             return;
@@ -761,7 +761,7 @@ impl LineLayoutCache {
             .truncate(index.wrapped_lines_index);
     }
 
-    pub fn finish_frame(&self) {
+    pub(super) fn finish_frame(&self) {
         let _font_generation = self.clear_if_font_generation_changed();
         let LineLayoutCacheState {
             previous_frame,
@@ -770,7 +770,7 @@ impl LineLayoutCache {
         crate::fast::text::carry_over_line_layouts(previous_frame, current_frame);
     }
 
-    pub fn layout_wrapped_line<Text>(
+    pub(super) fn layout_wrapped_line<Text>(
         &self,
         text: Text,
         font_size: Pixels,
@@ -853,7 +853,7 @@ impl LineLayoutCache {
         }
     }
 
-    pub fn layout_line<Text>(
+    pub(super) fn layout_line<Text>(
         &self,
         text: Text,
         font_size: Pixels,
@@ -1008,13 +1008,21 @@ impl Hash for dyn AsCacheKeyRef + '_ {
 
 impl AsCacheKeyRef for CacheKey {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
+        let Self {
+            text,
+            font_size,
+            runs,
+            wrap_width,
+            max_lines,
+            force_width,
+        } = self;
         CacheKeyRef {
-            text: &self.text,
-            font_size: self.font_size,
-            runs: self.runs.as_slice(),
-            wrap_width: self.wrap_width,
-            max_lines: self.max_lines,
-            force_width: self.force_width,
+            text,
+            font_size: *font_size,
+            runs: runs.as_slice(),
+            wrap_width: *wrap_width,
+            max_lines: *max_lines,
+            force_width: *force_width,
         }
     }
 }
@@ -1056,7 +1064,7 @@ mod tests {
         let text = SharedString::from("let value = compute_something(argument_one, argument_two);");
         let runs = [TextRun {
             len: text.len(),
-            font: font(".ZedMono"),
+            font: font("Lilex"),
             ..Default::default()
         }];
 
@@ -1073,7 +1081,7 @@ mod tests {
         let shape = |text: &'static str| {
             let runs = [TextRun {
                 len: text.len(),
-                font: font(".ZedMono"),
+                font: font("Lilex"),
                 ..Default::default()
             }];
             text_system
@@ -1159,6 +1167,46 @@ mod tests {
             }],
             len: 0,
         }
+    }
+
+    /// A shaper can place a trailing zero-advance glyph, such as a zero-width space, a few ulps past
+    /// the line's width: cosmic-text sums word widths for the width but accumulates advances for
+    /// glyph positions. When that glyph is a wrap boundary, hit testing between the width and the
+    /// glyph used to panic (ZED-BW8, ZED-75K, ZED-81Z); it now hits the end of that row.
+    #[test]
+    fn index_for_position_past_line_width() {
+        let width = px(30.);
+        let past_width = px(30.).0.next_up();
+        let layout = WrappedLineLayout {
+            unwrapped_layout: Arc::new(LineLayout {
+                width,
+                len: "abc\u{200b}".len(),
+                ..make_layout(vec![
+                    glyph_at(0., 0),
+                    glyph_at(10., 1),
+                    glyph_at(20., 2),
+                    glyph_at(past_width, 3),
+                ])
+            }),
+            wrap_boundaries: SmallVec::from_slice(&[
+                WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 2,
+                },
+                WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 3,
+                },
+            ]),
+            wrap_width: Some(px(10.)),
+        };
+        let line_height = px(20.);
+        let at_width_in_second_row = point(width - px(20.), line_height + px(1.));
+
+        assert_eq!(
+            layout.index_for_position(at_width_in_second_row, line_height),
+            Err(3)
+        );
     }
 
     fn glyph_x_positions(layout: &LineLayout) -> Vec<f32> {

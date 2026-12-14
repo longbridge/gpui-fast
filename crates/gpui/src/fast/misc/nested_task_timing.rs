@@ -42,7 +42,7 @@ pub(crate) fn resume() -> Option<ActiveTiming> {
 mod tests {
     use std::{panic::Location, thread};
 
-    use scheduler::{Instant, SpawnTime};
+    use gpui_scheduler::{Instant, SpawnTime};
 
     use crate::profiler::{ThreadTimings, YieldTime};
 
@@ -54,8 +54,8 @@ mod tests {
             let inner = Location::caller();
             let mut timings = ThreadTimings::new(None, thread::current().id());
 
-            timings.update_running_task(SpawnTime(Instant::now()), outer);
-            timings.update_running_task(SpawnTime(Instant::now()), inner);
+            timings.update_running_task(SpawnTime(Instant::now()), outer, Instant::now());
+            timings.update_running_task(SpawnTime(Instant::now()), inner, Instant::now());
 
             let inner_timing = timings.save_task_timing(YieldTime(Instant::now()));
             assert!(std::ptr::eq(inner_timing.location, inner));
@@ -78,7 +78,11 @@ mod tests {
         thread::spawn(|| {
             let mut timings = ThreadTimings::new(None, thread::current().id());
             for _ in 0..3 {
-                timings.update_running_task(SpawnTime(Instant::now()), Location::caller());
+                timings.update_running_task(
+                    SpawnTime(Instant::now()),
+                    Location::caller(),
+                    Instant::now(),
+                );
                 timings.save_task_timing(YieldTime(Instant::now()));
                 assert!(timings.running.is_none());
             }

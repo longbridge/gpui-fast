@@ -1,4 +1,4 @@
-use scheduler::Instant;
+use gpui_scheduler::Instant;
 use std::{
     any::{TypeId, type_name},
     cell::{Cell, Ref, RefCell, RefMut},
@@ -58,10 +58,10 @@ use crate::{
     Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder,
     PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
-    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
-    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
-    WindowInvalidator, WindowingRequest,
+    Reservation, SharedString, SubscriberSet, Subscription, SvgRenderer, SystemNotification,
+    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, Window,
+    WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowInvalidator,
+    WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
 };
@@ -259,7 +259,7 @@ impl Application {
     /// [`div().role()`][crate::StatefulInteractiveElement::role]) silently
     /// no-op.
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview of
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview of
     /// the features this disables.
     pub fn new_inaccessible(platform: Rc<dyn Platform>) -> Self {
         let this = Self::with_platform(platform);
@@ -934,7 +934,7 @@ pub(crate) enum GpuiMode {
 
 impl GpuiMode {
     #[cfg(any(test, feature = "test-support"))]
-    pub fn test() -> Self {
+    fn test() -> Self {
         GpuiMode::Test {
             skip_drawing: false,
         }
@@ -1090,14 +1090,15 @@ impl App {
         asset_source: Arc<dyn AssetSource>,
         http_client: Arc<dyn HttpClient>,
     ) -> Rc<AppCell> {
-        let background_executor = platform.background_executor();
         let foreground_executor = platform.foreground_executor();
+        let background_executor = foreground_executor.background_executor();
         assert!(
             background_executor.is_main_thread(),
             "must construct App on main thread"
         );
         #[cfg(feature = "profiler")]
-        let foreground_journal = crate::profiler::journal::install_foreground_journal();
+        let foreground_journal =
+            crate::profiler::journal::install_foreground_journal(&background_executor);
         let synced_animation_epoch = background_executor.now();
 
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
@@ -1857,21 +1858,13 @@ impl App {
         self.platform.displays()
     }
 
-    /// Returns the primary display that will be used for new windows.
+    /// Returns the platform's primary display, if available.
+    ///
+    /// On Wayland, this always returns `None`, even when displays are connected.
+    /// Use [`Window::display`] to query an existing window's display or
+    /// [`Self::displays`] to enumerate the active displays.
     pub fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         self.platform.primary_display()
-    }
-
-    /// Returns whether `screen_capture_sources` may work.
-    pub fn is_screen_capture_supported(&self) -> bool {
-        self.platform.is_screen_capture_supported()
-    }
-
-    /// Returns a list of available screen capture sources.
-    pub fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        self.platform.screen_capture_sources()
     }
 
     /// Returns the display with the given ID, if one exists.
@@ -1966,7 +1959,9 @@ impl App {
     /// Invokes a handler when the system is about to sleep.
     ///
     /// The platform gives the process only a short time before suspending, so
-    /// handlers should record state or cancel work rather than start it.
+    /// handlers should record state or cancel work rather than start it. The
+    /// handler is invoked asynchronously, so it may not run until after the
+    /// system resumes, though always before the corresponding wake handler.
     pub fn on_system_sleep<F>(&self, mut callback: F) -> Subscription
     where
         F: 'static + FnMut(&mut App),
@@ -2395,7 +2390,10 @@ impl App {
                     return;
                 }
             }
-            _ => {}
+            Effect::Emit { .. }
+            | Effect::RefreshWindows
+            | Effect::Defer { .. }
+            | Effect::EntityCreated { .. } => {}
         };
 
         self.pending_effects.push_back(effect);
@@ -2554,7 +2552,11 @@ impl App {
         for window in self.windows.values_mut() {
             if let Some(window) = window.as_deref_mut() {
                 window.refreshing = true;
-                window.invalidator.set_dirty(true);
+                window.invalidator.set_dirty(
+                    true,
+                    #[cfg(feature = "profiler")]
+                    || window.window_profiler.now(),
+                );
             }
         }
     }

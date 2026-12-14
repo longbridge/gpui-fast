@@ -58,7 +58,7 @@ type TabIndex = isize;
 #[derive(Debug, Default, PartialEq, Eq, Clone, Ord, PartialOrd)]
 struct TabStopPath(smallvec::SmallVec<[TabIndex; 6]>);
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 struct TabStopNode {
     /// Path to access the node in the tree
     /// The final node in the list is a leaf node corresponding to an actual focus handle,
@@ -78,6 +78,15 @@ impl Ord for TabStopNode {
             .then(self.node_insertion_index.cmp(&other.node_insertion_index))
     }
 }
+
+/// Equality agrees with the ordering, which ignores `tab_stop` (upstream's fix).
+impl PartialEq for TabStopNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for TabStopNode {}
 
 impl PartialOrd for TabStopNode {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {

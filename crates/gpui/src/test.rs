@@ -65,6 +65,13 @@ pub fn apply_seed_to_proptest_config(
     config
 }
 
+/// Installs `env_logger` so that a failing test's output includes what it
+/// logged. `RUST_LOG` sets the filter; without it only errors are logged. Does
+/// nothing if the test process already has a logger.
+fn init_logger() {
+    env_logger::builder().is_test(true).try_init().ok();
+}
+
 /// Similar to [`run_test`], but only runs the callback once, allowing
 /// [`FnOnce`] callbacks. This is intended for use with the
 /// `gpui::property_test` macro and generally should not be used directly.
@@ -75,6 +82,7 @@ pub fn run_test_once<R>(
     seed: u64,
     test_fn: Box<dyn UnwindSafe + FnOnce(TestDispatcher) -> R>,
 ) -> R {
+    init_logger();
     let result = panic::catch_unwind(|| {
         let dispatcher = TestDispatcher::new(seed);
         let scheduler = dispatcher.scheduler().clone();
@@ -99,6 +107,7 @@ pub fn run_test(
     test_fn: &mut (dyn RefUnwindSafe + Fn(TestDispatcher, u64)),
     on_fail_fn: Option<fn()>,
 ) {
+    init_logger();
     let (seeds, is_multiple_runs) = calculate_seeds(num_iterations as u64, explicit_seeds);
 
     for seed in seeds {

@@ -114,7 +114,7 @@ export function prepare(config: ReleaseConfig, version: string, dest = DEST): vo
     }
     // zed-scap allows windows-capture 1.5, whose settings API is incompatible.
     // A direct registry constraint also reaches consumers without a root patch.
-    if (name === "gpui") {
+    if (name === "gpui" && manifest.features?.["screen-capture"]) {
       manifest.target ??= {};
       const windows = manifest.target['cfg(target_os = "windows")'] ??= {};
       windows.dependencies ??= {};
@@ -136,35 +136,9 @@ export function prepare(config: ReleaseConfig, version: string, dest = DEST): vo
       + `Use the core as \`gpui = { package = "gpui-fast", version = "${version}" }\` to preserve paths emitted by its macros.\n`);
   }
 
-  // cbindgen must read bundled inputs rather than a sibling registry package.
-  const apple = resolve(dest, "gpui_apple");
-  const bundled = resolve(apple, "src/fast/release_gpui/src");
-  mkdirSync(bundled, { recursive: true });
-  for (const file of ["scene.rs", "geometry.rs", "color.rs", "window.rs", "platform.rs"]) {
-    cpSync(resolve(ROOT, "crates/gpui/src", file), resolve(bundled, file));
-  }
-  for (const directory of ["window", "platform"]) {
-    cpSync(resolve(ROOT, "crates/gpui/src", directory), resolve(bundled, directory), { recursive: true });
-  }
-  const build = resolve(apple, "build.rs");
-  const original = readFileSync(build, "utf8");
-  const needle = '.join("../gpui")';
-  if (original.split(needle).length !== 2) {
-    throw new Error("gpui_apple build script changed; review bundled cbindgen inputs");
-  }
-  writeFileSync(build, "// Modified for gpui-fast releases: bundle cbindgen inputs inside this package.\n"
-    + original.replace(needle, '.join("src/fast/release_gpui")'));
-
-  const adapted = new Bun.Glob("**/*.rs").scanSync(resolve(dest, "gpui_wgpu/src"));
-  for (const file of [...adapted].map(path => resolve(dest, "gpui_wgpu/src", path))) {
-    const original = readFileSync(file, "utf8");
-    const source = adaptToReleasedWgpu(original);
-    if (source !== original) {
-      writeFileSync(file, `// Modified for gpui-fast releases: adapted to wgpu ${config.wgpu_version}.\n` + source);
-    }
-  }
-  console.warn(`wgpu: releasing against ${config.wgpu_version}, without upstream's unreleased`
-    + " Vulkan surface-drop fix (gfx-rs/wgpu#10230)");
+  // gpui_platform_apple finds gpui's sources through gpui's `links` metadata
+  // (DEP_GPUI_ROOT), so its cbindgen inputs need no bundling. Upstream now
+  // depends on registry wgpu, so no wgpu adaptation is needed either.
 
   // Apache-2.0 section 4(b) requires change notices in distributed copies.
   const upstream = readToml(resolve(ROOT, "UPSTREAM"));
@@ -174,7 +148,6 @@ export function prepare(config: ReleaseConfig, version: string, dest = DEST): vo
   for (const filename of changed) {
     const parts = relative(resolve(ROOT, "crates"), resolve(ROOT, filename)).split(sep);
     const distributed = [resolve(dest, ...parts)];
-    if (parts[0] === "gpui" && parts[1] === "src") distributed.push(resolve(bundled, ...parts.slice(2)));
     for (const file of distributed) {
       if (existsSync(file) && statSync(file).isFile() && [".rs", ".metal", ".wgsl", ".hlsl"].includes(extname(file))) {
         writeFileSync(file, "// Modified by Longbridge for gpui-fast.\n" + readFileSync(file, "utf8"));

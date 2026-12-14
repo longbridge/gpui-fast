@@ -11,11 +11,11 @@ pub(crate) struct TestDisplay {
 }
 
 impl TestDisplay {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::with_id(DisplayId(1))
     }
 
-    pub fn with_id(id: DisplayId) -> Self {
+    pub(super) fn with_id(id: DisplayId) -> Self {
         TestDisplay {
             id,
             uuid: uuid::Uuid::new_v4(),

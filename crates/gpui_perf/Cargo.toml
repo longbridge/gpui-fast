@@ -34,6 +34,10 @@ name = "views_frames"
 required-features = ["fast"]
 
 [[example]]
+name = "animated_image"
+required-features = ["fast"]
+
+[[example]]
 name = "native_webview"
 required-features = ["fast"]
 
@@ -61,19 +65,19 @@ required-features = ["fast", "upstream"]
 default = ["fast"]
 # Build against this repository's GPUI: the showcase, `--headless` and the
 # examples, with gpui-fast's counters.
-fast = ["dep:gpui_fast", "dep:gpui_platform_fast", "dep:gpui_wgpu"]
+fast = ["dep:gpui_fast", "dep:gpui_platform_fast", "dep:gpui_renderer_wgpu"]
 # Build the showcase against upstream GPUI instead, the official `gpui` crates
 # release (0.3.0), to compare the two on the same screens:
 # `cargo run -p gpui_perf --release --features upstream`, or with
 # `--no-default-features` too, to skip building this repository's GPUI.
-upstream = ["dep:gpui_upstream", "dep:gpui_platform_upstream", "gpui_fast?/windows-manifest-provided-by-host"]
+upstream = ["dep:gpui_upstream", "dep:gpui_platform_upstream", "gpui_platform_fast?/windows-manifest-provided-by-host"]
 
 [dependencies]
 # Named `gpui_fast` and `gpui_platform_fast` so that either GPUI can be named
 # `gpui` by the crate roots; see `src/main.rs`.
 gpui_fast = { package = "gpui", path = "../gpui", default-features = false, features = ["test-support"], optional = true }
 gpui_platform_fast = { package = "gpui_platform", path = "../gpui_platform", default-features = false, features = ["font-kit", "wayland", "x11"], optional = true }
-gpui_wgpu = { workspace = true, optional = true }
+gpui_renderer_wgpu = { workspace = true, optional = true }
 gpui_upstream = { package = "gpui", version = "=0.3.0", optional = true }
 gpui_platform_upstream = { package = "gpui_platform", version = "=0.3.0", features = ["font-kit", "x11", "wayland"], optional = true }
 serde.workspace = true
@@ -85,6 +89,7 @@ smol.workspace = true
 # its own wgpu device drawing into a native surface on Linux.
 [dev-dependencies]
 anyhow.workspace = true
+image.workspace = true
 log.workspace = true
 raw-window-handle.workspace = true
 
