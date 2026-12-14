@@ -574,6 +574,9 @@ impl Window {
             .into_iter()
             .map(|gap| self.cached_gap(gap, cx))
             .collect::<Option<Vec<_>>>()?;
+        // As in `splice_layout`: keep the reused parts' reads in the window's
+        // entity subscriptions and in any enclosing dependency recording.
+        cx.replay_dependencies(&self.rendered_frame.retained.records[previous].dependencies);
         Some(Splice {
             previous,
             entity_updates,

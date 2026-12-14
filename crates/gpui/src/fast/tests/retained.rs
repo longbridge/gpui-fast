@@ -2956,6 +2956,53 @@ fn a_cached_view_is_built_again_unless_only_cached_views_in_it_changed() {
     nested.assert_full_redraw_draws(&drawn);
 }
 
+/// Replaying a spliced cached view's dependencies keeps both the view itself
+/// and its clean nested views subscribed to the window when an enclosing view
+/// is rebuilt.
+#[test]
+fn a_spliced_cached_view_keeps_its_clean_children_subscribed_to_window() {
+    let mut nested = Nested::new();
+    let (first, second, panel) = (
+        nested.cells[0].clone(),
+        nested.cells[1].clone(),
+        nested.panel.clone(),
+    );
+    let root = nested.window.root(&mut nested.cx).unwrap();
+    let before = nested.builds();
+    nested.cx.update(|cx| {
+        // Rebuild the root so it cannot replay the cached views' dependencies.
+        root.update(cx, |_, cx| cx.notify());
+        first.update(cx, |_, cx| cx.notify());
+    });
+    assert_eq!(
+        nested.builds(),
+        [before[0], before[1], before[2] + 1, before[3], before[4]],
+        "both cached ancestors were spliced around the notified cell"
+    );
+
+    // The test app draws dirty windows as it flushes effects. No manual draw
+    // here: each notification must itself invalidate the window.
+    second.update(&mut nested.cx, |_, cx| cx.notify());
+    assert_eq!(
+        nested.builds(),
+        [
+            before[0],
+            before[1],
+            before[2] + 1,
+            before[3] + 1,
+            before[4]
+        ],
+        "the clean sibling stayed subscribed and spliced the cached ancestors"
+    );
+
+    panel.update(&mut nested.cx, |_, cx| cx.notify());
+    assert_eq!(
+        nested.builds()[..4],
+        [before[0], before[1] + 1, before[2] + 1, before[3] + 1],
+        "the spliced cached parent stayed subscribed"
+    );
+}
+
 struct TextLeaf {
     builds: Rc<Cell<usize>>,
 }
