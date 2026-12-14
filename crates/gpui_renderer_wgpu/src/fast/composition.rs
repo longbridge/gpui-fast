@@ -68,6 +68,6 @@ impl WgpuRenderer {
         let context = context_ref
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("GPU context is not initialized"))?;
-        self.replace_surface(window, config, &context.instance)
+        self.replace_surface_checked(window, config, &context.instance, Some(&context.adapter))
     }
 }
