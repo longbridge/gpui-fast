@@ -12,7 +12,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use gpui_apple::display_link::DisplayLinkFrames;
+use gpui_platform_apple::display_link::DisplayLinkFrames;
 use parking_lot::Mutex;
 
 use crate::window::{FrameSource, MacWindowState};
