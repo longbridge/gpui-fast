@@ -2058,7 +2058,7 @@ const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
     bitmaps: ColorBitmapSupport::NotDrawn,
 };
 
-fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
+pub(crate) fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
     FontFaceInfo::from_tables(|tag| font_table(font_face, tag), COLOR_GLYPH_SUPPORT)
 }
 

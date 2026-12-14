@@ -54,7 +54,7 @@ pub(crate) struct WindowsWindowState {
     pub(crate) border_offset: WindowBorderOffset,
     pub(crate) window_theme: RefCell<Option<Owned<HTHEME>>>,
     pub(crate) appearance: Cell<WindowAppearance>,
-    background_appearance: Cell<WindowBackgroundAppearance>,
+    pub(crate) background_appearance: Cell<WindowBackgroundAppearance>,
     pub(crate) scale_factor: Cell<f32>,
     pub(crate) restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 

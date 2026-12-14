@@ -407,6 +407,10 @@ impl D3D11Renderer {
             .as_ref()
             .context("offscreen renderers have no swap chain to present")?;
         let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+        #[allow(
+            irrefutable_let_patterns,
+            reason = "fast: one variant without headless-renderer"
+        )]
         if let RenderTargetKind::Window { hwnd, .. } = self.target {
             crate::fast::on_present(hwnd, self.direct_composition.is_some(), result.0);
         }
@@ -1112,7 +1116,7 @@ impl DirectXResources {
 }
 
 impl DirectXRenderPipelines {
-    fn new(device: &ID3D11Device) -> Result<Self> {
+    pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
         let shadow_pipeline = PipelineState::new(
             device,
             "shadow_pipeline",
@@ -1205,7 +1209,7 @@ impl DirectComposition {
 }
 
 impl DirectXGlobalElements {
-    fn new(device: &ID3D11Device) -> Result<Self> {
+    pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
 

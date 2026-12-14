@@ -181,7 +181,7 @@ fn region(rects: &[RECT]) -> HRGN {
 
 /// The GPUI window popup window `hwnd` hands its input to.
 fn window_of(hwnd: HWND) -> HWND {
-    HWND(unsafe { get_window_long(hwnd, GWLP_USERDATA) } as *mut c_void)
+    HWND(get_window_long(hwnd, GWLP_USERDATA) as *mut c_void)
 }
 
 fn register() {

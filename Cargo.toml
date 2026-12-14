@@ -45,7 +45,7 @@ async-io = "2.6"
 async-process = "2.6"
 icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 xkbcommon = { version = "0.9", default-features = false }
-wasm_thread = { git = "https://github.com/zed-industries/wasm_thread", rev = "0cf96c7708dfb97ccf3da50347e25edcf75d6937", features = ["es_modules"] }
+wasm_thread = { git = "https://github.com/zed-industries/wasm_thread", rev = "0cf96c7708dfb97ccf3da50347e25edcf75d6937", version = "0.3", features = ["es_modules"] }
 tracing-subscriber = "0.3"
 taffy = { version = "=0.16.1", default-features = false }
 oo7 = { version = "0.7.3", default-features = false }
