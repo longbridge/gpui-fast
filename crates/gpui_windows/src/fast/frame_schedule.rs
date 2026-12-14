@@ -202,6 +202,9 @@ pub(crate) fn frame_waker(window: &WindowsWindow) -> Option<Rc<dyn Fn()>> {
 }
 
 pub(crate) fn schedule_frame(window: &WindowsWindow) {
+    if window.state.fast_teardown.destroyed() {
+        return;
+    }
     window.state.fast_frame_request.request();
 }
 
