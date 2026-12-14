@@ -8,7 +8,8 @@
 //!
 //! Prints one line, `scenario=… fps=… process_cpu=… main_cpu=…
 //! main_ms_per_frame=… composited=… active=…`, after measuring for
-//! `seconds` (5 by default) past a second of warm-up.
+//! `seconds` (5 by default) past a second of warm-up. The CPU columns read 0
+//! off Unix.
 //!
 //! ```text
 //! cargo run -p gpui_perf --example animated_image --release -- one
@@ -149,16 +150,14 @@ fn keep_scrolling(window: &mut Window, frame: Rc<Cell<u32>>) {
 #[derive(Clone, Copy)]
 enum CpuClock {
     Process,
-    Thread,
+    MainThread,
 }
 
-/// CPU time spent by the process or the calling thread. Reported as zero on
-/// platforms without `clock_gettime` CPU clocks (Windows).
 #[cfg(unix)]
 fn cpu_time(clock: CpuClock) -> Duration {
     let clock = match clock {
         CpuClock::Process => libc::CLOCK_PROCESS_CPUTIME_ID,
-        CpuClock::Thread => libc::CLOCK_THREAD_CPUTIME_ID,
+        CpuClock::MainThread => libc::CLOCK_THREAD_CPUTIME_ID,
     };
     let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: `clock_gettime` fills in the whole struct when it returns 0.
@@ -172,7 +171,7 @@ fn cpu_time(clock: CpuClock) -> Duration {
 }
 
 #[cfg(not(unix))]
-fn cpu_time(_clock: CpuClock) -> Duration {
+fn cpu_time(_: CpuClock) -> Duration {
     Duration::ZERO
 }
 
@@ -218,7 +217,7 @@ fn main() {
                 .update(cx, |_, window, _| window.reset_layout_stats())
                 .unwrap();
             let process_start = cpu_time(CpuClock::Process);
-            let main_start = cpu_time(CpuClock::Thread);
+            let main_start = cpu_time(CpuClock::MainThread);
             cx.background_executor().timer(measured).await;
             window
                 .update(cx, |_, window, cx| {
@@ -226,7 +225,7 @@ fn main() {
                     let stats = window.layout_stats();
                     let frames = stats.frames.max(1) as f64;
                     let process = cpu_time(CpuClock::Process) - process_start;
-                    let main = cpu_time(CpuClock::Thread) - main_start;
+                    let main = cpu_time(CpuClock::MainThread) - main_start;
                     println!(
                         "scenario={} fps={:.1} process_cpu={:.2} main_cpu={:.2} \
                          main_ms_per_frame={:.3} composited={:.2} active={}",
