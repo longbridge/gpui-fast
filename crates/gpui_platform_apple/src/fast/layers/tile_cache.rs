@@ -15,8 +15,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_util::collections::{FxHashMap, FxHashSet};
 use gpui::{LayerKey, Scene, SceneLayers, TileCoord, decode_layer_tile};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
