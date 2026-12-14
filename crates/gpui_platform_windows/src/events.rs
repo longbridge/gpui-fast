@@ -1418,6 +1418,7 @@ impl WindowsWindowInner {
     // update completes, as activation does. The state is read at delivery so
     // a burst of messages collapses to the final value.
     fn report_visibility(self: &Rc<Self>) {
+        crate::fast::frame_schedule::wake_held_request(self);
         if self.state.last_visibility.get().is_none() {
             return;
         }

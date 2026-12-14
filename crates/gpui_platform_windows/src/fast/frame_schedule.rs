@@ -27,6 +27,12 @@ use windows::Win32::{
 /// How long a touchpad contact keeps Direct Manipulation updating before its gesture starts.
 const CONTACT_POLL: Duration = Duration::from_secs(1);
 
+/// How long the worker sleeps at most while a window it skipped, because it could not be presented,
+/// still has a frame request. Showing or restoring a window wakes the worker for it at once
+/// ([`wake_held_request`]); this covers what sends the window no message, such as DWM uncloaking it
+/// when the user switches back to its virtual desktop.
+const UNPRESENTABLE_RETRY: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 pub(crate) struct FrameWake {
     pending: parking_lot::Mutex<bool>,
@@ -40,18 +46,28 @@ impl FrameWake {
         self.changed.notify_all();
     }
 
-    pub(crate) fn wait(&self, stopped: &AtomicBool, device_notifications: bool) -> bool {
+    /// Waits for a request, or for `retry` when it is given.
+    pub(crate) fn wait(
+        &self,
+        stopped: &AtomicBool,
+        device_notifications: bool,
+        retry: Option<Duration>,
+    ) -> bool {
+        // Keep recovery available if Windows cannot register a device notification.
+        let recovery = (!device_notifications).then_some(Duration::from_secs(1));
+        let limit = match (retry, recovery) {
+            (Some(retry), Some(recovery)) => Some(retry.min(recovery)),
+            (retry, recovery) => retry.or(recovery),
+        };
         let mut pending = self.pending.lock();
         while !*pending && !stopped.load(Ordering::Acquire) {
-            if device_notifications {
-                self.changed.wait(&mut pending);
-            } else if self
-                .changed
-                .wait_for(&mut pending, Duration::from_secs(1))
-                .timed_out()
-            {
-                // Keep recovery available if Windows cannot register a device notification.
-                break;
+            match limit {
+                None => self.changed.wait(&mut pending),
+                Some(limit) => {
+                    if self.changed.wait_for(&mut pending, limit).timed_out() {
+                        break;
+                    }
+                }
             }
         }
         if stopped.load(Ordering::Acquire) {
@@ -92,6 +108,21 @@ impl FrameRequest {
     pub(crate) fn take(&self) -> bool {
         self.pending.swap(false, Ordering::AcqRel)
     }
+
+    /// Whether the worker, skipping a window it cannot present, leaves a request of it pending.
+    /// The window's later requests coalesce into that one and wake nothing, so the worker has to
+    /// look at the window again by itself.
+    fn held_while_unpresentable(&self, presentable: bool) -> bool {
+        !presentable && self.pending.load(Ordering::Acquire)
+    }
+
+    /// Wakes the worker for a request still pending, which may have been left while the window could
+    /// not be presented.
+    fn wake_if_pending(&self) {
+        if self.pending.load(Ordering::Acquire) {
+            self.wake.request();
+        }
+    }
 }
 
 /// The VSync worker's side of the schedule: its wake, and the device-removal registration
@@ -99,16 +130,33 @@ impl FrameRequest {
 pub(crate) struct Worker {
     wake: Arc<FrameWake>,
     device_wake: Option<DeviceWake>,
+    /// A window skipped on the last pass, because it could not be presented, still has a request.
+    retry: Cell<bool>,
 }
 
 impl Worker {
     pub(crate) fn new(wake: Arc<FrameWake>, device: &ID3D11Device) -> Self {
         let device_wake = DeviceWake::start(device, &wake);
-        Self { wake, device_wake }
+        Self {
+            wake,
+            device_wake,
+            retry: Cell::new(false),
+        }
     }
 
     pub(crate) fn wait(&self, stopped: &AtomicBool) -> bool {
-        self.wake.wait(stopped, self.device_wake.is_some())
+        let retry = self.retry.replace(false).then_some(UNPRESENTABLE_RETRY);
+        self.wake.wait(stopped, self.device_wake.is_some(), retry)
+    }
+
+    /// Called for each window before the pass skips the ones that cannot be presented
+    /// (`WindowVisibility::Hidden`). Such a window keeps its request for when it can be presented,
+    /// and its later requests coalesce into that one and wake nothing, so the worker looks again
+    /// after [`UNPRESENTABLE_RETRY`] for as long as one is left waiting.
+    pub(crate) fn note_presentable(&self, presentable: bool, request: &FrameRequest) {
+        if request.held_while_unpresentable(presentable) {
+            self.retry.set(true);
+        }
     }
 
     /// Registers for removal of the device that replaced a lost one.
@@ -147,6 +195,21 @@ impl WatchedDevice {
     pub(crate) fn device(&self) -> ID3D11Device {
         self.0.lock().0.clone()
     }
+}
+
+/// After the window was shown, hidden, minimized or restored, or the worker saw it become presentable
+/// or stop being so: wakes the worker for a request the window made while it could not be presented,
+/// once the change has applied (`WM_SHOWWINDOW` comes before the window is visible).
+pub(crate) fn wake_held_request(window: &Rc<WindowsWindowInner>) {
+    // `WM_SIZE` comes here too, many times during a resize; most find nothing pending.
+    if !window.state.fast_frame_request.pending.load(Ordering::Acquire) {
+        return;
+    }
+    let request = window.state.fast_frame_request.clone();
+    window
+        .executor
+        .spawn(async move { request.wake_if_pending() })
+        .detach();
 }
 
 pub(crate) fn frame_wake(coordinator: &DrawCoordinator) -> Arc<FrameWake> {
@@ -286,7 +349,7 @@ pub(crate) fn update_manipulation(handler: &DirectManipulationHandler) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameRequest, FrameWake};
+    use super::{FrameRequest, FrameWake, UNPRESENTABLE_RETRY, Worker};
     use std::{
         sync::{
             Arc,
@@ -294,8 +357,71 @@ mod tests {
             mpsc,
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
+
+    /// A worker without a device notification, so a wait it isn't asked to cut short lasts the
+    /// one-second recovery interval.
+    fn worker(wake: &Arc<FrameWake>) -> Worker {
+        Worker {
+            wake: wake.clone(),
+            device_wake: None,
+            retry: Default::default(),
+        }
+    }
+
+    /// Waits as the worker does and says whether it came back for the retry rather than for
+    /// recovery.
+    fn waits_for_retry(worker: &Worker, stop: &AtomicBool) -> bool {
+        let started = Instant::now();
+        assert!(worker.wait(stop));
+        let waited = started.elapsed();
+        waited >= UNPRESENTABLE_RETRY && waited < Duration::from_millis(900)
+    }
+
+    #[test]
+    fn a_request_left_on_an_unpresentable_window_is_looked_at_again() {
+        let wake = Arc::new(FrameWake::default());
+        let worker = worker(&wake);
+        let hidden = FrameRequest::new(wake.clone());
+        let visible = FrameRequest::new(wake.clone());
+        let stop = AtomicBool::new(false);
+        hidden.request();
+        assert!(worker.wait(&stop));
+        for _ in 0..2 {
+            // The pass skips the hidden window and leaves its request pending; a visible window
+            // without a request doesn't undo that.
+            Worker::note_presentable(&worker, false, &hidden);
+            Worker::note_presentable(&worker, true, &visible);
+            // The hidden window's next request coalesces into the pending one and wakes nothing,
+            hidden.request();
+            assert!(!*wake.pending.lock());
+            // so the worker comes back by itself to look at it again.
+            assert!(waits_for_retry(&worker, &stop));
+        }
+        // Once the window can be presented, the pass takes its request and stops looking.
+        Worker::note_presentable(&worker, true, &hidden);
+        assert!(hidden.take());
+        assert!(!worker.retry.get());
+        // Its next request wakes the worker again.
+        hidden.request();
+        assert!(*wake.pending.lock());
+    }
+
+    #[test]
+    fn showing_a_window_wakes_the_worker_for_its_pending_request() {
+        let wake = Arc::new(FrameWake::default());
+        let request = FrameRequest::new(wake.clone());
+        let stop = AtomicBool::new(false);
+        request.wake_if_pending();
+        assert!(!*wake.pending.lock());
+        request.request();
+        assert!(wake.wait(&stop, true, None));
+        request.wake_if_pending();
+        assert!(*wake.pending.lock());
+        assert!(wake.wait(&stop, true, None));
+        assert!(request.take());
+    }
 
     #[test]
     fn window_registration_schedules_initial_frame() {
@@ -304,14 +430,14 @@ mod tests {
             let request = FrameRequest::new(wake.clone());
             if requested {
                 request.request();
-                assert!(wake.wait(&AtomicBool::new(false), true));
+                assert!(wake.wait(&AtomicBool::new(false), true, None));
             }
             if consumed {
                 assert!(request.take());
             }
             request.start();
             assert!(*wake.pending.lock());
-            assert!(wake.wait(&AtomicBool::new(false), true));
+            assert!(wake.wait(&AtomicBool::new(false), true, None));
             assert!(request.take());
             assert!(!request.take());
             assert!(!*wake.pending.lock());
@@ -328,7 +454,7 @@ mod tests {
         assert!(first.take());
         assert!(!first.take());
         assert!(!second.take());
-        assert!(wake.wait(&AtomicBool::new(false), true));
+        assert!(wake.wait(&AtomicBool::new(false), true, None));
         assert!(!*wake.pending.lock());
     }
 
@@ -341,7 +467,7 @@ mod tests {
             let wake = wake.clone();
             let stop = stop.clone();
             thread::spawn(move || {
-                tx.send(wake.wait(&stop, true)).unwrap();
+                tx.send(wake.wait(&stop, true, None)).unwrap();
             })
         };
         assert!(matches!(
@@ -364,7 +490,7 @@ mod tests {
             let wake = wake.clone();
             let tx = tx.clone();
             thread::spawn(move || {
-                tx.send((old, wake.wait(&stop, true))).unwrap();
+                tx.send((old, wake.wait(&stop, true, None))).unwrap();
             })
         });
         old_stop.store(true, Ordering::Release);

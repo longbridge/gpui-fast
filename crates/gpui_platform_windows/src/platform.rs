@@ -516,6 +516,11 @@ impl WindowsPlatform {
                             }
                             .log_err();
                         }
+                        crate::fast::frame_schedule::Worker::note_presentable(
+                            &fast_worker,
+                            presentable,
+                            &hwnd.fast_frame_request,
+                        );
                         if !presentable {
                             // A hidden, minimized or cloaked window gets no
                             // frames until it can be seen, as `WindowVisibility::Hidden`
