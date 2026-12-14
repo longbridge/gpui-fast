@@ -167,35 +167,34 @@ fn main() {
         if !example_support::load_fonts(cx) {
             return;
         }
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    focus: true,
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(800.), px(600.)),
-                        cx,
-                    ))),
-                    inactive_frame_interval: None,
-                    ..Default::default()
-                },
-                |_, cx| {
-                    cx.new(|_| Feed {
-                        scenario,
-                        gifs: gifs(scenario),
-                    })
-                },
-            )
-            .unwrap();
-        cx.activate(true);
-        if scenario == Scenario::Scroll {
-            window
-                .update(cx, |_, window, _| {
-                    keep_scrolling(window, Rc::new(Cell::new(0)))
+        let opening = cx.open_window(
+            WindowOptions {
+                focus: true,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(800.), px(600.)),
+                    cx,
+                ))),
+                inactive_frame_interval: None,
+                ..Default::default()
+            },
+            move |_, cx| {
+                cx.new(|_| Feed {
+                    scenario,
+                    gifs: gifs(scenario),
                 })
-                .unwrap();
-        }
+            },
+        );
+        cx.activate(true);
         cx.spawn(async move |cx| {
+            let window = opening.await.unwrap();
+            if scenario == Scenario::Scroll {
+                window
+                    .update(cx, |_, window, _| {
+                        keep_scrolling(window, Rc::new(Cell::new(0)))
+                    })
+                    .unwrap();
+            }
             cx.background_executor().timer(WARMUP).await;
             window
                 .update(cx, |_, window, _| window.reset_layout_stats())
