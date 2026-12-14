@@ -9,10 +9,10 @@ use crate::{
     StrikethroughStyle, TextLayout, TextLayoutInner, TextOverflow, TextRun, TextStyle,
     TruncateFrom, UnderlineStyle, WhiteSpace, Window, WindowTextSystem, WrappedLine,
 };
+use gpui_scheduler::Instant;
 use gpui_util::ResultExt as _;
 use gpui_util::collections::{FxHashMap, FxHasher};
 use parking_lot::Mutex;
-use scheduler::Instant;
 use smallvec::SmallVec;
 use std::{
     any::Any,

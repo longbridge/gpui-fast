@@ -8,7 +8,10 @@
 
 use std::sync::Arc;
 
-use gpui::{App, FontFeatures, Global, Hsla, Pixels, Window, WindowAppearance, hsla, px, rgb};
+use gpui::{
+    App, FontFeatureTag, FontFeatures, Global, Hsla, Pixels, Window, WindowAppearance, hsla, px,
+    rgb,
+};
 
 #[derive(Clone)]
 pub struct Theme {
@@ -163,7 +166,7 @@ impl Theme {
 }
 
 fn tabular_numbers() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+    FontFeatures::new([(FontFeatureTag::new(*b"tnum").unwrap(), 1)])
 }
 
 /// The theme, for elements to read their colors from.

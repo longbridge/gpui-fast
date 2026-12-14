@@ -1,9 +1,9 @@
 //! Glyph painting that works out a run's rendering once, not once a glyph.
 
 use crate::{
-    App, AtlasTile, Bounds, ContentMask, DecorationRun, DevicePixels, FontId, GlyphId, Hsla,
-    IsZero, MonochromeSprite, Pixels, Point, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Size, SubpixelSprite, Window, util::round_half_toward_zero,
+    AtlasTile, Bounds, ContentMask, DecorationRun, DevicePixels, FontId, GlyphId, Hsla, IsZero,
+    MonochromeSprite, Pixels, Point, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
+    ScaledPixels, Size, SubpixelSprite, Window, util::round_half_toward_zero,
 };
 use anyhow::Result;
 use std::borrow::Cow;
@@ -210,7 +210,9 @@ impl Window {
                     let tile = self
                         .sprite_atlas
                         .get_or_insert_with(params.clone().into(), &mut || {
-                            let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
+                            let (size, bytes) = self
+                                .text_system()
+                                .rasterize_glyph_with_bounds(&params, raster_bounds)?;
                             Ok(Some((size, Cow::Owned(bytes))))
                         })?
                         .expect("Callback above only errors or returns Some");
@@ -483,19 +485,20 @@ const BOUNDING_BOXES: usize = 16;
 #[inline]
 pub(crate) fn bounding_box(
     window: &mut Window,
-    cx: &App,
     font_id: FontId,
     font_size: Pixels,
 ) -> Bounds<Pixels> {
-    let boxes = &mut window.fast_glyph_bounds.bounding_boxes;
-    if let Some((_, _, bounds)) = boxes
+    if let Some((_, _, bounds)) = window
+        .fast_glyph_bounds
+        .bounding_boxes
         .iter()
         .rev()
         .find(|(id, size, _)| *id == font_id && *size == font_size)
     {
         return *bounds;
     }
-    let bounds = cx.text_system().bounding_box(font_id, font_size);
+    let bounds = window.text_system().bounding_box(font_id, font_size);
+    let boxes = &mut window.fast_glyph_bounds.bounding_boxes;
     if boxes.len() == BOUNDING_BOXES {
         boxes.remove(0);
     }

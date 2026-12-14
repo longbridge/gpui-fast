@@ -346,9 +346,8 @@ fn load_fonts(cx: &App) {
 }
 
 fn new_context() -> HeadlessAppContext {
-    let text_system = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(
-        "IBM Plex Sans",
-    ));
+    let text_system =
+        Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts("IBM Plex Sans"));
     let mut cx = HeadlessAppContext::with_asset_source(
         text_system,
         Arc::new(crate::scenarios::scroll::ScenarioAssets),

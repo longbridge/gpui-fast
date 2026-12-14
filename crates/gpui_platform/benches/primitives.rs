@@ -330,7 +330,7 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
             }),
             Kind::Underline => scene.insert_primitive(gpui::Underline {
                 order: 0,
-                pad: 0,
+                wave_thickness: gpui::ScaledPixels(0.),
                 bounds,
                 content_mask,
                 color: rectangle.color,

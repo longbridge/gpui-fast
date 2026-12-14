@@ -103,7 +103,7 @@ struct Specimen {
 }
 
 impl Specimen {
-    pub fn new(id: usize) -> Self {
+    fn new(id: usize) -> Self {
         let string = SharedString::new_static("The quick brown fox jumps over the lazy dog");
         let id_string = format!("specimen-{}", id);
         let id = ElementId::Name(id_string.into());
@@ -116,12 +116,12 @@ impl Specimen {
         }
     }
 
-    pub fn invert(mut self) -> Self {
+    fn invert(mut self) -> Self {
         self.invert = !self.invert;
         self
     }
 
-    pub fn scale(mut self, scale: f32) -> Self {
+    fn scale(mut self, scale: f32) -> Self {
         self.scale = scale;
         self
     }
@@ -174,7 +174,7 @@ struct CharacterGrid {
 }
 
 impl CharacterGrid {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             scale: 1.0,
             invert: false,
@@ -182,7 +182,7 @@ impl CharacterGrid {
         }
     }
 
-    pub fn scale(mut self, scale: f32) -> Self {
+    fn scale(mut self, scale: f32) -> Self {
         self.scale = scale;
         self
     }
@@ -269,13 +269,7 @@ impl TextExample {
     }
 }
 
-const FONT_FAMILIES: [&str; 5] = [
-    ".ZedMono",
-    ".SystemUIFont",
-    "Menlo",
-    "Monaco",
-    "Courier New",
-];
+const FONT_FAMILIES: [&str; 5] = ["Lilex", ".SystemUIFont", "Menlo", "Monaco", "Courier New"];
 
 impl Render for TextExample {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -404,7 +398,7 @@ fn run_example() {
             |_window, cx| {
                 cx.new(|_cx| TextExample {
                     next_id: 0,
-                    font_family: ".ZedMono".into(),
+                    font_family: "Lilex".into(),
                 })
             },
         );

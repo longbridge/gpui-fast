@@ -137,7 +137,7 @@ export function prepare(config: ReleaseConfig, version: string, dest = DEST): vo
   }
 
   // cbindgen must read bundled inputs rather than a sibling registry package.
-  const apple = resolve(dest, "gpui_apple");
+  const apple = resolve(dest, "gpui_platform_apple");
   const bundled = resolve(apple, "src/fast/release_gpui/src");
   mkdirSync(bundled, { recursive: true });
   for (const file of ["scene.rs", "geometry.rs", "color.rs", "window.rs", "platform.rs"]) {
@@ -150,13 +150,13 @@ export function prepare(config: ReleaseConfig, version: string, dest = DEST): vo
   const original = readFileSync(build, "utf8");
   const needle = '.join("../gpui")';
   if (original.split(needle).length !== 2) {
-    throw new Error("gpui_apple build script changed; review bundled cbindgen inputs");
+    throw new Error("gpui_platform_apple build script changed; review bundled cbindgen inputs");
   }
   writeFileSync(build, "// Modified for gpui-fast releases: bundle cbindgen inputs inside this package.\n"
     + original.replace(needle, '.join("src/fast/release_gpui")'));
 
-  const adapted = new Bun.Glob("**/*.rs").scanSync(resolve(dest, "gpui_wgpu/src"));
-  for (const file of [...adapted].map(path => resolve(dest, "gpui_wgpu/src", path))) {
+  const adapted = new Bun.Glob("**/*.rs").scanSync(resolve(dest, "gpui_renderer_wgpu/src"));
+  for (const file of [...adapted].map(path => resolve(dest, "gpui_renderer_wgpu/src", path))) {
     const original = readFileSync(file, "utf8");
     const source = adaptToReleasedWgpu(original);
     if (source !== original) {

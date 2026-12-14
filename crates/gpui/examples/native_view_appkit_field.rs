@@ -201,7 +201,7 @@ mod example {
         unsafe { msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()] }
     }
 
-    pub fn run() {
+    pub(super) fn run() {
         gpui_platform::application().run(|cx: &mut App| {
             if !crate::example_support::load_fonts(cx) {
                 return;

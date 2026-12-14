@@ -3,7 +3,7 @@ mod keyboard;
 mod keystroke;
 mod platform_info;
 
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 #[expect(missing_docs)]
 pub mod layer_shell;
 
@@ -19,23 +19,6 @@ mod test;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 mod visual_test;
 
-#[cfg(all(
-    feature = "screen-capture",
-    any(target_os = "windows", target_os = "linux", target_os = "freebsd",)
-))]
-pub mod scap_screen_capture;
-
-#[cfg(all(
-    any(target_os = "windows", target_os = "linux"),
-    feature = "screen-capture"
-))]
-pub(crate) type PlatformScreenCaptureFrame = scap::frame::Frame;
-#[cfg(not(feature = "screen-capture"))]
-pub(crate) type PlatformScreenCaptureFrame = ();
-#[cfg(all(target_os = "macos", feature = "screen-capture"))]
-pub(crate) type PlatformScreenCaptureFrame =
-    objc2_core_foundation::CFRetained<objc2_core_video::CVImageBuffer>;
-
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
@@ -50,14 +33,14 @@ use anyhow::bail;
 use anyhow::{Context as _, Result};
 use async_task::Runnable;
 use futures::channel::oneshot;
+use gpui_scheduler::Instant;
+pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::{DynamicImage, Frame, Rgba};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use scheduler::Instant;
-pub use scheduler::RunnableMeta;
 use schemars::JsonSchema;
 use seahash::SeaHasher;
 use serde::{Deserialize, Serialize};
@@ -74,7 +57,10 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use strum::EnumIter;
 use uuid::Uuid;
@@ -175,7 +161,7 @@ pub enum ActivationPolicy {
 pub(crate) use test::*;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream};
+pub use test::TestDispatcher;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
@@ -202,106 +188,141 @@ impl ActivityGuard {
     }
 }
 
-// TODO(jk): return an enum instead of a string
-/// Return which compositor we're guessing we'll use.
-/// Does not attempt to connect to the given compositor.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-#[inline]
-pub fn guess_compositor() -> &'static str {
-    if std::env::var_os("ZED_HEADLESS").is_some() {
-        return "headless";
-    }
-    GraphicalEnvironment::detect().guess_compositor()
-}
+cfg_select! {
+    any(target_os = "linux", target_os = "freebsd") => {
+        /// The graphical session to connect to: the variables that locate its display server, as
+        /// some process sees them.
+        ///
+        /// A long-running process can outlive the graphical session it was started in, so a
+        /// platform that attaches to a display server later can be given a fresher environment than
+        /// its own. While connected, programs the platform launches (for example to open a URL) get
+        /// these variables instead of the ones this process started with. Apply
+        /// [`App::graphical_environment`] to the programs an app launches, for the same reason.
+        #[derive(Clone, Debug, Default)]
+        pub struct GraphicalEnvironment {
+            /// `WAYLAND_DISPLAY`: a socket name relative to `xdg_runtime_dir`, or an absolute path.
+            pub wayland_display: Option<OsString>,
+            /// `DISPLAY`: the X11 display name.
+            pub x11_display: Option<OsString>,
+            /// `XDG_RUNTIME_DIR`: the directory containing Wayland sockets.
+            pub xdg_runtime_dir: Option<OsString>,
+            /// `XDG_CURRENT_DESKTOP`: the session's desktop environment, such as `ubuntu:GNOME`.
+            ///
+            /// Only reported by [`GraphicalEnvironment::desktop_environment`];
+            /// [`GraphicalEnvironment::apply_to`] leaves it alone.
+            pub current_desktop: Option<OsString>,
+            /// `XDG_ACTIVATION_TOKEN`: lets the first window take focus on Wayland.
+            ///
+            /// A platform takes this process's token from its environment when it's created, and
+            /// uses it if it starts windowed. Pass one here to switch to windowed mode later, for
+            /// example the token of the process that asked for a window.
+            pub activation_token: Option<String>,
+        }
 
-/// The graphical session to connect to: the variables that locate its display server, as some
-/// process sees them.
-///
-/// A long-running process can outlive the graphical session it was started in, so a platform
-/// that attaches to a display server later can be given a fresher environment than its own.
-/// While connected, programs the platform launches (for example to open a URL) get these
-/// variables instead of the ones this process started with. Apply
-/// [`App::graphical_environment`] to the programs an app launches, for the same reason.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-#[derive(Clone, Debug, Default)]
-pub struct GraphicalEnvironment {
-    /// `WAYLAND_DISPLAY`: a socket name relative to `xdg_runtime_dir`, or an absolute path.
-    pub wayland_display: Option<OsString>,
-    /// `DISPLAY`: the X11 display name.
-    pub x11_display: Option<OsString>,
-    /// `XDG_RUNTIME_DIR`: the directory containing Wayland sockets.
-    pub xdg_runtime_dir: Option<OsString>,
-    /// `XDG_CURRENT_DESKTOP`: the session's desktop environment, such as `ubuntu:GNOME`.
-    ///
-    /// Only reported by [`GraphicalEnvironment::desktop_environment`]; [`GraphicalEnvironment::apply_to`]
-    /// leaves it alone.
-    pub current_desktop: Option<OsString>,
-    /// `XDG_ACTIVATION_TOKEN`: lets the first window take focus on Wayland.
-    ///
-    /// A platform takes this process's token from its environment when it's created, and uses
-    /// it if it starts windowed. Pass one here to switch to windowed mode later, for example
-    /// the token of the process that asked for a window.
-    pub activation_token: Option<String>,
-}
+        impl GraphicalEnvironment {
+            /// Reads the display variables from this process's environment.
+            ///
+            /// This only reads environment variables: whether they name a reachable display server
+            /// is checked when a platform connects. Leaves `activation_token` unset: see its
+            /// documentation.
+            pub fn detect() -> Self {
+                Self {
+                    wayland_display: std::env::var_os("WAYLAND_DISPLAY"),
+                    x11_display: std::env::var_os("DISPLAY"),
+                    xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
+                    current_desktop: std::env::var_os("XDG_CURRENT_DESKTOP"),
+                    activation_token: None,
+                }
+            }
 
-/// The graphical session to connect to: the Windows session whose desktop windows appear on.
-///
-/// A process can only show windows in its own session, so switching to windowed mode fails if
-/// this names another one, for example when a process started over SSH is asked to show a
-/// window on the desktop.
-#[cfg(target_os = "windows")]
-#[derive(Clone, Debug, Default)]
-pub struct GraphicalEnvironment {
-    /// The session ID, as `ProcessIdToSessionId` reports it. `None` means this process's own
-    /// session.
-    pub session_id: Option<u32>,
-}
+            /// Sets this environment's display variables on `command`, and removes the ones it
+            /// doesn't set, so the program connects to this graphical session rather than the one
+            /// this process started in. Leaves `XDG_ACTIVATION_TOKEN` alone.
+            pub fn apply_to(&self, command: &mut std::process::Command) {
+                for (name, value) in [
+                    ("WAYLAND_DISPLAY", &self.wayland_display),
+                    ("DISPLAY", &self.x11_display),
+                    ("XDG_RUNTIME_DIR", &self.xdg_runtime_dir),
+                ] {
+                    match value {
+                        Some(value) => command.env(name, value),
+                        None => command.env_remove(name),
+                    };
+                }
+            }
 
-#[cfg(target_os = "windows")]
-impl GraphicalEnvironment {
-    /// Returns the environment of this process's session.
-    pub fn detect() -> Self {
-        let mut session_id = 0;
-        // SAFETY: `session_id` is a valid pointer for the call's duration.
-        let result = unsafe {
-            windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
-                windows::Win32::System::Threading::GetCurrentProcessId(),
-                &mut session_id,
-            )
-        };
-        Self {
-            session_id: result.is_ok().then_some(session_id),
+            /// Returns the session's desktop environment, if `XDG_CURRENT_DESKTOP` names one.
+            ///
+            /// The value is a colon-separated list ordered from most to least specific,
+            /// such as `ubuntu:GNOME`.
+            pub fn desktop_environment(&self) -> Option<String> {
+                self.current_desktop
+                    .as_ref()
+                    .and_then(|desktop| desktop.to_str())
+                    .filter(|desktop| !desktop.is_empty())
+                    .map(str::to_owned)
+            }
         }
     }
+    target_os = "windows" => {
+        /// The graphical session to connect to: the Windows session whose desktop windows appear
+        /// on.
+        ///
+        /// A process can only show windows in its own session, so switching to windowed mode fails
+        /// if this names another one, for example when a process started over SSH is asked to show
+        /// a window on the desktop.
+        #[derive(Clone, Debug, Default)]
+        pub struct GraphicalEnvironment {
+            /// The session ID, as `ProcessIdToSessionId` reports it. `None` means this process's
+            /// own session.
+            pub session_id: Option<u32>,
+        }
 
-    /// Does nothing on this platform: programs inherit the session of the process that
-    /// starts them.
-    pub fn apply_to(&self, _command: &mut std::process::Command) {}
+        impl GraphicalEnvironment {
+            /// Returns the environment of this process's session.
+            pub fn detect() -> Self {
+                let mut session_id = 0;
+                // SAFETY: `session_id` is a valid pointer for the call's duration.
+                let result = unsafe {
+                    windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                        windows::Win32::System::Threading::GetCurrentProcessId(),
+                        &mut session_id,
+                    )
+                };
+                Self {
+                    session_id: result.is_ok().then_some(session_id),
+                }
+            }
 
-    /// Returns `None`: this platform has no desktop environments to tell apart.
-    pub fn desktop_environment(&self) -> Option<String> {
-        None
+            /// Does nothing on this platform: programs inherit the session of the process that
+            /// starts them.
+            pub fn apply_to(&self, _command: &mut std::process::Command) {}
+
+            /// Returns `None`: this platform has no desktop environments to tell apart.
+            pub fn desktop_environment(&self) -> Option<String> {
+                None
+            }
+        }
     }
-}
+    _ => {
+        /// The graphical session to connect to. Carries nothing yet on this platform.
+        #[derive(Clone, Debug, Default)]
+        pub struct GraphicalEnvironment;
 
-/// The graphical session to connect to. Carries nothing yet on this platform.
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "windows")))]
-#[derive(Clone, Debug, Default)]
-pub struct GraphicalEnvironment;
+        impl GraphicalEnvironment {
+            /// Returns the environment of this process's graphical session.
+            pub fn detect() -> Self {
+                Self
+            }
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "windows")))]
-impl GraphicalEnvironment {
-    /// Returns the environment of this process's graphical session.
-    pub fn detect() -> Self {
-        Self
-    }
+            /// Does nothing on this platform.
+            pub fn apply_to(&self, _command: &mut std::process::Command) {}
 
-    /// Does nothing on this platform.
-    pub fn apply_to(&self, _command: &mut std::process::Command) {}
-
-    /// Returns `None`: this platform has no desktop environments to tell apart.
-    pub fn desktop_environment(&self) -> Option<String> {
-        None
+            /// Returns `None`: this platform has no desktop environments to tell apart.
+            pub fn desktop_environment(&self) -> Option<String> {
+                None
+            }
+        }
     }
 }
 
@@ -312,66 +333,6 @@ pub enum WindowingRequest {
     Headless,
     /// Connected to the display server that the environment names.
     Windowed(GraphicalEnvironment),
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-impl GraphicalEnvironment {
-    /// Reads the display variables from this process's environment.
-    ///
-    /// This only reads environment variables: whether they name a reachable display server is
-    /// checked when a platform connects. Leaves `activation_token` unset: see its documentation.
-    pub fn detect() -> Self {
-        Self {
-            wayland_display: std::env::var_os("WAYLAND_DISPLAY"),
-            x11_display: std::env::var_os("DISPLAY"),
-            xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
-            current_desktop: std::env::var_os("XDG_CURRENT_DESKTOP"),
-            activation_token: None,
-        }
-    }
-
-    /// Sets this environment's display variables on `command`, and removes the ones it doesn't
-    /// set, so the program connects to this graphical session rather than the one this process
-    /// started in. Leaves `XDG_ACTIVATION_TOKEN` alone.
-    pub fn apply_to(&self, command: &mut std::process::Command) {
-        for (name, value) in [
-            ("WAYLAND_DISPLAY", &self.wayland_display),
-            ("DISPLAY", &self.x11_display),
-            ("XDG_RUNTIME_DIR", &self.xdg_runtime_dir),
-        ] {
-            match value {
-                Some(value) => command.env(name, value),
-                None => command.env_remove(name),
-            };
-        }
-    }
-
-    /// Returns the session's desktop environment, if `XDG_CURRENT_DESKTOP` names one.
-    ///
-    /// The value is a colon-separated list ordered from most to least specific,
-    /// such as `ubuntu:GNOME`.
-    pub fn desktop_environment(&self) -> Option<String> {
-        self.current_desktop
-            .as_ref()
-            .and_then(|desktop| desktop.to_str())
-            .filter(|desktop| !desktop.is_empty())
-            .map(str::to_owned)
-    }
-
-    /// Returns the compositor this environment selects: Wayland, then X11, then headless.
-    ///
-    /// Does not attempt to connect to the compositor.
-    pub fn guess_compositor(&self) -> &'static str {
-        let is_set =
-            |value: &Option<OsString>| value.as_ref().is_some_and(|value| !value.is_empty());
-        if cfg!(feature = "wayland") && is_set(&self.wayland_display) {
-            "Wayland"
-        } else if cfg!(feature = "x11") && is_set(&self.x11_display) {
-            "X11"
-        } else {
-            "headless"
-        }
-    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -395,7 +356,13 @@ pub trait Platform: 'static {
     /// Returns the host OS and application target reported by this backend.
     fn platform_info(&self) -> PlatformInfo;
 
-    fn background_executor(&self) -> BackgroundExecutor;
+    /// GPUI derives background work from [`Self::foreground_executor`] even if this is overridden.
+    #[deprecated(note = "use foreground_executor().background_executor() instead")]
+    fn background_executor(&self) -> BackgroundExecutor {
+        self.foreground_executor().background_executor()
+    }
+
+    /// Returns the UI executor from which the app derives its background executor.
     fn foreground_executor(&self) -> ForegroundExecutor;
     fn text_system(&self) -> Arc<dyn PlatformTextSystem>;
 
@@ -429,22 +396,6 @@ pub trait Platform: 'static {
     fn active_window(&self) -> Option<AnyWindowHandle>;
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         None
-    }
-
-    fn is_screen_capture_supported(&self) -> bool {
-        false
-    }
-
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<anyhow::Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        let (sources_tx, sources_rx) = oneshot::channel();
-        sources_tx
-            .send(Err(anyhow::anyhow!(
-                "gpui was compiled without the screen-capture feature"
-            )))
-            .ok();
-        sources_rx
     }
 
     fn open_window(
@@ -780,42 +731,6 @@ pub enum ThermalState {
     Critical,
 }
 
-/// Metadata for a given [ScreenCaptureSource]
-#[derive(Clone)]
-pub struct SourceMetadata {
-    /// Opaque identifier of this screen.
-    pub id: u64,
-    /// Human-readable label for this source.
-    pub label: Option<SharedString>,
-    /// Whether this source is the main display.
-    pub is_main: Option<bool>,
-    /// Video resolution of this source.
-    pub resolution: Size<DevicePixels>,
-}
-
-/// A source of on-screen video content that can be captured.
-pub trait ScreenCaptureSource {
-    /// Returns metadata for this source.
-    fn metadata(&self) -> Result<SourceMetadata>;
-
-    /// Start capture video from this source, invoking the given callback
-    /// with each frame.
-    fn stream(
-        &self,
-        foreground_executor: &ForegroundExecutor,
-        frame_callback: Box<dyn Fn(ScreenCaptureFrame) + Send>,
-    ) -> oneshot::Receiver<Result<Box<dyn ScreenCaptureStream>>>;
-}
-
-/// A video stream captured from a screen.
-pub trait ScreenCaptureStream {
-    /// Returns metadata for this source.
-    fn metadata(&self) -> Result<SourceMetadata>;
-}
-
-/// A frame of video captured from a screen.
-pub struct ScreenCaptureFrame(pub PlatformScreenCaptureFrame);
-
 /// An opaque identifier for a hardware display
 #[derive(PartialEq, Eq, Hash, Copy, Clone)]
 pub struct DisplayId(pub(crate) u64);
@@ -992,6 +907,8 @@ impl WindowButtonLayout {
                     "minimize" => Some(WindowButton::Minimize),
                     "maximize" => Some(WindowButton::Maximize),
                     "close" => Some(WindowButton::Close),
+                    // Valid GNOME and GTK names that GPUI doesn't draw.
+                    "appmenu" | "menu" | "icon" | "spacer" => None,
                     other => {
                         unrecognized.push(other.to_string());
                         None
@@ -1498,7 +1415,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn set_exclusive_zone(&self, _zone: Pixels) {}
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
     fn window_decorations(&self) -> Decorations {
@@ -1575,7 +1492,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 }
 
 /// A renderer for headless windows that can produce real rendered output.
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 pub trait PlatformHeadlessRenderer {
     /// Render a scene and return the result as an RGBA image.
     fn render_scene_to_image(
@@ -1950,6 +1867,10 @@ pub trait PlatformAtlas {
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
 
+    /// Returns `true` if the atlas was cleared or any glyph tile was removed
+    /// since the last call.
+    fn take_glyphs_invalidated(&self) -> bool;
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
@@ -1972,8 +1893,23 @@ pub trait AtlasBackend {
 }
 
 #[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct AtlasInvalidationFlag(Arc<AtomicBool>);
+
+impl AtlasInvalidationFlag {
+    pub fn mark(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn take(&self) -> bool {
+        self.0.load(Ordering::Acquire) && self.0.swap(false, Ordering::AcqRel)
+    }
+}
+
+#[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    glyphs_invalidated: AtlasInvalidationFlag,
     pub backend: Backend,
 }
 
@@ -1981,8 +1917,13 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            glyphs_invalidated: AtlasInvalidationFlag::default(),
             backend,
         }
+    }
+
+    pub fn glyphs_invalidated_flag(&self) -> AtlasInvalidationFlag {
+        self.glyphs_invalidated.clone()
     }
 
     pub fn contains(&self, key: &AtlasKey) -> bool {
@@ -1992,6 +1933,7 @@ impl<Backend> AtlasState<Backend> {
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
         reset_backend(&mut self.backend);
+        self.glyphs_invalidated.mark();
     }
 }
 
@@ -2027,19 +1969,27 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn remove(&mut self, key: &AtlasKey) {
         if let Some(tile) = self.tiles_by_key.remove(key) {
             self.backend.remove(tile);
+            if matches!(key, AtlasKey::Glyph(_)) {
+                self.glyphs_invalidated.mark();
+            }
         }
     }
 
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
         let backend = &mut self.backend;
+        let mut removed_glyph = false;
         self.tiles_by_key.retain(|key, tile| {
             if predicate(key) {
+                removed_glyph |= matches!(key, AtlasKey::Glyph(_));
                 backend.remove(*tile);
                 false
             } else {
                 true
             }
         });
+        if removed_glyph {
+            self.glyphs_invalidated.mark();
+        }
     }
 
     pub fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
@@ -2050,8 +2000,21 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 /// A sprite atlas for windows without a GPU. It hands out uniquely identified
 /// tiles without uploading any pixels, so glyph, SVG, and image painting can
 /// run to completion in tests and headless platforms.
-#[derive(Default)]
-pub struct HeadlessAtlas(parking_lot::Mutex<AtlasState<HeadlessAtlasBackend>>);
+pub struct HeadlessAtlas {
+    state: parking_lot::Mutex<AtlasState<HeadlessAtlasBackend>>,
+    glyphs_invalidated: AtlasInvalidationFlag,
+}
+
+impl Default for HeadlessAtlas {
+    fn default() -> Self {
+        let state = AtlasState::default();
+        let glyphs_invalidated = state.glyphs_invalidated_flag();
+        Self {
+            state: parking_lot::Mutex::new(state),
+            glyphs_invalidated,
+        }
+    }
+}
 
 #[doc(hidden)]
 #[derive(Default)]
@@ -2109,24 +2072,28 @@ impl PlatformAtlas for HeadlessAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        self.state.lock().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.0.lock().remove(key);
+        self.state.lock().remove(key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.0.lock().remove_where(predicate);
+        self.state.lock().remove_where(predicate);
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.0.lock().texture_bytes(texture_id)
+        self.state.lock().texture_bytes(texture_id)
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        self.glyphs_invalidated.take()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, key: &AtlasKey) -> bool {
-        self.0.lock().contains(key)
+        self.state.lock().contains(key)
     }
 }
 
@@ -2894,7 +2861,9 @@ pub struct WindowOptions {
 )]
 #[allow(missing_docs)]
 pub struct WindowParams {
-    pub bounds: Bounds<Pixels>,
+    /// Whether the window opens windowed, maximized or fullscreen, and its
+    /// bounds when windowed or restored.
+    pub window_bounds: WindowBounds,
 
     /// The titlebar configuration of the window
     #[cfg_attr(feature = "wayland", allow(dead_code))]
@@ -3055,7 +3024,7 @@ pub enum WindowKind {
 
     /// A Wayland LayerShell window, used to draw overlays or backgrounds for applications such as
     /// docks, notifications or wallpapers.
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     LayerShell(layer_shell::LayerShellOptions),
 
     /// A window that appears on top of its parent window and blocks interaction with it
@@ -3560,19 +3529,45 @@ pub struct Image {
     pub id: u64,
 }
 
+/// Limit for a still image's decoder output and for its RGBA copy.
+pub(crate) const MAX_DECODED_IMAGE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+
+/// Limit for one frame of a GIF or animated WebP. Lower because every frame is kept in memory.
+pub(crate) const MAX_DECODED_ANIMATION_FRAME_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+
+fn rgba_bytes(width: u32, height: u32) -> u64 {
+    (u64::from(width) * u64::from(height)).saturating_mul(4)
+}
+
+fn check_decoded_size(decoder: &impl image::ImageDecoder, max_decoded_bytes: u64) -> Result<()> {
+    // `image` only enforces its own limit in `ImageReader::decode`, which we don't use.
+    let (width, height) = decoder.dimensions();
+    let required_bytes = decoder.total_bytes().max(rgba_bytes(width, height));
+    if required_bytes > max_decoded_bytes {
+        anyhow::bail!(
+            "image of {width}x{height} pixels needs {required_bytes} bytes to decode, \
+             which exceeds the limit of {max_decoded_bytes} bytes"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn decode_static_image(
     bytes: &[u8],
     format: image::ImageFormat,
+    max_decoded_bytes: u64,
 ) -> Result<SmallVec<[Frame; 1]>> {
     let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
         .context("creating image decoder")?;
-    decode_static_image_from_decoder(decoder)
+    decode_static_image_from_decoder(decoder, max_decoded_bytes)
 }
 
 pub(crate) fn decode_static_image_from_decoder(
     mut decoder: impl image::ImageDecoder,
+    max_decoded_bytes: u64,
 ) -> Result<SmallVec<[Frame; 1]>> {
+    check_decoded_size(&decoder, max_decoded_bytes)?;
     let orientation = decoder
         .orientation()
         .context("reading decoder's orientation")?;
@@ -3588,9 +3583,11 @@ pub(crate) fn decode_static_image_from_decoder(
 }
 
 fn decode_animated_frames<'a>(
-    decoder: impl image::AnimationDecoder<'a>,
+    decoder: impl image::AnimationDecoder<'a> + image::ImageDecoder,
     format_name: &str,
+    max_frame_bytes: u64,
 ) -> Result<SmallVec<[Frame; 1]>> {
+    check_decoded_size(&decoder, max_frame_bytes)?;
     let mut frames = SmallVec::new();
 
     for frame in decoder.into_frames() {
@@ -3601,6 +3598,10 @@ fn decode_animated_frames<'a>(
                     pixel.swap(0, 2);
                 }
                 frames.push(frame);
+            }
+            // Fail the whole image instead of showing an animation with frames missing.
+            Err(image::ImageError::Limits(error)) => {
+                anyhow::bail!("{format_name} frame exceeds the limit: {error}");
             }
             Err(err) => {
                 log::debug!("Skipping {format_name} frame due to decode error: {err}");
@@ -3615,19 +3616,35 @@ fn decode_animated_frames<'a>(
     Ok(frames)
 }
 
-pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
-    let decoder = GifDecoder::new(Cursor::new(bytes))?;
-    decode_animated_frames(decoder, "GIF")
+pub(crate) fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<SmallVec<[Frame; 1]>> {
+    use image::ImageDecoder as _;
+
+    let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
+    // A GIF frame can be larger than the canvas, and the decoder has no limits by default.
+    // It holds the frame and up to two canvases at once.
+    let (width, height) = decoder.dimensions();
+    let canvas_bytes = rgba_bytes(width, height);
+    let decoder_budget = canvas_bytes
+        .saturating_mul(2)
+        .saturating_add(max_frame_bytes);
+    let mut limits = image::Limits::no_limits();
+    limits.max_alloc = Some(decoder_budget);
+    decoder.set_limits(limits)?;
+    decode_animated_frames(decoder, "GIF", max_frame_bytes)
 }
 
-pub(crate) fn decode_webp_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
+pub(crate) fn decode_webp_image(
+    bytes: &[u8],
+    max_decoded_bytes: u64,
+    max_frame_bytes: u64,
+) -> Result<SmallVec<[Frame; 1]>> {
     let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
 
     if decoder.has_animation() {
         let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-        decode_animated_frames(decoder, "WebP")
+        decode_animated_frames(decoder, "WebP", max_frame_bytes)
     } else {
-        decode_static_image_from_decoder(decoder)
+        decode_static_image_from_decoder(decoder, max_decoded_bytes)
     }
 }
 
@@ -3638,7 +3655,12 @@ impl Global for ImageAssetClaims {}
 
 impl Hash for Image {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.id);
+        let Self {
+            format: _,
+            bytes: _,
+            id,
+        } = self;
+        state.write_u64(*id);
     }
 }
 
@@ -3720,20 +3742,23 @@ impl Image {
 
     /// Convert the clipboard image to an `ImageData` object.
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
+        let max_bytes = MAX_DECODED_IMAGE_BYTES;
+        let max_frame_bytes = MAX_DECODED_ANIMATION_FRAME_BYTES;
+        let decode_static = |format| decode_static_image(&self.bytes, format, max_bytes);
         let frames = match self.format {
-            ImageFormat::Gif => decode_gif_image(&self.bytes)?,
-            ImageFormat::Png => decode_static_image(&self.bytes, image::ImageFormat::Png)?,
-            ImageFormat::Jpeg => decode_static_image(&self.bytes, image::ImageFormat::Jpeg)?,
-            ImageFormat::Webp => decode_webp_image(&self.bytes)?,
-            ImageFormat::Bmp => decode_static_image(&self.bytes, image::ImageFormat::Bmp)?,
-            ImageFormat::Tiff => decode_static_image(&self.bytes, image::ImageFormat::Tiff)?,
-            ImageFormat::Ico => decode_static_image(&self.bytes, image::ImageFormat::Ico)?,
+            ImageFormat::Gif => decode_gif_image(&self.bytes, max_frame_bytes)?,
+            ImageFormat::Png => decode_static(image::ImageFormat::Png)?,
+            ImageFormat::Jpeg => decode_static(image::ImageFormat::Jpeg)?,
+            ImageFormat::Webp => decode_webp_image(&self.bytes, max_bytes, max_frame_bytes)?,
+            ImageFormat::Bmp => decode_static(image::ImageFormat::Bmp)?,
+            ImageFormat::Tiff => decode_static(image::ImageFormat::Tiff)?,
+            ImageFormat::Ico => decode_static(image::ImageFormat::Ico)?,
             ImageFormat::Svg => {
                 return svg_renderer
                     .render_single_frame(&self.bytes, 1.0)
                     .map_err(Into::into);
             }
-            ImageFormat::Pnm => decode_static_image(&self.bytes, image::ImageFormat::Pnm)?,
+            ImageFormat::Pnm => decode_static(image::ImageFormat::Pnm)?,
         };
 
         Ok(Arc::new(RenderImage::new(frames)))
@@ -3852,21 +3877,145 @@ mod image_tests {
         }
     }
 
+    /// 1x1 2-frame animated WebP (frame 0: red, frame 1: blue, 100ms delay each).
+    const ANIMATED_WEBP: &[u8] = &[
+        82, 73, 70, 70, 192, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 2, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 255, 255, 255, 255, 0, 0, 65, 78, 77, 70, 72, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 2, 86, 80, 56, 32, 48, 0, 0, 0, 208,
+        1, 0, 157, 1, 42, 1, 0, 1, 0, 2, 0, 52, 37, 160, 2, 116, 186, 1, 248, 0, 3, 176, 0, 254,
+        240, 196, 11, 255, 32, 185, 97, 117, 200, 215, 255, 32, 63, 228, 7, 252, 128, 255, 248,
+        242, 0, 0, 0, 65, 78, 77, 70, 68, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0,
+        0, 86, 80, 56, 32, 44, 0, 0, 0, 148, 1, 0, 157, 1, 42, 1, 0, 1, 0, 0, 0, 52, 37, 160, 2,
+        116, 186, 0, 3, 152, 0, 254, 249, 147, 111, 255, 144, 31, 255, 144, 31, 255, 144, 31, 255,
+        32, 63, 226, 23, 123, 32, 48, 0,
+    ];
+
+    /// A GIF whose canvas has the given size and whose single frame is 1x1.
+    fn gif_with_canvas(width: u16, height: u16) -> Vec<u8> {
+        let [width_low, width_high] = width.to_le_bytes();
+        let [height_low, height_high] = height.to_le_bytes();
+        let mut bytes = b"GIF89a".to_vec();
+        // Logical screen descriptor, with a global color table of two entries.
+        bytes.extend_from_slice(&[width_low, width_high, height_low, height_high, 0x80, 0, 0]);
+        // Global color table: black and white.
+        bytes.extend_from_slice(&[0, 0, 0, 0xFF, 0xFF, 0xFF]);
+        // Image descriptor of a 1x1 frame at the origin.
+        bytes.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+        // LZW-compressed pixel data, then the trailer.
+        bytes.extend_from_slice(&[0x02, 0x02, 0x44, 0x01, 0x00, 0x3B]);
+        bytes
+    }
+
+    fn encode_image(image: DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bytes), format)
+            .expect("image should encode");
+        bytes
+    }
+
+    fn assert_too_large<T>(result: Result<T>) {
+        match result {
+            Err(error) => assert!(error.to_string().contains("exceeds the limit"), "{error}"),
+            Ok(_) => panic!("expected a size limit error"),
+        }
+    }
+
+    #[test]
+    fn test_static_image_over_limit_is_rejected() {
+        // 16x32 grayscale, so the RGBA copy needs 2048 bytes.
+        let bytes = include_bytes!("../examples/image/exif-orientation-rotate-180.jpg");
+
+        let frames = decode_static_image(bytes, image::ImageFormat::Jpeg, 2048)
+            .expect("image at the limit should decode");
+        assert_eq!(frames.len(), 1);
+        assert_too_large(decode_static_image(bytes, image::ImageFormat::Jpeg, 2047));
+    }
+
+    #[test]
+    fn test_limit_applies_to_decoder_output() {
+        // 2x2 16-bit RGBA: the decoder's output needs 32 bytes and the RGBA copy 16.
+        let bytes = encode_image(
+            DynamicImage::ImageRgba16(image::ImageBuffer::new(2, 2)),
+            image::ImageFormat::Png,
+        );
+
+        decode_static_image(&bytes, image::ImageFormat::Png, 32)
+            .expect("image at the limit should decode");
+        assert_too_large(decode_static_image(&bytes, image::ImageFormat::Png, 31));
+    }
+
+    #[test]
+    fn test_static_webp_over_limit_is_rejected() {
+        let bytes = encode_image(
+            DynamicImage::ImageRgba8(RgbaImage::new(2, 2)),
+            image::ImageFormat::WebP,
+        );
+
+        // A still image ignores the frame limit, whatever its value.
+        let frames = decode_webp_image(&bytes, 16, 0).expect("image at the limit should decode");
+        assert_eq!(frames.len(), 1);
+        assert_too_large(decode_webp_image(&bytes, 15, u64::MAX));
+    }
+
+    #[test]
+    fn test_animated_webp_over_limit_is_rejected() {
+        // The limit applies to one 1x1 frame, not to the two frames together. An animation
+        // ignores the limit for still images, whatever its value.
+        let frames =
+            decode_webp_image(ANIMATED_WEBP, 0, 4).expect("frames at the limit should decode");
+        assert_eq!(frames.len(), 2);
+        assert_too_large(decode_webp_image(ANIMATED_WEBP, u64::MAX, 3));
+    }
+
+    #[test]
+    fn test_gif_over_limit_is_rejected() {
+        let full_frame = gif_with_canvas(1, 1);
+        let frames = decode_gif_image(&full_frame, 4).expect("frame at the limit should decode");
+        assert_eq!(frames.len(), 1);
+        assert_too_large(decode_gif_image(&full_frame, 3));
+
+        // The decoder composites a frame that is smaller than the canvas into a third buffer.
+        let partial_frame = gif_with_canvas(2, 2);
+        let frames =
+            decode_gif_image(&partial_frame, 16).expect("canvas at the limit should decode");
+        assert_eq!(frames.len(), 1);
+        assert_too_large(decode_gif_image(&partial_frame, 15));
+    }
+
+    #[test]
+    fn test_gif_frame_larger_than_canvas_is_limited() {
+        let mut bytes = encode_image(
+            DynamicImage::ImageRgba8(RgbaImage::new(3, 3)),
+            image::ImageFormat::Gif,
+        );
+        // Shrink the canvas in the header to 1x1 and leave the 3x3 frame as it is.
+        bytes[6..10].copy_from_slice(&[1, 0, 1, 0]);
+
+        // The 1x1 canvas always fits, so the limit applies to the 36-byte frame.
+        let frames = decode_gif_image(&bytes, 36).expect("frame at the limit should decode");
+        assert_eq!(frames.len(), 1);
+        assert_too_large(decode_gif_image(&bytes, 35));
+    }
+
+    #[test]
+    fn test_oversized_header_is_rejected_before_decoding() {
+        let svg_renderer = || SvgRenderer::new(Arc::new(()));
+
+        // The PNM has no pixel data and the GIF has one 1x1 frame, so only the check of the
+        // header against the real limits can produce this error.
+
+        // 12000x12000 needs 576 MB as RGBA, which is over the limit for still images.
+        let pnm = Image::from_bytes(ImageFormat::Pnm, b"P5\n12000 12000\n255\n".to_vec());
+        assert_too_large(pnm.to_image_data(svg_renderer()));
+
+        // 6000x6000 needs 144 MB, which is over the limit for animation frames.
+        let gif = Image::from_bytes(ImageFormat::Gif, gif_with_canvas(6000, 6000));
+        assert_too_large(gif.to_image_data(svg_renderer()));
+    }
+
     #[test]
     fn test_animated_webp_image_to_image_data_decodes_frames() {
-        // 1x1 2-frame animated WebP (frame 0: red, frame 1: blue, 100ms delay each).
-        const ANIMATED_WEBP: &[u8] = &[
-            82, 73, 70, 70, 192, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 2, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 255, 255, 255, 255, 0, 0, 65, 78, 77, 70,
-            72, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 2, 86, 80, 56, 32, 48, 0,
-            0, 0, 208, 1, 0, 157, 1, 42, 1, 0, 1, 0, 2, 0, 52, 37, 160, 2, 116, 186, 1, 248, 0, 3,
-            176, 0, 254, 240, 196, 11, 255, 32, 185, 97, 117, 200, 215, 255, 32, 63, 228, 7, 252,
-            128, 255, 248, 242, 0, 0, 0, 65, 78, 77, 70, 68, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 100, 0, 0, 0, 86, 80, 56, 32, 44, 0, 0, 0, 148, 1, 0, 157, 1, 42, 1, 0, 1, 0, 0,
-            0, 52, 37, 160, 2, 116, 186, 0, 3, 152, 0, 254, 249, 147, 111, 255, 144, 31, 255, 144,
-            31, 255, 144, 31, 255, 32, 63, 226, 23, 123, 32, 48, 0,
-        ];
-
         let image = Image::from_bytes(ImageFormat::Webp, ANIMATED_WEBP.to_vec());
         let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
 
@@ -4032,6 +4181,48 @@ mod atlas_tests {
         assert_eq!(state.backend.removed_tiles.len(), 2);
         assert!(state.backend.removed_tiles.contains(&tile_one));
         assert!(state.backend.removed_tiles.contains(&tile_three));
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_invalidation_flag_tracks_clears_and_glyph_removals_only() -> Result<()> {
+        let mut state = AtlasState::new(RecordingAtlasBackend::default());
+        let invalidated = state.glyphs_invalidated_flag();
+        let image = image_key(1);
+        let glyph = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(42),
+            font_size: px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: 2.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+
+        state.get_or_insert_with(image.clone(), &mut build_tile)?;
+        state.get_or_insert_with(glyph.clone(), &mut build_tile)?;
+        assert!(!invalidated.take());
+
+        state.remove(&image);
+        assert!(!invalidated.take());
+
+        state.remove(&glyph);
+        assert!(invalidated.take());
+        assert!(!invalidated.take());
+
+        state.get_or_insert_with(image.clone(), &mut build_tile)?;
+        state.get_or_insert_with(glyph.clone(), &mut build_tile)?;
+        state.remove_where(|key| matches!(key, AtlasKey::Image(_)));
+        assert!(!invalidated.take());
+
+        state.remove_where(|key| matches!(key, AtlasKey::Glyph(_)));
+        assert!(invalidated.take());
+        assert!(!invalidated.take());
+
+        state.clear(|_| {});
+        assert!(invalidated.take());
+        assert!(!invalidated.take());
         Ok(())
     }
 }
@@ -4275,5 +4466,21 @@ mod tests {
     #[test]
     fn test_window_button_layout_parse_all_invalid() {
         assert!(WindowButtonLayout::parse("asdfghjkl").is_err());
+    }
+
+    #[test]
+    fn test_window_button_layout_parse_only_undrawn_gnome_buttons() {
+        for case in ["appmenu:", "menu:spacer", "icon:appmenu"] {
+            let layout = WindowButtonLayout::parse(case).unwrap();
+            assert_eq!(layout.left, [None, None, None], "{case}");
+            assert_eq!(layout.right, [None, None, None], "{case}");
+        }
+    }
+
+    #[test]
+    fn test_window_button_layout_parse_undrawn_left_with_drawn_right() {
+        let layout = WindowButtonLayout::parse("appmenu:close").unwrap();
+        assert_eq!(layout.left, [None, None, None]);
+        assert_eq!(layout.right, [Some(WindowButton::Close), None, None]);
     }
 }

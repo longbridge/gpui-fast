@@ -1,9 +1,11 @@
 [package]
-name = "derive_refineable"
-version = "0.1.0"
+name = "gpui_derive_refineable"
+version.workspace = true
 edition.workspace = true
-publish = false
+publish.workspace = true
 license = "Apache-2.0"
+repository.workspace = true
+readme = "README.md"
 description = "A derive macro for creating refinement types in Rust"
 
 
