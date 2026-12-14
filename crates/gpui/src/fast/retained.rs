@@ -897,6 +897,8 @@ impl Window {
         let hovers = record.hover_dependencies.clone();
         let id = record.id.clone();
         let opacity_changed = record.context.opacity.to_bits() != self.element_opacity.to_bits();
+        let offset_changed =
+            crate::fast::layers::invalidate::offset_read_changed(self, &record.dependencies);
 
         let start = self.paint_index();
         self.reuse_paint(source.clone());
@@ -926,10 +928,10 @@ impl Window {
         // The hovers were checked against last frame's hitboxes; this
         // frame's could put something over the subtree. That is found out
         // only now, too late to build it again, so it is built on the next
-        // frame, which is asked for. The same goes for paint drawn again
-        // under another opacity than it was painted with, as an ancestor's
-        // hover style can change it after prepaint.
-        if opacity_changed || !self.hovers_unchanged(&hovers) {
+        // frame, which is asked for. An ancestor's hover style can also
+        // change opacity after prepaint, and another view can change an
+        // offset after the reuse check.
+        if opacity_changed || offset_changed || !self.hovers_unchanged(&hovers) {
             self.retained_state
                 .subtrees_dirty_next_frame
                 .extend(self.retained_state.subtree_stack.iter().cloned());
