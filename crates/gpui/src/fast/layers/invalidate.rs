@@ -582,6 +582,11 @@ impl OffsetReads {
     }
 }
 
+/// Whether `dependencies` include a read of any offset.
+pub(crate) fn read_an_offset(dependencies: &RenderDependencies) -> bool {
+    dependencies.offset_reads.0.is_some()
+}
+
 /// Whether `dependencies` include a read of the offset that lives at
 /// `source`.
 pub(crate) fn render_read_offset(dependencies: &RenderDependencies, source: &ScrollSource) -> bool {
