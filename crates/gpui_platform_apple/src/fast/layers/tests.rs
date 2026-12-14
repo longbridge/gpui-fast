@@ -1,6 +1,6 @@
 //! Pixel tests of scroll layers on Metal: the same content drawn directly and
 //! through layer tiles must come out byte for byte the same. They follow
-//! `gpui_wgpu`'s `fast::layers::tests`.
+//! `gpui_renderer_wgpu`'s `fast::layers::tests`.
 //!
 //! [`Harness`] draws scenes with a headless `MetalRenderer`, through
 //! `render_frame` as a window's frames are drawn, into a texture it reads

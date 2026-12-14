@@ -2,7 +2,7 @@
 //! rasterized into, and the draws that composite them where the scene puts
 //! them. The core side is `gpui::fast::layers`; see
 //! docs/superpowers/specs/2026-09-30-scroll-layers-design.md, §5, and
-//! `gpui_wgpu::fast::layers`, which this follows.
+//! `gpui_renderer_wgpu::fast::layers`, which this follows.
 
 pub(crate) mod composite;
 pub(crate) mod raster;

@@ -8,7 +8,7 @@
 //! of the previous generation stays as it is. A tile the cache has missed a
 //! generation of could have changed in it, so it is rasterized again.
 //!
-//! The bookkeeping is `gpui_wgpu`'s `fast::layers::tile_cache`, with Metal
+//! The bookkeeping is `gpui_renderer_wgpu`'s `fast::layers::tile_cache`, with Metal
 //! textures in place of wgpu's.
 
 use std::ops::Range;

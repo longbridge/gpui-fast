@@ -8,7 +8,7 @@
 //! drawing the window that shows it, and `WebPlatform` is what holds that
 //! context, so reaching it is the whole of this module.
 
-use gpui_wgpu::WgpuContext;
+use gpui_renderer_wgpu::WgpuContext;
 
 use crate::WebPlatform;
 
