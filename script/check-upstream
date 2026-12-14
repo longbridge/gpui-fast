@@ -6,8 +6,10 @@ upstream's version of it and fails when a change is more than a hook. The
 rules and the reasons for them are in docs/upstream-sync.md.
 
 By default upstream's version is read from our own history, at the
-`import_commit` recorded in `UPSTREAM`. With `--zed <checkout>` it is read
-from a zed checkout at the recorded `zed_commit` instead.
+`import_commit` recorded in `UPSTREAM`. With `--upstream <checkout>` the
+`tracked` directories are read from a checkout of GPUI's repository
+(zed-industries/gpui) at the recorded `upstream_commit` instead; the `frozen`
+ones, which GPUI's repository no longer has, always come from `import_commit`.
 
 The working tree is checked, including uncommitted and untracked files.
 """
@@ -49,7 +51,9 @@ def read_upstream_config():
     config = dict(re.findall(r'^(\w+)\s*=\s*"([^"]*)"', text, re.M))
     tracked = re.search(r"^tracked\s*=\s*\[(.*?)\]", text, re.M | re.S)
     config["tracked"] = re.findall(r'"([^"]+)"', tracked.group(1)) if tracked else []
-    for key in ["zed_commit", "import_commit"]:
+    frozen = re.search(r"^frozen\s*=\s*\[(.*?)\]", text, re.M | re.S)
+    config["frozen"] = re.findall(r'"([^"]+)"', frozen.group(1)) if frozen else []
+    for key in ["upstream_commit", "import_commit"]:
         if key not in config:
             sys.exit(f"UPSTREAM has no {key}")
     return config
@@ -122,8 +126,10 @@ def is_always_allowed(path):
 
 
 def upstream_blobs(repo, commit, tracked):
-    """Maps each upstream file to its blob id."""
+    """Maps each upstream file to its blob id, its mode and the repository holding it."""
     blobs = {}
+    if not tracked:
+        return blobs
     output = git(["ls-tree", "-r", "-z", commit, "--", *tracked], cwd=repo)
     for entry in output.split(b"\0"):
         if not entry:
@@ -131,7 +137,7 @@ def upstream_blobs(repo, commit, tracked):
         meta, path = entry.split(b"\t", 1)
         mode, kind, blob = meta.split()
         if kind == b"blob":
-            blobs[path.decode()] = (blob.decode(), mode.decode())
+            blobs[path.decode()] = (blob.decode(), mode.decode(), repo)
     return blobs
 
 
@@ -314,7 +320,11 @@ def fast_imports(paths):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--zed", metavar="PATH", help="compare against a zed checkout at the recorded zed_commit")
+    parser.add_argument(
+        "--upstream",
+        metavar="PATH",
+        help="compare the tracked directories against a zed-industries/gpui checkout at the recorded upstream_commit",
+    )
     parser.add_argument("--max-hunk", type=int, default=8, help="most lines one hunk may add (default 8)")
     parser.add_argument("--max-added", type=int, default=40, help="most lines a file may add (default 40)")
     parser.add_argument("--max-removed", type=int, default=20, help="most lines a file may remove (default 20)")
@@ -324,13 +334,13 @@ def main():
 
     config = read_upstream_config()
     allowances = read_allowlist()
-    tracked = config["tracked"]
-    if args.zed:
-        repo, commit = os.path.abspath(os.path.expanduser(args.zed)), config["zed_commit"]
+    tracked = config["tracked"] + config["frozen"]
+    if args.upstream:
+        checkout = os.path.abspath(os.path.expanduser(args.upstream))
+        theirs = upstream_blobs(checkout, config["upstream_commit"], config["tracked"])
+        theirs.update(upstream_blobs(ROOT, config["import_commit"], config["frozen"]))
     else:
-        repo, commit = ROOT, config["import_commit"]
-
-    theirs = upstream_blobs(repo, commit, tracked)
+        theirs = upstream_blobs(ROOT, config["import_commit"], tracked)
     ours = our_blobs(tracked)
 
     changed = sorted(
@@ -339,7 +349,11 @@ def main():
         if not is_fast(path)
         and (path not in theirs or path not in ours or theirs[path][0] != ours[path])
     )
-    upstream_contents = read_blobs(repo, [theirs[path][0] for path in changed if path in theirs and path in ours])
+    upstream_contents = {}
+    for repo in {theirs[path][2] for path in changed if path in theirs}:
+        upstream_contents.update(
+            read_blobs(repo, [theirs[path][0] for path in changed if path in theirs and path in ours and theirs[path][2] == repo])
+        )
 
     rows = []
     violations = 0
@@ -444,7 +458,10 @@ def main():
     violations += len(imports)
     if globs or imports:
         print()
-    source = f"{args.zed} at {commit[:10]}" if args.zed else f"import commit {commit[:10]}"
+    if args.upstream:
+        source = f"{args.upstream} at {config['upstream_commit'][:10]} (frozen: import commit {config['import_commit'][:10]})"
+    else:
+        source = f"import commit {config['import_commit'][:10]}"
     print(
         f"Compared {len(set(theirs) | set(ours))} files in {len(tracked)} upstream directories "
         f"against {source}: {len(changed)} differ, {violations} violation(s) "

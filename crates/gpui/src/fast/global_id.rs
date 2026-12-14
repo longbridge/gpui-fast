@@ -1,7 +1,7 @@
 //! Reuse global element ids across frames using upstream's incremental path hash.
 
 use crate::GlobalElementId;
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use std::mem;
 
 /// The global id of the element id stack of `window`, handed out again from
@@ -69,7 +69,7 @@ mod tests {
             )
         };
         let hash = |id: &GlobalElementId| {
-            BuildHasherDefault::<collections::FxHasher>::default().hash_one(id)
+            BuildHasherDefault::<gpui_util::collections::FxHasher>::default().hash_one(id)
         };
 
         let a = path(&["root", "table", "row"]);

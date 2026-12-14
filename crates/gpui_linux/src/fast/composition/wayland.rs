@@ -17,8 +17,9 @@ use std::{
 };
 
 use anyhow::Context as _;
-use collections::{FxHashMap, FxHashSet, HashMap};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use raw_window_handle as rwh;
+use std::collections::HashMap;
 use wayland_backend::client::ObjectId;
 use wayland_client::{
     Proxy, delegate_noop,

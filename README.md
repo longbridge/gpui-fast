@@ -69,7 +69,7 @@ Changes to render state outside tracked entities, globals and list/scroll state 
 
 ## Following upstream
 
-v0.1.0 includes Zed's GPUI through [`a1b71072e5`](https://github.com/zed-industries/zed/commit/a1b71072e5b43faef437b471e988fbb5f972c99c). [UPSTREAM](UPSTREAM) records the revision for the current checkout.
+v0.1.0 includes Zed's GPUI through [`a1b71072e5`](https://github.com/zed-industries/zed/commit/a1b71072e5b43faef437b471e988fbb5f972c99c). Upstream is now GPUI's own repository, [zed-industries/gpui](https://github.com/zed-industries/gpui); [UPSTREAM](UPSTREAM) records the revision for the current checkout.
 
 GPUI Fast keeps its implementation in `fast/` modules with small hooks into upstream code, making future syncs easier. See [Architecture](docs/architecture.md) and [Contributing](CONTRIBUTING.md) for design, building and testing.
 

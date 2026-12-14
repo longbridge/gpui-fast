@@ -40,7 +40,7 @@ impl Render for TestView {
 fn measured(state: &ListState) -> usize {
     let state = state.0.borrow();
     let summary = state.items.summary();
-    summary.count - summary.unrendered_count
+    summary.count - summary.fast_unrendered.0
 }
 
 const PAGED_VIEWPORT: f32 = 300.;

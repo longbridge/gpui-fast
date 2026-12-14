@@ -775,7 +775,7 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                 PlatformInput::Scroll(event) => {
                     let amount = match event.delta {
                         ScrollDelta::Pixels(delta) => delta.map(f32::from),
-                        ScrollDelta::Lines(delta) => delta * 120.,
+                        ScrollDelta::Lines(delta) | ScrollDelta::Pages(delta) => delta * 120.,
                     };
                     for (kind, amount) in [
                         (COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL, amount.y),
@@ -1427,12 +1427,14 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                     }
                 },
             );
-            if let Err(error) = result {
-                eprintln!("failed to open native WebView example: {error:#}");
-                cx.quit();
-                return;
-            }
             cx.activate(true);
+            cx.spawn(async move |cx| {
+                if let Err(error) = result.await {
+                    eprintln!("failed to open native WebView example: {error:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
     }
 

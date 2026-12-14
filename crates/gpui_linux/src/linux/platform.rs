@@ -487,6 +487,8 @@ impl LinuxPlatform {
         } else {
             match mode {
                 WindowingRequest::Headless => {
+                    #[cfg(any(feature = "wayland", feature = "x11"))]
+                    gpui_wgpu::release_gpu_context();
                     self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
                     Ok(())
                 }
@@ -2110,6 +2112,7 @@ mod display_mode_tests {
                         .update(|cx| {
                             cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Blank))
                         })
+                        .await
                         .expect("headless mode opens headless windows");
                     let attach = cx.update(|cx| {
                         cx.request_windowing(WindowingRequest::Windowed(

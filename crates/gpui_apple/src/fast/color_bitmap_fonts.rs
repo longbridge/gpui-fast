@@ -8,9 +8,9 @@
 //! into an alpha-only mask and tinted with the text color: a flat silhouette
 //! instead of the picture.
 
-use collections::HashSet;
 use font_kit::font::Font as FontKitFont;
 use gpui::FontId;
+use std::collections::HashSet;
 
 /// The ids of loaded fonts that have an `sbix` table.
 #[derive(Default)]

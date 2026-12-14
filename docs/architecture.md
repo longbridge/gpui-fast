@@ -54,7 +54,7 @@ most of the design follows from them.
    [What an application must do](#what-an-application-must-do)).
 3. **Upstream's code stays upstream's.** gpui-fast's logic lives in `fast/`
    directories. Upstream files get only small hooks into it, checked by
-   `script/check-upstream`, so Zed's changes keep merging in and each piece
+   `script/check-upstream`, so upstream GPUI's changes keep merging in and each piece
    can be proposed upstream on its own.
 
 ## GPUI's frame, and the mechanism gpui-fast builds on

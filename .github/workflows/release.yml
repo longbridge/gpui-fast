@@ -1,8 +1,6 @@
 name: Release
 
 on:
-  push:
-    tags: ['v*']
   pull_request:
     paths:
       - '.github/workflows/release.yml'
@@ -13,23 +11,37 @@ on:
       - 'script/release.test.ts'
       - 'LICENSE'
       - 'docs/releasing.md'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Existing release tag (first release: v0.1.0)'
-        required: true
-        type: string
-      dry_run:
-        description: 'Validate without uploading to crates.io'
-        default: true
-        type: boolean
 
 permissions:
   contents: read
 
+# Bash on every runner, Windows included: the self-hosted Rust setup adds
+# cargo to PATH in bash's form, and a multi-line step fails on any command.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: release-validation-${{ github.ref }}
   cancel-in-progress: false
+
+# Runners: a release must not wait behind the organization's queue for
+# GitHub's runners. The Linux and Windows validations and the publication run
+# on the organization's self-hosted runners (`public` + `Linux`/`Windows` +
+# `X64`, the ones longbridge/nsh releases on). Those are x86_64 Linux and
+# Windows machines only, so macOS is validated on GitHub's runner in a job the
+# publication does not wait for: the release PR that changed release.toml
+# already ran this workflow on macOS, and CI builds main there.
+#
+# GitHub's runners take over for every job on pull requests from forks and
+# when the repository variable `RELEASE_RUNNERS=github` is set (the way to
+# release while the self-hosted runners are down). A publication that fails
+# on the self-hosted runner runs again on GitHub's (`publish-github`); crates
+# already on crates.io with the same contents are skipped.
+#
+# The self-hosted runners are shared machines that keep their state between
+# jobs: the toolchain is installed without becoming the machine's default,
+# and the dependency cache is skipped.
 
 jobs:
   validate:
@@ -37,36 +49,51 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
+        include:
+          - os: ubuntu-latest
+            self_hosted: '["public", "Linux", "X64"]'
+          - os: windows-latest
+            self_hosted: '["public", "Windows", "X64"]'
+    runs-on: ${{ (vars.RELEASE_RUNNERS != 'github' && !(github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository)) && fromJSON(matrix.self_hosted) || matrix.os }}
+    steps: &validate
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.ref }}
           fetch-depth: 0
-
-      - name: Require a tag on main
-        if: github.event_name != 'pull_request'
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          git check-ref-format "refs/tags/$RELEASE_TAG"
-          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
-          git merge-base --is-ancestor HEAD origin/main
 
       - name: Check upstream constraints
         if: runner.os == 'Linux'
         run: python3 script/check-upstream
 
       - uses: oven-sh/setup-bun@v2
+        if: runner.os != 'Windows' || runner.environment == 'github-hosted'
         with:
           bun-version: '1.4.2'
+
+      # setup-bun links bunx to bun.exe, which the self-hosted Windows
+      # runner's service account may not do (EPERM): unpack bun into the
+      # runner's tool cache instead.
+      - name: Install Bun (self-hosted Windows)
+        if: runner.os == 'Windows' && runner.environment == 'self-hosted'
+        env:
+          BUN_VERSION: '1.4.2'
+        run: |
+          dir="$RUNNER_TOOL_CACHE/bun/$BUN_VERSION"
+          if [[ ! -x "$dir/bun.exe" ]]; then
+            curl -fsSL -o "$RUNNER_TEMP/bun.zip" \
+              "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-windows-x64.zip"
+            rm -rf "$RUNNER_TEMP/bun-windows-x64"
+            unzip -q -o "$RUNNER_TEMP/bun.zip" -d "$RUNNER_TEMP"
+            mkdir -p "$dir"
+            mv "$RUNNER_TEMP/bun-windows-x64/bun.exe" "$dir/"
+          fi
+          "$dir/bun.exe" --version
+          cygpath -w "$dir" >> "$GITHUB_PATH"
 
       - name: Prepare release manifests
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.tag || (github.event_name == 'push' && github.ref_name) || 'v0.999.0' }}
+          RELEASE_TAG: v0.999.0
         run: |
           bun script/prepare-release.ts --tag "$RELEASE_TAG"
 
@@ -81,12 +108,25 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
 
       - name: Install Rust
+        if: runner.environment == 'github-hosted'
         run: rustup show
+
+      - name: Install Rust (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          export PATH="$bin:$PATH"
+          command -v rustup || curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+          # The toolchain of rust-toolchain.toml, not the machine's default.
+          rustup toolchain install
+          echo "$bin" >> "$GITHUB_PATH"
 
       - name: Test release dependency updates
         run: bun test --timeout 60000 script/release.test.ts
 
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           workspaces: target/release-workspace
 
@@ -132,47 +172,8 @@ jobs:
             target/release-workspace/Cargo.lock
             target/release-workspace/rust-toolchain.toml
 
-  publish:
-    name: Publish to crates.io
-    needs: validate
-    if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-      (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
-    runs-on: ubuntu-latest
-    concurrency:
-      group: crates-io-publish
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref_name }}
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.4.2'
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-workspace
-          path: target/release-workspace
-
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential pkg-config \
-            libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
-            libvulkan1 libwayland-dev libx11-xcb-dev libxcb1-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
-
-      - name: Install Rust
-        run: rustup show
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: target/release-workspace
-
-      - name: Publish in dependency order
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: bun script/publish-release.ts --publish
+  # Not needed by `publish`: see "Runners" above.
+  validate-macos:
+    name: Validate (macos-latest)
+    runs-on: macos-latest
+    steps: *validate

@@ -24,7 +24,7 @@ use crate::{
     HitboxId, LayoutId, Pixels, PlatformInputHandler, Size, Style, TextStyle, View, ViewElement,
     Window,
 };
-use collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use refineable::Refineable;
 use smallvec::SmallVec;
 use std::{any::TypeId, cell::RefCell, mem, ops::Range, rc::Rc};
@@ -402,8 +402,10 @@ impl PartialEq for PaintIndex {
             accessed_element_states_index,
             tab_handle_index,
             line_layout_index,
+            painted_images_index,
         } = self;
         *fast == other.fast
+            && *painted_images_index == other.painted_images_index
             && *scene_index == other.scene_index
             && *mouse_listeners_index == other.mouse_listeners_index
             && *input_handlers_index == other.input_handlers_index
@@ -449,6 +451,8 @@ impl PaintIndex {
             line_layout_index: self
                 .line_layout_index
                 .shifted(&from.line_layout_index, &to.line_layout_index),
+            painted_images_index: self.painted_images_index - from.painted_images_index
+                + to.painted_images_index,
         }
     }
 }
@@ -531,10 +535,10 @@ impl RetainedSubtrees {
         // Two subtrees with one id can only both be drawn; neither can be
         // found to be drawn again.
         match self.by_id.entry(record.id.clone()) {
-            collections::hash_map::Entry::Vacant(entry) => {
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(index);
             }
-            collections::hash_map::Entry::Occupied(entry) => {
+            std::collections::hash_map::Entry::Occupied(entry) => {
                 let other = *entry.get();
                 self.records[other].paint = PaintStatus::Unpainted;
             }
@@ -893,6 +897,8 @@ impl Window {
         let hovers = record.hover_dependencies.clone();
         let id = record.id.clone();
         let opacity_changed = record.context.opacity.to_bits() != self.element_opacity.to_bits();
+        let offset_changed =
+            crate::fast::layers::invalidate::offset_read_changed(self, &record.dependencies);
 
         let start = self.paint_index();
         self.reuse_paint(source.clone());
@@ -922,10 +928,10 @@ impl Window {
         // The hovers were checked against last frame's hitboxes; this
         // frame's could put something over the subtree. That is found out
         // only now, too late to build it again, so it is built on the next
-        // frame, which is asked for. The same goes for paint drawn again
-        // under another opacity than it was painted with, as an ancestor's
-        // hover style can change it after prepaint.
-        if opacity_changed || !self.hovers_unchanged(&hovers) {
+        // frame, which is asked for. An ancestor's hover style can also
+        // change opacity after prepaint, and another view can change an
+        // offset after the reuse check.
+        if opacity_changed || offset_changed || !self.hovers_unchanged(&hovers) {
             self.retained_state
                 .subtrees_dirty_next_frame
                 .extend(self.retained_state.subtree_stack.iter().cloned());
@@ -1799,7 +1805,7 @@ impl<V: View> ViewElement<V> {
         } else {
             // Stateless path: isolate subtree via type name (no entity identity).
             window.with_id(
-                ElementId::Name(std::any::type_name::<V>().into()),
+                ElementId::Name(crate::SharedString::new_static(std::any::type_name::<V>())),
                 |window| {
                     let mut element =
                         crate::view::render_view(self.view.take().unwrap(), window, cx);
@@ -1830,7 +1836,7 @@ impl<V: View> ViewElement<V> {
                 unreachable!("a stateless view is always built");
             };
             window.with_id(
-                ElementId::Name(std::any::type_name::<V>().into()),
+                ElementId::Name(crate::SharedString::new_static(std::any::type_name::<V>())),
                 |window| {
                     element.prepaint(window, cx);
                 },
@@ -2235,9 +2241,12 @@ fn paint_component(
     let ViewPrepaint::Built { element, .. } = prepaint else {
         unreachable!("a stateless view is always built");
     };
-    window.with_id(ElementId::Name(name.into()), |window| {
-        element.paint(window, cx);
-    });
+    window.with_id(
+        ElementId::Name(crate::SharedString::new_static(name)),
+        |window| {
+            element.paint(window, cx);
+        },
+    );
 }
 
 impl HitboxId {

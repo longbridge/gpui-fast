@@ -16,12 +16,13 @@ export function versionFromTag(tag: string): string {
   return tag.slice(1);
 }
 
-function snapshotName(name: string): string {
-  // gpui_util is distinct from Zed's util crate.
-  return "gpui-pre-" + name.replace(/^gpui_/, "").replaceAll("_", "-");
+/** The official GPUI crate on crates.io that a shared upstream crate is published as. */
+export function upstreamName(name: string): string {
+  // gpui_util is distinct from Zed's util crate; the others gain the `gpui_` prefix.
+  return name.startsWith("gpui_") ? name : "gpui_" + name;
 }
 
-// Upstream pins some registry crates exactly. gpui-pre publishes them as caret
+// Upstream pins some registry crates exactly. Official GPUI's crates use caret
 // requirements, so ours must match or both cores cannot share one lockfile.
 function compatible(requirement: string): string {
   return requirement.replace(/^=\s*/, "");
@@ -44,7 +45,7 @@ export function dependency(key: string, input: any, workspace: Manifest, config:
     delete value.path;
     Object.assign(value, config.crates.includes(key)
       ? { package: fastName(key), version: "^" + version, path: "../" + key }
-      : { package: snapshotName(key), version: "=" + config.snapshot_version });
+      : { package: upstreamName(key), version: "=" + config.upstream_version });
   }
   if ("git" in value) {
     if (key === "wgpu") value.version = compatible(config.wgpu_version);
@@ -87,13 +88,16 @@ export function prepare(config: ReleaseConfig, version: string, dest = DEST): vo
     Object.assign(pkg, {
       name: fastName(name), version, publish: ["crates-io"],
       edition: workspace.package.edition, repository: config.repository,
-      homepage: config.homepage, readme: "README.md", license: "Apache-2.0",
+      readme: "README.md", license: "Apache-2.0",
       documentation: `https://docs.rs/${fastName(name)}/${version}/${name}/`,
       description: `${name}: GPUI with gpui-fast rendering and layout optimizations`,
       autoexamples: false, autobenches: false, autotests: false,
       authors: [...new Set([...(pkg.authors ?? []), "Longbridge"])],
       include: ["/src/**", "/resources/**", "/build.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE"],
     });
+    // The homepage would only repeat the repository URL, which Cargo warns
+    // about (`cargo::redundant_homepage`), and upstream's points at gpui.rs.
+    delete pkg.homepage;
     delete pkg.metadata;
     manifest.lib.name = name;
     for (const field of ["lints", "example", "bench", "test", "dev-dependencies"]) delete manifest[field];

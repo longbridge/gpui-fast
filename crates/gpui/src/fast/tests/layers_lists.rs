@@ -3744,7 +3744,7 @@ mod rows {
                     .collect::<Vec<_>>()
             });
             assert!(rows.len() > 3, "held {rows:?}");
-            let mut owners = collections::FxHashMap::default();
+            let mut owners = gpui_util::collections::FxHashMap::default();
             for (row, keys) in &rows {
                 assert!(!keys.is_empty(), "row {row} keeps no keys");
                 for key in keys {

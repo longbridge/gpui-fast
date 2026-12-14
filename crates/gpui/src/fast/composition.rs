@@ -43,8 +43,8 @@ use crate::{
     scene::PaintOperation,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
-use collections::FxHashMap;
 use gpui_util::ResultExt as _;
+use gpui_util::collections::FxHashMap;
 use slotmap::SlotMap;
 use std::{
     any::Any,

@@ -2,7 +2,7 @@
 //! after every draw by touching only the entities a window started or
 //! stopped drawing.
 
-use collections::FxHashSet;
+use gpui_util::collections::FxHashSet;
 
 use crate::{AnyWindowHandle, App, EntityId, WindowInvalidator};
 

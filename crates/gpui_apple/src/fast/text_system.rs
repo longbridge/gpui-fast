@@ -1,9 +1,9 @@
 //! Native fonts made once per size and kept, so CoreText's shaping caches survive from line to line.
 
-use collections::HashMap;
 use core_text::font::CTFont;
 use font_kit::font::Font as FontKitFont;
 use gpui::{FontId, Pixels};
+use std::collections::HashMap;
 
 /// Each font at each size a line has been laid out at. CoreText keeps the
 /// caches it builds for shaping — the advances and glyphs of ASCII among

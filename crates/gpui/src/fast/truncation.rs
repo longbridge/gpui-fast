@@ -13,7 +13,7 @@
 //! shaping each candidate. Text whose shaped width is no more than the sum,
 //! which is most Latin text, is truncated exactly as the line wrapper did.
 
-use crate::text_system::{update_runs_after_middle_truncation, update_runs_after_truncation};
+use crate::text_system::truncate_runs;
 use crate::{Pixels, SharedString, TextRun, TruncateFrom, Window, WrappedLine};
 use gpui_util::ResultExt as _;
 use std::borrow::Cow;
@@ -84,18 +84,18 @@ fn keep(
     affix: &str,
     truncate_from: TruncateFrom,
 ) -> (SharedString, Vec<TextRun>) {
-    let mut runs = runs.to_vec();
     match truncate_from {
         TruncateFrom::End => {
             let kept = text[..first_chars(text, kept)]
                 .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
             let result = SharedString::from(format!("{kept}{affix}"));
-            update_runs_after_truncation(&result, affix, &mut runs, TruncateFrom::End);
+            let runs = truncate_runs(runs, kept.len()..text.len(), affix, TruncateFrom::End);
             (result, runs)
         }
         TruncateFrom::Start => {
-            let result = SharedString::from(format!("{affix}{}", &text[last_chars(text, kept)..]));
-            update_runs_after_truncation(&result, affix, &mut runs, TruncateFrom::Start);
+            let start = last_chars(text, kept);
+            let result = SharedString::from(format!("{affix}{}", &text[start..]));
+            let runs = truncate_runs(runs, 0..start, affix, TruncateFrom::Start);
             (result, runs)
         }
         TruncateFrom::Middle => {
@@ -107,7 +107,7 @@ fn keep(
                 &text[..front_end],
                 &text[back_start..]
             ));
-            update_runs_after_middle_truncation(affix, &mut runs, front_end, back_start);
+            let runs = truncate_runs(runs, front_end..back_start, affix, TruncateFrom::Middle);
             (result, runs)
         }
     }

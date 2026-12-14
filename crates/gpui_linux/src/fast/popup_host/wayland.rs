@@ -19,7 +19,7 @@
 
 use std::cell::RefCell;
 
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use gpui::{
     Anchor, AnchoredPlacement, Bounds, DevicePixels, Pixels, PlatformPopupHost,
     PlatformWindow as _, PopupFrame, Scene, point, px, size,
@@ -85,7 +85,7 @@ pub(crate) struct PopupKey {
 }
 
 impl PlatformPopupHost for WaylandWindow {
-    fn popup_room(&self) -> Option<Bounds<Pixels>> {
+    fn popup_room(&self, _: gpui::Point<Pixels>) -> Option<Bounds<Pixels>> {
         None
     }
 

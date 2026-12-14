@@ -1,11 +1,14 @@
 # Publishing gpui-fast
 
-The release workflow publishes nine crates to crates.io: `gpui-fast`,
-`gpui-fast-macros`, `gpui-fast-apple`, `gpui-fast-wgpu`, `gpui-fast-macos`,
-`gpui-fast-linux`, `gpui-fast-windows`, `gpui-fast-web` and `gpui-fast-platform`.
+The release workflow publishes twelve crates to crates.io: `gpui-fast-scheduler`, `gpui-fast`,
+`gpui-fast-macros`, `gpui-fast-apple`, `gpui-fast-wgpu`, `gpui-fast-d3d11`,
+`gpui-fast-macos`, `gpui-fast-linux`, `gpui-fast-windows`, `gpui-fast-web`,
+`gpui-fast-ios` and `gpui-fast-platform`.
 The macro crate preserves upstream's generated `gpui::` paths, including when
 an application also depends on GPUI Kit. Unmodified support crates use the
-published `gpui-pre-*` snapshot pinned in `release.toml`.
+official GPUI crates (`gpui_util`, `gpui_sum_tree`, `gpui_refineable`, ...)
+at the `upstream_version` pinned in `release.toml`. `gpui_ios` has no
+official crate, so it ships as `gpui-fast-ios`.
 
 ## Versions and triggers
 
@@ -13,8 +16,8 @@ The first release is `v0.1.0`. Every release version comes from its Git tag;
 neither upstream Cargo manifests nor `release.toml` store the release version.
 Tags must point to commits already merged into `main`.
 
-1. Configure the repository Actions secret `CARGO_REGISTRY_TOKEN` with a
-   crates.io token permitted to publish all nine package names. The first
+1. Configure the native-shell/publisher Actions secret `CARGO_REGISTRY_TOKEN` with a
+   crates.io token permitted to publish all ten package names. The first
    publication also needs permission to create those packages.
 2. Merge the release workflow and subsequent release changes through a PR.
 3. Create and push a tag on the desired commit:
@@ -29,14 +32,19 @@ backend on nightly (matching upstream's Web example), and then publishes in
 dependency order. Cargo verifies each unpacked package before uploading it
 and waits until its version is available in the registry index.
 
+Tagged releases run on GitHub-hosted runners in native-shell/publisher. The source
+workflow dispatches the release using `NATIVE_SHELL_DISPATCH_TOKEN`. Linux and Windows
+validation gate publication, and macOS validates alongside them. To retry, run
+`gh workflow run gpui-fast.yml -R native-shell/publisher -f tag=vX.Y.Z -f dry_run=false`.
+
 Changes to release configuration also run the validation jobs on pull requests,
 using version `0.999.0` for rehearsal, above any published release so that
 sibling requirements resolve to the packages being rehearsed rather than to
 releases on crates.io; the publish job is disabled for PRs.
 Validation includes `cargo publish --workspace --dry-run`, which packages and
-builds all nine archives against Cargo's temporary registry without uploading
+builds all ten archives against Cargo's temporary registry without uploading
 anything. Packaging the entire workspace supports unpublished sibling packages.
-The `release-crates` Actions artifact contains the nine rehearsed `.crate`
+The `release-crates` Actions artifact contains the ten rehearsed `.crate`
 archives for inspection.
 
 After the workflow is merged into `main`, it can also be run manually against
@@ -48,7 +56,7 @@ local rehearsal to test before creating that tag.
 
 `bun script/prepare-release.ts --tag v0.1.0` generates `target/release-workspace`.
 Only these generated copies receive package names, compatible sibling versions,
-registry dependency substitutions, repository/homepage URLs, descriptions,
+registry dependency substitutions, repository URLs, descriptions,
 READMEs and license files. Original manifests and Rust source stay unchanged.
 Published metadata retains upstream authors and adds Longbridge;
 the bundled license retains Zed's copyright and credits Longbridge's contributions.
@@ -71,7 +79,7 @@ Sibling dependencies use Cargo caret requirements such as `^0.1.6`. This allows
 `cargo update -p gpui-fast` to update the core and its required dependencies
 while compatible platform packages remain locked. For `0.1.x`, the requirement
 allows newer patch releases but excludes `0.2.0`; breaking changes must use a
-new compatibility series. Support snapshots (`gpui-pre-*`) remain exactly pinned.
+new compatibility series. Official GPUI support crates remain exactly pinned.
 Versions already published with exact sibling requirements cannot be changed.
 Consumers must first update the full `gpui-fast-*` set to a release using caret
 requirements before subsequent core-only updates can work.

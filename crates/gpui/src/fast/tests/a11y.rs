@@ -34,7 +34,7 @@ pub(super) struct A11yEntry {
 /// order, after the path of the focused node.
 pub(super) fn a11y_snapshot(window: &Window) -> (String, Vec<A11yEntry>) {
     let tree = crate::fast::a11y::last_tree(window).expect("accessibility is active");
-    let nodes: collections::FxHashMap<NodeId, &accesskit::Node> =
+    let nodes: gpui_util::collections::FxHashMap<NodeId, &accesskit::Node> =
         tree.nodes.iter().map(|(id, node)| (*id, node)).collect();
     assert_eq!(nodes.len(), tree.nodes.len(), "a node id twice in the tree");
     let mut entries = Vec::new();

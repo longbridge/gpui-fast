@@ -20,7 +20,7 @@ use crate::{
         round_to_device_pixel,
     },
 };
-use collections::FxHashSet;
+use gpui_util::collections::FxHashSet;
 use std::{fmt::Debug, ops::Range};
 use taffy::{
     TaffyTree, TraversePartialTree as _,

@@ -37,7 +37,7 @@ use crate::{
     window::a11y::{A11y, A11yActionListener, A11yNodeBuilder, A11ySubtreeBuilder},
 };
 use accesskit::{Action, NodeId};
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use std::{mem, ops::Range, rc::Rc};
 
 /// What an element's [`A11ySubtreeBuilder`] did to its parent's children.

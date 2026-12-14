@@ -29,7 +29,7 @@
 //! Nor does a container's own listener notify for a wheel that cannot move
 //! its content; see [`moves`].
 
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 
 use crate::fast::layers::COMPILED;
 use crate::{

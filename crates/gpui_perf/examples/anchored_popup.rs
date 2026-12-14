@@ -268,7 +268,7 @@ impl Root {
                 point(px(0.), px(4.)),
                 grab,
             ),
-            |window, cx| {
+            move |window, cx| {
                 let list = cx.new(|cx| ListPopup::new(model, mode, requested_at, window, cx));
                 if grab {
                     let focus = list.read(cx).focus.clone();
@@ -277,15 +277,19 @@ impl Root {
                 list
             },
         );
-        log(format!(
-            "open_window({}) returned after {:.2} ms",
-            if grab { "menu, grab" } else { "combobox" },
-            ms(requested_at)
-        ));
-        match result {
-            Ok(handle) => self.list = Some((mode, handle)),
+        cx.spawn(async move |this, cx| match result.await {
+            Ok(handle) => {
+                log(format!(
+                    "open_window({}) finished after {:.2} ms",
+                    if grab { "menu, grab" } else { "combobox" },
+                    ms(requested_at)
+                ));
+                this.update(cx, |this, _| this.list = Some((mode, handle)))
+                    .ok();
+            }
             Err(error) => log(format!("open_window failed: {error:#}")),
-        }
+        })
+        .detach();
     }
 
     fn set_hovered(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -308,7 +312,7 @@ impl Root {
                 point(px(0.), px(4.)),
                 false,
             ),
-            |window, cx| {
+            move |window, cx| {
                 // The tooltip never takes the pointer.
                 window.set_input_region(Some(&[]));
                 cx.new(|_| Tooltip {
@@ -317,10 +321,13 @@ impl Root {
                 })
             },
         );
-        match result {
-            Ok(handle) => self.tooltip = Some(handle),
+        cx.spawn(async move |this, cx| match result.await {
+            Ok(handle) => {
+                this.update(cx, |this, _| this.tooltip = Some(handle)).ok();
+            }
             Err(error) => log(format!("tooltip failed: {error:#}")),
-        }
+        })
+        .detach();
     }
 
     fn move_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -613,15 +620,19 @@ impl ListPopup {
                 point(px(2.), px(-5.)),
                 true,
             ),
-            |window, cx| {
+            move |window, cx| {
                 let submenu = cx.new(|cx| SubMenu::new(model, list, cx));
                 let focus = submenu.read(cx).focus.clone();
                 window.focus(&focus, cx);
                 submenu
             },
         );
-        log(format!("submenu opened after {:.2} ms", ms(requested_at)));
-        self.submenu = result.ok();
+        cx.spawn(async move |this, cx| {
+            let submenu = result.await.ok();
+            log(format!("submenu opened after {:.2} ms", ms(requested_at)));
+            this.update(cx, |this, _| this.submenu = submenu).ok();
+        })
+        .detach();
     }
 }
 
@@ -964,32 +975,31 @@ fn main() {
         if let Some(at) = at {
             bounds.origin = at;
         }
-        let mut root_entity = None;
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    display_id: display,
-                    titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("Anchored popups".into()),
-                        ..Default::default()
-                    }),
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                display_id: display,
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Anchored popups".into()),
                     ..Default::default()
-                },
-                |window, cx| {
-                    let root = cx.new(|cx| Root::new(window, cx));
-                    root_entity = Some(root.clone());
-                    root
-                },
-            )
-            .unwrap();
+                }),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| Root::new(window, cx)),
+        );
         cx.activate(true);
-        if let Some(root) = root_entity {
-            if run_bench {
-                bench(root, window.into(), cx);
-            } else if run_scripted {
-                scripted(root, window.into(), cx);
-            }
-        }
+        cx.spawn(async move |cx| {
+            let window = opening.await?;
+            cx.update(|cx| {
+                let root = window.root(cx)?;
+                if run_bench {
+                    bench(root, window.into(), cx);
+                } else if run_scripted {
+                    scripted(root, window.into(), cx);
+                }
+                anyhow::Ok(())
+            })
+        })
+        .detach_and_log_err(cx);
     });
 }

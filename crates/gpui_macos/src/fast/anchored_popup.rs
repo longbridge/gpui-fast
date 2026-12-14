@@ -36,7 +36,7 @@ use std::{cell::RefCell, ptr, sync::OnceLock};
 
 use anyhow::{Result, anyhow};
 use block2::RcBlock;
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use gpui::{
     AnyWindowHandle, Bounds, ForegroundExecutor, Pixels, Size, WindowKind, popup::PopupOptions,
     size,

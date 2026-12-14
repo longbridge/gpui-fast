@@ -112,7 +112,7 @@ fn total_height(state: &ListState) -> f32 {
 }
 
 fn unmeasured(state: &ListState) -> usize {
-    state.0.borrow().items.summary().unrendered_count
+    state.0.borrow().items.summary().fast_unrendered.0
 }
 
 #[gpui::test]

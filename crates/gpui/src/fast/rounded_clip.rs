@@ -133,13 +133,14 @@ impl Shape {
 /// receives a pointer where its opening was painted, including ancestor clips.
 pub(crate) fn hit_native_view(
     scene: &Scene,
-    hitbox: crate::HitboxId,
+    hovered: &[crate::HitboxId],
     position: crate::Point<ScaledPixels>,
 ) -> Option<crate::NativeViewId> {
     let view = scene
         .native_views
         .iter()
-        .find(|view| view.hitbox_id == hitbox)?;
+        .find(|view| hovered.contains(&view.hitbox_id))?;
+    let hitbox = view.hitbox_id;
     if scene.fast_rounded_clip.native_batches.is_none() {
         return Some(view.id);
     }
@@ -353,15 +354,15 @@ mod tests {
         let child = scene.layers.frames[0].content.scene().unwrap();
         assert_eq!(drawn_views(child), [first]);
         assert_eq!(
-            hit_native_view(&scene, first, at(32., 32.)),
+            hit_native_view(&scene, &[first], at(32., 32.)),
             Some(crate::NativeViewId::for_test(1))
         );
-        assert_eq!(hit_native_view(&scene, first, at(1., 1.)), None);
+        assert_eq!(hit_native_view(&scene, &[first], at(1., 1.)), None);
         assert_eq!(
-            hit_native_view(&scene, second, at(1., 1.)),
+            hit_native_view(&scene, &[second], at(1., 1.)),
             Some(crate::NativeViewId::for_test(2))
         );
-        assert_eq!(hit_native_view(&scene, repeated, at(32., 32.)), None);
+        assert_eq!(hit_native_view(&scene, &[repeated], at(32., 32.)), None);
     }
 
     #[test]

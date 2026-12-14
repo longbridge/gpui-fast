@@ -158,8 +158,8 @@ pub(super) fn retained_frames(
         cx.open_window(Default::default(), |_, cx| {
             cx.new(|_| Parent { radius: 24., child })
         })
-        .unwrap()
     });
+    let window = cx.foreground_executor().block_test(window).unwrap();
     for radius in [24., 0., 24.] {
         window
             .update(cx, |parent, _, cx| {
@@ -422,9 +422,11 @@ pub(super) fn render_with(
         }
     }
     let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| cx.new(|_| View(build)))
-            .unwrap()
+        cx.open_window(Default::default(), move |_, cx| {
+            cx.new(move |_| View(build))
+        })
     });
+    let window = cx.foreground_executor().block_test(window).unwrap();
     window
         .update(cx, |_, window, cx| {
             window.draw(cx).clear(cx);

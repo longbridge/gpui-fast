@@ -20,7 +20,7 @@
 //! [`crate::Window::refresh_dynamic_texture`].
 
 use anyhow::{Context as _, Result};
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use std::{
     borrow::Cow,
     collections::HashMap,

@@ -533,6 +533,44 @@ impl crate::Render for EmptyView {
 }
 
 #[crate::test]
+fn ordinary_child_paint_keeps_a_small_stack_with_layers_present(cx: &mut crate::TestAppContext) {
+    use crate::fast::layers::paint::{layer_mut, paint_children};
+    use std::hint::black_box;
+
+    #[inline(never)]
+    fn nested_paint(window: &mut crate::Window, cx: &mut crate::App, depth: usize) -> usize {
+        let stack_byte = 0u8;
+        let address = black_box(&stack_byte) as *const u8 as usize;
+        if depth == 0 {
+            return address;
+        }
+
+        let mut deepest = address;
+        // An opaque id, as a div passes: a constant `None` lets the
+        // optimiser drop the layer branches from this instance.
+        paint_children(window, cx, black_box(None), |window, cx| {
+            deepest = nested_paint(window, cx, depth - 1);
+        });
+        black_box(&stack_byte);
+        deepest
+    }
+
+    let window = cx.add_window(|_, _| EmptyView);
+    cx.update_window(window.into(), |_, window, cx| {
+        layer_mut(window, &crate::GlobalElementId::new(&[]));
+        let stack_byte = 0u8;
+        let outer = black_box(&stack_byte) as *const u8 as usize;
+        let inner = nested_paint(window, cx, 16);
+        let stack_bytes = outer.abs_diff(inner);
+        assert!(
+            stack_bytes < 32 * 1024,
+            "16 ordinary child paint levels used {stack_bytes} stack bytes"
+        );
+    })
+    .unwrap();
+}
+
+#[crate::test]
 fn scroll_layers_are_on_where_compiled_and_can_be_turned_off(cx: &mut crate::TestAppContext) {
     let window = cx.add_window(|_, _| EmptyView);
     cx.update_window(window.into(), |_, window, cx| {

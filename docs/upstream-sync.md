@@ -1,13 +1,22 @@
 # Keeping upstream files upstream
 
-gpui-fast is a fork of GPUI, the UI framework in Zed's `crates/gpui`, together
-with the Zed crates it depends on. Zed keeps changing those crates, and we want
-to take their changes with a merge that mostly resolves itself. That only works
+gpui-fast is a fork of GPUI, whose upstream is GPUI's own repository,
+[zed-industries/gpui](https://github.com/zed-industries/gpui). GPUI keeps
+changing, and we want to take its changes with a merge that mostly resolves
+itself. That only works
 if our changes to upstream's files stay small: a file we rewrote conflicts on
 every sync, a file with a one-line hook almost never does.
 
 So gpui-fast's code lives in files upstream doesn't have, and upstream's files
 only hold the hooks that call into it.
+
+Code comes from zed-industries/gpui commits (`upstream_commit` and
+`import_commit` in [`UPSTREAM`](../UPSTREAM)). What published gpui-fast crates depend on, and
+stay compatible with, is the official GPUI release on crates.io
+(`official_release` in `UPSTREAM`, `upstream_version` in `release.toml`,
+currently 0.3.0): unmodified shared crates such as `gpui_util` and
+`gpui_sum_tree` are taken from it. When a sync moves past a new official
+release, raise both together.
 
 ## The rules
 
@@ -112,26 +121,31 @@ only hold the hooks that call into it.
    transformation on every polychrome sprite (images too) and changes to the
    polychrome shaders, which differ from upstream's here.
 6. **New files only inside `fast/`, or in our own crates** such as
-   `crates/gpui_perf` (benchmarks, examples and the frame-measuring app) and
-   `compat/` (the `gpui-pre-*` stand-ins GPUI Kit applications patch in).
+   `crates/gpui_perf` (benchmarks, examples and the frame-measuring app).
    Documentation goes in `docs/`.
 
 Which directories are upstream's is recorded in [`UPSTREAM`](../UPSTREAM) at
 the repository root: every directory in `crates/` except `gpui_perf`, and
-`tooling/perf`.
+`tooling/perf`. Those under `tracked` follow zed-industries/gpui. Those under
+`frozen` (`util`, `collections`, `zlog`, `tooling/perf` and the like) are Zed
+crates that GPUI's repository dropped when it was split out of Zed's
+([zed-industries/zed](https://github.com/zed-industries/zed), where our copy
+was first imported from, at `344bcda06a`): they are held to the same hook
+rules but no longer synced, and each goes once nothing of ours needs it.
 
 ## Checking
 
 ```sh
-script/check-upstream                   # compare with upstream as imported into our history
-script/check-upstream --zed ~/github/zed  # compare with a zed checkout at the recorded commit
+script/check-upstream                          # compare with upstream as imported into our history
+script/check-upstream --upstream ~/github/gpui  # compare with a zed-industries/gpui checkout at the recorded commit
 script/check-upstream --report          # print the table without failing
 script/check-upstream --all             # also list the changed files that pass
 ```
 
 The script compares every file in the upstream directories with upstream's
 version of it: by default `git show <import_commit>:<path>` from our own history,
-or with `--zed` the same path in a zed checkout at `zed_commit`. It checks the
+or with `--upstream` the same path in a zed-industries/gpui checkout at
+`upstream_commit` (`frozen` directories always come from `import_commit`). It checks the
 working tree, so run it before committing. It fails when:
 
 - a file outside `src/fast/` is added to, or removed from, an upstream
@@ -296,18 +310,23 @@ No application-specific timeline policy belongs here.
   which lets a layer (a menu, a tooltip, a popover) extend past the
   window's edges where the platform can show content there, and `Window`
   gains `beyond_window_area`, which, while such a layer is prepainted or
-  painted, returns the area it may be placed in: the visible part of the
-  window's screen, in window coordinates (`None` elsewhere, and where the
-  platform cannot show content outside a window). `anchored` reads it to
-  fit itself to that area instead of the window (one line in
-  `Anchored::prepaint`), and a positioning element of an application's
-  own reads it the same way. The layer stays in the window's element tree,
-  and its layout, hit testing, focus, actions and accessibility stay the
-  window's; it paints into a band of the window's scene, which is handed to
-  the platform to draw above the window. A `deferred(..).beyond_window()`
+  painted, returns the area it may be placed in, in window coordinates:
+  the visible part of the screen containing the point the layer's
+  `anchored` element is attached at, or, without one, the point the layer
+  sits at, and of the window's screen when no screen contains that point
+  (`None` elsewhere, and where the platform cannot show content outside a
+  window). `anchored` reads it to fit itself to that area instead of the
+  window (one line in `Anchored::prepaint`), and a positioning element of
+  an application's own reads it the same way; `Deferred::prepaint` hands
+  `fast::beyond_window::opt_in` where the layer sits (one line). The layer
+  stays in the window's element tree, and its layout, hit testing, focus,
+  actions and accessibility stay the window's; it paints into a band of the
+  window's scene, which is handed to the platform to draw above the
+  window. A `deferred(..).beyond_window()`
   inside such a layer is shown above it on a surface of its own; a plain
   `deferred` inside it stays in it. For the platform side, `gpui` exports
-  `PlatformPopupHost` and `PopupFrame` (both `#[doc(hidden)]`;
+  `PlatformPopupHost` (whose `popup_room` takes the point a popup is
+  attached at) and `PopupFrame` (both `#[doc(hidden)]`;
   `PopupFrame::outside_press` is the input a platform hands the window for
   a press it cannot see, which only the popups' listeners receive), and
   `PlatformWindow` gains `popup_host`, which returns `None` by default. On
@@ -320,9 +339,12 @@ No application-specific timeline policy belongs here.
   it is; `anchored` alone lays out as if unconstrained and describes how it
   is attached (`PopupFrame::anchored`, a `#[doc(hidden)]`
   `AnchoredPlacement`, exported next to `PopupFrame`), and moves to where
-  the platform put it. For that, `Anchored`'s placement fields and its
-  `Placement` enum are `pub(crate)`, and `Anchored::prepaint` calls
-  `fast::beyond_window::fit_anchored` and `placed` (one line each).
+  the platform put it; what it describes is where its content is laid out
+  (a child may sit away from its origin by insets of its own), so `placed`
+  takes the children's bounds along. For that, `Anchored`'s placement
+  fields and its `Placement` enum are `pub(crate)`, and
+  `Anchored::prepaint` calls `fast::beyond_window::fit_anchored` and
+  `placed` (one line each).
   `Window::simulate_popup_room` (test-support only) gives the test
   platform's window a host. It all lives in `fast::beyond_window`;
   `gpui_macos`'s host, in `fast::popup_host`, shows each popup on a child
@@ -347,14 +369,9 @@ No application-specific timeline policy belongs here.
   the popups could not see. `WaylandWindow::popup_host`, one line in
   `set_focused` and `request_redraw` made `pub(crate)` connect it.
 
-- `scheduler`'s `Clock::utc_now` and `TestClock::set_utc_now` use
-  `SystemTime` (exported next to `Instant`, both from `web_time`) instead of
-  `chrono::DateTime<Utc>`, which leaves `chrono` (RUSTSEC-2026-0543,
-  unmaintained) out of every GPUI application's dependencies. It lives in
-  `scheduler`'s `fast::clock` and `gpui`'s `fast::clock`. Upstream makes the
-  same change in [zed#67089](https://github.com/zed-industries/zed/pull/67089);
-  the sync that brings it keeps upstream's lines in `clock.rs` and
-  `platform_scheduler.rs` and deletes both `fast/clock.rs` files.
+- `ScrollDelta::Pages` carries Windows' page-wheel detents, including fractional
+  detents, across the platform boundary. `ScrollDelta::pixel_delta_for_viewport`
+  lets built-in and custom scroll containers resolve them in their own viewport.
 
 When the check fails, move the change into a `fast/` module and leave a hook
 behind that names it; use `git diff <import_commit> -- <file>` to see what
@@ -362,32 +379,47 @@ differs.
 
 ## Syncing with upstream
 
-Upstream is [zed-industries/zed](https://github.com/zed-industries/zed). The
-commit our copy was taken from is `zed_commit` in `UPSTREAM`, and
-`import_commit` is our commit holding that copy unchanged. To take a newer zed:
+Upstream is [zed-industries/gpui](https://github.com/zed-industries/gpui),
+GPUI's own repository; Zed itself depends on GPUI from there. (Until
+2026-12-10 gpui-fast synced from Zed's repository, which GPUI was split out
+of with its history; zed-industries/gpui@f17d76b891 holds the same crates as
+zed-industries/zed@344bcda06a, our last import from Zed.) The commit our copy
+was taken from is `upstream_commit` in `UPSTREAM`, and `import_commit` is our
+commit holding that copy unchanged. To take a newer GPUI:
 
-1. In a zed checkout, pick the new commit and run
-   `script/import-upstream --zed <checkout> <commit>`. It starts a vendor
-   branch at `import_commit` and replays each zed commit since `zed_commit`
-   that touches a directory listed in `UPSTREAM`, limited to those
-   directories and keeping its author, dates and message, so zed's history
-   of those crates comes along. The branch holds nothing but upstream's code;
-   its last commit is the new vendor commit.
+1. In a zed-industries/gpui checkout, pick the new commit and run
+   `script/import-upstream --upstream <checkout> <commit>` on a case-sensitive
+   file system (Linux; on macOS a case-sensitive APFS disk image for the
+   `--worktree`, since upstream has renamed files by case). It starts a
+   vendor branch at `import_commit` and replays each commit since
+   `upstream_commit` that touches a directory listed under `tracked`, limited
+   to those directories and keeping its author, dates and message, so GPUI's
+   history of those crates comes along. When upstream renames a tracked
+   directory, the rename is replayed and the new path followed; the script
+   prints the `tracked` list to record. The branch holds nothing but
+   upstream's code; its last commit is the new vendor commit.
 2. Merge that branch into ours. Conflicts should only touch hooks; resolve them
-   by keeping upstream's code and putting our hook back. The pull request must
+   by keeping upstream's code and putting our hook back. Where upstream renamed
+   a directory, merge with `git -c merge.directoryRenames=true merge
+   <vendor branch>` so our `fast/` files move along, then rename
+   the crate in the workspace `Cargo.toml`, in the dependents' manifests and
+   `use` paths, and in `script/upstream-allowlist`, `release.toml` and
+   `script/prepare-release.ts`. The pull request must
    be merged with a merge commit, not squashed: the next sync's merge needs
    the vendor commits in `main`'s history.
-   Name our sync commit `chore: Sync GPUI upstream <zed-commit>`, using the
-   short target Zed commit, for example `chore: Sync GPUI upstream a1b71072e5`.
+   Name our sync commit `chore: Sync GPUI upstream <gpui-commit>`, using the
+   short target zed-industries/gpui commit, for example
+   `chore: Sync GPUI upstream 4ad1a2253d`.
    Do not start its title with `Merge`; replayed vendor commits keep their
    original upstream messages.
 3. For every file we redirect with `#[path = "fast/..."]`, look at what
    upstream changed in the original (`git diff <old vendor commit> <new vendor
    commit> -- <file>`) and port it into our copy by hand. The merge won't
    conflict on those files, so this step is easy to forget.
-4. Update `zed_commit` and `import_commit` in `UPSTREAM` to the new zed commit
-   and the new vendor commit, and add or remove entries under `tracked` if zed
-   added or removed crates we use.
+4. Update `upstream_commit` and `import_commit` in `UPSTREAM` to the new
+   upstream commit and the new vendor commit, and add or remove entries under
+   `tracked` if upstream added, renamed or removed crates we use. When a sync
+   leaves a `frozen` crate unused, delete it and its entry.
 5. Look at whether upstream changed how an index under the pointer is found:
    `TextLayout::index_for_position`'s steps from line to line (with
    `WrappedLineLayout::size` and `WrappedLine::len`),

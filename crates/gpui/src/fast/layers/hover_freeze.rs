@@ -103,6 +103,8 @@ impl Fingers {
         let moved = match delta {
             ScrollDelta::Pixels(delta) => delta.x != Pixels::ZERO || delta.y != Pixels::ZERO,
             ScrollDelta::Lines(delta) => delta.x != 0. || delta.y != 0.,
+            // Page ticks never belong to a continuous trackpad gesture.
+            ScrollDelta::Pages(_) => return Self::Lifted,
         };
         match phase {
             TouchPhase::Started if moved => Self::Scrolling,

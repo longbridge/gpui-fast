@@ -127,7 +127,7 @@ impl PlatformTextSystem for Shaper {
             descent: px(3.),
             runs: vec![ShapedRun {
                 font_id: runs[0].font_id,
-                glyphs,
+                glyphs: crate::ShapedGlyphs::from_vec(glyphs),
             }],
             len: text.len(),
         }

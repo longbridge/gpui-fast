@@ -26,9 +26,10 @@
 //! popup opened from another (a submenu) shows and takes the pointer above
 //! that one where they overlap.
 //!
-//! The room popups get is the work area of the window's monitor
-//! (`MonitorFromWindow`, `rcWork`). A window drawn without DirectComposition
-//! has none, and its popups stay in it.
+//! The room a popup gets is the work area (`rcWork`) of the monitor
+//! containing the point it is attached at, else of the window's monitor
+//! (`MonitorFromWindow`). A window drawn without DirectComposition has none,
+//! and its popups stay in it.
 //!
 //! A press GPUI cannot see — on another application, or anything else that
 //! takes the activation from the window — reaches the popups as
@@ -39,35 +40,32 @@
 //! popup's windows are left out of the control and content views ([`uia`]).
 
 mod panel;
-mod surface;
+mod room;
 mod uia;
 
 use std::{cell::RefCell, rc::Rc};
 
 use anyhow::{Context as _, Result};
-use collections::FxHashMap;
-use gpui::{Bounds, Pixels, PlatformPopupHost, PopupFrame, Scene, point, px, size};
+use gpui::{Bounds, Pixels, PlatformPopupHost, Point, PopupFrame, Scene, point, px, size};
 use gpui_util::ResultExt;
+use gpui_util::collections::FxHashMap;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::{
-        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-        PtInRect, ScreenToClient,
-    },
+    Graphics::Gdi::ClientToScreen,
     UI::{
         Input::KeyboardAndMouse::{GetCapture, ReleaseCapture},
         WindowsAndMessaging::{
-            DestroyWindow, GetClientRect, GetCursorPos, HWND_TOP, IsIconic, IsWindowVisible,
-            SET_WINDOW_POS_FLAGS, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-            SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WindowFromPoint,
+            DestroyWindow, GetCursorPos, HWND_TOP, IsIconic, IsWindowVisible, SET_WINDOW_POS_FLAGS,
+            SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WindowFromPoint,
         },
     },
 };
 
 use crate::{WindowsWindow, WindowsWindowInner, window_from_hwnd};
 
-use surface::Surface;
+use gpui_d3d11::fast::popup_surface::{self as surface, Surface};
 
 /// The most hidden popups a GPUI window keeps for its next popups.
 const POOL_SIZE: usize = 4;
@@ -146,21 +144,21 @@ fn client_origin(hwnd: HWND) -> POINT {
 }
 
 impl PlatformPopupHost for WindowsWindow {
-    fn popup_room(&self) -> Option<Bounds<Pixels>> {
+    fn popup_room(&self, at: Point<Pixels>) -> Option<Bounds<Pixels>> {
         let hwnd = hwnd_of(self)?;
         let composes = self
-            .0
+            .inner
             .state
             .renderer
             .try_borrow()
-            .is_ok_and(|renderer| renderer.direct_composition.is_some());
+            .is_ok_and(|renderer| gpui_d3d11::fast::composes(&renderer));
         if !composes {
             return None;
         }
         HOSTS.with_borrow_mut(|hosts| {
-            hosts.entry(hwnd.0 as isize).or_default().inner = Rc::as_ptr(&self.0) as usize;
+            hosts.entry(hwnd.0 as isize).or_default().inner = Rc::as_ptr(&self.inner) as usize;
         });
-        room(hwnd, self.0.state.scale_factor.get())
+        room(hwnd, self.inner.state.scale_factor.get(), at)
     }
 
     fn present_popup(&self, popup: &PopupFrame, scene: &Scene) {
@@ -204,44 +202,47 @@ impl PlatformPopupHost for WindowsWindow {
         drop(closed);
         // If the pointer was over it, it is over what was below it now; on a
         // later turn, as this runs while the window draws.
-        self.0
+        self.inner
             .executor
-            .spawn(async move { pointer_left(window, hidden) })
+            .spawn(async move {
+                let mut at = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut at) };
+                pointer_left(window, hidden, at)
+            })
             .detach();
     }
 }
 
-/// The work area of `window`'s monitor, in its client area's logical pixels.
-fn room(window: HWND, scale: f32) -> Option<Bounds<Pixels>> {
+/// The room of a popup attached at `at` (`window`'s client area's logical
+/// pixels), in the same coordinates: the work area of the monitor
+/// containing `at`, else of `window`'s monitor.
+fn room(window: HWND, scale: f32, at: Point<Pixels>) -> Option<Bounds<Pixels>> {
     unsafe {
         if IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() {
             return None;
         }
-        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return None;
-        }
-        let origin = client_origin(window);
-        let work = info.rcWork;
-        Some(Bounds::new(
-            point(
-                px((work.left - origin.x) as f32 / scale),
-                px((work.top - origin.y) as f32 / scale),
-            ),
-            size(
-                px((work.right - work.left) as f32 / scale),
-                px((work.bottom - work.top) as f32 / scale),
-            ),
-        ))
     }
+    let origin = client_origin(window);
+    let (monitors, window_monitor) = room::monitors(window);
+    let at = POINT {
+        x: origin.x + (at.x.as_f32() * scale).round() as i32,
+        y: origin.y + (at.y.as_f32() * scale).round() as i32,
+    };
+    let work = room::room_at(&monitors, window_monitor, at)?;
+    Some(Bounds::new(
+        point(
+            px((work.left - origin.x) as f32 / scale),
+            px((work.top - origin.y) as f32 / scale),
+        ),
+        size(
+            px((work.right - work.left) as f32 / scale),
+            px((work.bottom - work.top) as f32 / scale),
+        ),
+    ))
 }
 
 fn present(window: &WindowsWindow, hwnd: HWND, popup: &PopupFrame, scene: &Scene) -> Result<()> {
-    let inner = &window.0;
+    let inner = &window.inner;
     let scale = inner.state.scale_factor.get();
     let (panel, owner) = HOSTS.with_borrow_mut(|hosts| {
         let host = hosts.entry(hwnd.0 as isize).or_default();
@@ -455,7 +456,7 @@ pub(crate) fn mouse_left(inner: &WindowsWindowInner) -> Option<()> {
     let Some(window) = hwnd_of_inner(inner) else {
         return Some(());
     };
-    if popup_under_pointer(window).is_some() {
+    if popup_at(window, crate::fast::pointer_exit::message_point()).is_some() {
         inner.state.hovered.set(false);
         return None;
     }
@@ -469,12 +470,23 @@ pub(crate) fn destroyed(window: HWND) {
     drop(host);
 }
 
-/// The input window of a popup of `window` under the pointer, if one is:
+/// Forwarded to by `WindowsPlatform::run` once its message loop has ended and
+/// the application's quit callbacks have run: frees the popups of the windows
+/// still open. Their `WM_DESTROY` doesn't come before the process exits, so
+/// they would otherwise be freed with this thread's locals, after `main`
+/// returns; destroying a popup's windows then runs their window procedures,
+/// which read thread locals already gone (`panel`'s `HELD`), and the panic
+/// there, in an `extern "system"` function, aborts the process. Taken out
+/// first, so that what destroying them sends may read `HOSTS`.
+pub(crate) fn platform_stopped() {
+    let hosts = HOSTS.with_borrow_mut(std::mem::take);
+    drop(hosts);
+}
+
+/// The input window of a popup of `window` at screen point `at`, if one is:
 /// only there, over what can be hit, is a popup found.
-fn popup_under_pointer(window: HWND) -> Option<HWND> {
-    let mut cursor = POINT::default();
-    unsafe { GetCursorPos(&mut cursor) }.ok()?;
-    let under = unsafe { WindowFromPoint(cursor) };
+pub(crate) fn popup_at(window: HWND, at: POINT) -> Option<HWND> {
+    let under = unsafe { WindowFromPoint(at) };
     HOSTS.with_borrow(|hosts| {
         hosts
             .get(&(window.0 as isize))?
@@ -498,10 +510,11 @@ fn pointer_entered(window: HWND, popup: HWND) -> bool {
     })
 }
 
-/// The pointer left input window `popup` (what can be hit in it), or it
-/// hid: unless the pointer went to another of the window's popups or to the
-/// window, the window is no longer hovered.
-fn pointer_left(window: HWND, popup: HWND) {
+/// The pointer left input window `popup` (what can be hit in it) for screen
+/// point `at`, or it hid: unless the pointer went to another of the window's
+/// popups or to the window (its title bar and borders included), the window
+/// is no longer hovered.
+fn pointer_left(window: HWND, popup: HWND, at: POINT) {
     let was_in = HOSTS.with_borrow_mut(|hosts| {
         let host = hosts.get_mut(&(window.0 as isize))?;
         if host.pointer_in != Some(popup.0 as isize) {
@@ -509,27 +522,116 @@ fn pointer_left(window: HWND, popup: HWND) {
         }
         host.pointer_in.take()
     });
-    if was_in.is_none() || popup_under_pointer(window).is_some() || pointer_on_client(window) {
+    if was_in.is_none()
+        || popup_at(window, at).is_some()
+        || unsafe { WindowFromPoint(at) } == window
+    {
         return;
     }
     log::debug!("popup {:?}: the pointer left it, and the window", popup.0);
     if let Some(inner) = window_from_hwnd(window) {
         panel::set_hovered(&inner, false);
-        panel::exited(&inner, window);
+        panel::exited(&inner, window, at);
     }
 }
 
-/// Whether the pointer is over `window`'s client area, with nothing above.
-fn pointer_on_client(window: HWND) -> bool {
-    let mut cursor = POINT::default();
-    if unsafe { GetCursorPos(&mut cursor) }.is_err() || unsafe { WindowFromPoint(cursor) } != window
-    {
-        return false;
+#[cfg(all(test, feature = "d3d11"))]
+mod tests {
+    use std::{
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    use gpui::{
+        AppContext, Application, Bounds, Context, IntoElement, ParentElement, Render, Styled,
+        Window, WindowBounds, WindowOptions, deferred, div, point, px, rgb, size,
+    };
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{IsWindow, PostQuitMessage},
+    };
+
+    use super::HOSTS;
+    use crate::WindowsPlatform;
+
+    /// A window with a popup reaching past its bottom edge.
+    struct WithPopup;
+
+    impl Render for WithPopup {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                deferred(
+                    div()
+                        .absolute()
+                        .top(px(150.))
+                        .left(px(20.))
+                        .w(px(120.))
+                        .h(px(120.))
+                        .bg(rgb(0x3366cc)),
+                )
+                .beyond_window(),
+            )
+        }
     }
-    let mut client = RECT::default();
-    unsafe {
-        let _ = ScreenToClient(window, &mut cursor);
-        let _ = GetClientRect(window, &mut client);
-        PtInRect(&client, cursor).as_bool()
+
+    /// The windows of every popup panel kept on this thread.
+    fn panel_windows() -> Vec<HWND> {
+        HOSTS.with_borrow(|hosts| {
+            hosts
+                .values()
+                .flat_map(|host| host.shown.values().chain(&host.pool))
+                .flat_map(|panel| [panel.input, panel.visual])
+                .collect()
+        })
+    }
+
+    /// Shows a popup beyond a window, then quits with the window still open:
+    /// once `run` returns, the popup's windows are destroyed and nothing is
+    /// left for the thread's exit to free.
+    #[test]
+    fn quitting_frees_the_popups_of_open_windows() {
+        let panels = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let platform = Rc::new(WindowsPlatform::new(false).unwrap());
+        Application::with_platform(platform).run({
+            let panels = panels.clone();
+            move |cx| {
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(120.), px(120.)),
+                        size(px(320.), px(200.)),
+                    ))),
+                    focus: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| WithPopup));
+                cx.spawn(async move |cx| {
+                    let _window = window.await.unwrap();
+                    let opened = Instant::now();
+                    while panel_windows().is_empty() {
+                        assert!(
+                            opened.elapsed() < Duration::from_secs(5),
+                            "the popup was not shown"
+                        );
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                    }
+                    *panels.borrow_mut() = panel_windows();
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+
+        let panels = panels.borrow();
+        assert!(!panels.is_empty());
+        let left = HOSTS.with_borrow(|hosts| hosts.len());
+        assert_eq!(left, 0, "popup hosts left after run returned");
+        for &panel in panels.iter() {
+            assert!(
+                !unsafe { IsWindow(Some(panel)) }.as_bool(),
+                "a popup window was left open after run returned"
+            );
+        }
     }
 }
