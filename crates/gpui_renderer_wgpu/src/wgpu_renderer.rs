@@ -1178,6 +1178,7 @@ impl WgpuRenderer {
             self.device_errors
                 .observe_error(&mut self.observed_error_generation)
         }) {
+            crate::fast::frame::FrameState::invalidate_layer_caches(&mut core.fast_frame);
             self.failed_frame_count += 1;
             log::error!(
                 "GPU error during frame (failure {} of 10): {error}",
@@ -2655,15 +2656,13 @@ impl WgpuHeadlessRenderer {
     }
 
     fn check_gpu_errors(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.context.device_lost(),
-            "GPU device was lost during headless rendering"
-        );
+        crate::fast::frame::check_headless_device(&self.context, &mut self.core.fast_frame)?;
         if let Some(error) = self
             .context
             .errors()
             .observe_error(&mut self.observed_error_generation)
         {
+            crate::fast::frame::FrameState::invalidate_layer_caches(&mut self.core.fast_frame);
             anyhow::bail!("GPU error during headless rendering: {error}");
         }
         Ok(())
