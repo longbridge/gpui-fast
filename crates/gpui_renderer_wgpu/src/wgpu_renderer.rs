@@ -256,7 +256,7 @@ pub struct WgpuRenderer {
     #[allow(dead_code)]
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
-    surface_config: wgpu::SurfaceConfiguration,
+    pub(crate) surface_config: wgpu::SurfaceConfiguration,
     pub(crate) atlas: Arc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
@@ -2216,6 +2216,7 @@ impl WgpuRenderer {
         if let Some(mode) = config.preferred_present_mode {
             self.surface_config.present_mode = mode;
         }
+        crate::fast::composition::clamp_present_mode(self, &surface);
 
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready {
