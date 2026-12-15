@@ -522,6 +522,7 @@ impl WindowsPlatform {
                             // promises, so don't latch a signal or invalidate it.
                             // The first vsync that finds it presentable does both.
                             hwnd.frame_signal.take();
+                            crate::fast::frame_schedule::discard_request(&hwnd.fast_frame_request);
                             continue;
                         }
                         if !crate::fast::frame_schedule::take_request(
