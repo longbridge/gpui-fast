@@ -59,6 +59,7 @@ pub(crate) fn on_restored(window: &WindowsWindowInner, wparam: WPARAM) -> Option
             .request_frame
             .set(current.or(Some(saved)));
     }
+    window.state.fast_frame_request.resume_deferred();
     Some(true)
 }
 
