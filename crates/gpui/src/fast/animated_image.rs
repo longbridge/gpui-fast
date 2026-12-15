@@ -8,8 +8,8 @@
 //! once the current frame's delay has passed.
 
 use crate::{App, Task, Window};
+use gpui_scheduler::Instant;
 use image::Delay;
-use scheduler::Instant;
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 /// The shortest wait between frames. GIFs commonly declare a delay of 0,
