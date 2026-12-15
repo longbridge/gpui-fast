@@ -19,19 +19,19 @@ use windows::Win32::{
     Graphics::{
         Direct3D11::ID3D11Device,
         DirectManipulation::{DIRECTMANIPULATION_INERTIA, DIRECTMANIPULATION_RUNNING},
+        Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         Gdi::ValidateRect,
     },
-    UI::WindowsAndMessaging::IsWindow,
+    UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible},
 };
 
 /// How long a touchpad contact keeps Direct Manipulation updating before its gesture starts.
 const CONTACT_POLL: Duration = Duration::from_secs(1);
 
-/// Bounded wakeup interval used only while at least one live non-presentable
-/// window holds a deferred frame (for transitions Windows delivers no message
-/// for, such as DWM uncloaking on virtual-desktop switches or
-/// `SetWindowPos(SWP_SHOWWINDOW | SWP_NOREDRAW)`). When no window has a
-/// deferred frame, the worker sleeps indefinitely with 0 wakeups/sec.
+/// Bounded wakeup interval used only while at least one live, visible, non-minimized
+/// window is cloaked by DWM (e.g. on another virtual desktop) and holds a deferred
+/// frame, since Windows sends no window message on uncloak. Hidden, minimized, and
+/// idle windows wake on window messages or new requests with 0 wakeups/sec.
 const DEFERRED_POLL: Duration = Duration::from_millis(250);
 
 /// Fallback poll interval when Windows cannot register a device-removal notification.
@@ -192,9 +192,30 @@ impl FrameRequest {
             .is_some_and(|hwnd| crate::window::is_window_presentable(hwnd.as_raw()))
     }
 
-    fn is_window_alive(&self) -> bool {
-        self.hwnd
-            .is_none_or(|hwnd| unsafe { IsWindow(Some(hwnd.as_raw())) }.as_bool())
+    /// Whether this window is live, visible, not minimized, and currently cloaked
+    /// by DWM. Only cloaked windows need the bounded poll because Windows sends
+    /// no message on uncloak; hidden and minimized windows wake on `WM_SHOWWINDOW`
+    /// / `WM_SIZE` via `on_visibility_change` and `minimize_restore::on_restored`.
+    fn is_cloaked_visible(&self) -> bool {
+        self.hwnd.is_some_and(|hwnd| {
+            let hwnd = hwnd.as_raw();
+            unsafe {
+                if !IsWindow(Some(hwnd)).as_bool()
+                    || !IsWindowVisible(hwnd).as_bool()
+                    || IsIconic(hwnd).as_bool()
+                {
+                    return false;
+                }
+                let mut cloaked = 0u32;
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    (&raw mut cloaked).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+                .is_ok_and(|()| cloaked != 0)
+            }
+        })
     }
 }
 
@@ -265,15 +286,16 @@ pub(crate) fn frame_wake(coordinator: &DrawCoordinator) -> Arc<FrameWake> {
 /// Re-checks presentability after clearing `PENDING`: if the window became
 /// presentable between the worker's initial check and `discard()` (for example,
 /// `ShowWindow` followed immediately by `request()`), re-arms the worker so that
-/// transition cannot miss a wakeup. Otherwise, if a live window still has a
-/// deferred frame, marks `HAS_DEFERRED` so the next worker sleep uses a bounded
-/// timeout to catch silent uncloaking or `SetWindowPos(SWP_SHOWWINDOW | SWP_NOREDRAW)`.
+/// transition cannot miss a wakeup. Otherwise, if the window is cloaked by DWM
+/// while still holding a deferred frame, marks `HAS_DEFERRED` so the next worker
+/// sleep uses a bounded timeout to catch silent uncloaking; hidden and minimized
+/// windows do not poll and instead wake via visibility/restore notifications.
 pub(crate) fn discard_request(request: &FrameRequest) {
     let discarded = request.discard();
     if request.has_deferred() {
         if discarded && request.is_presentable() {
             request.resume_deferred();
-        } else if request.is_window_alive() {
+        } else if request.is_cloaked_visible() {
             HAS_DEFERRED.set(true);
         }
     }
@@ -294,7 +316,7 @@ const IDLE_GAP: std::time::Duration = std::time::Duration::from_millis(40);
 thread_local! {
     static LAST_FRAME: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     /// Set by `discard_request` during a worker sweep whenever at least one live
-    /// non-presentable window still holds a `DEFERRED` frame; consumed and reset
+    /// DWM-cloaked window still holds a `DEFERRED` frame; consumed and reset
     /// by `Worker::wait` before sleeping.
     static HAS_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -651,6 +673,7 @@ mod tests {
             future::Future,
             pin::Pin,
             rc::Rc,
+            sync::Arc,
             time::{Duration, Instant},
         };
 
@@ -671,6 +694,7 @@ mod tests {
             },
         };
 
+        use super::super::{FrameRequest, FrameWake, HAS_DEFERRED, discard_request};
         use crate::WindowsPlatform;
 
         struct CounterView {
@@ -1089,6 +1113,87 @@ mod tests {
                     let _ =
                         wait_for_renders_gt(&cx, &renders, after_uncloak, Duration::from_secs(1))
                             .await?;
+                    Ok(())
+                })
+            });
+        }
+
+        #[test]
+        fn deferred_poll_only_arms_for_cloaked_windows() {
+            run_window_test(|hwnd, _view, _renders, _cx| {
+                Box::pin(async move {
+                    let probe = FrameRequest::with_hwnd(hwnd, Arc::new(FrameWake::default()));
+
+                    // Hidden window: discard marks DEFERRED but does NOT arm HAS_DEFERRED.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                        return Err("ShowWindow(SW_HIDE) did not hide HWND".to_string());
+                    }
+                    probe.request();
+                    HAS_DEFERRED.set(false);
+                    discard_request(&probe);
+                    if !probe.has_deferred() {
+                        return Err("hidden discard_request must record DEFERRED".to_string());
+                    }
+                    if HAS_DEFERRED.replace(false) {
+                        return Err("hidden window must not arm bounded deferred poll".to_string());
+                    }
+                    if !probe.take() {
+                        return Err("hidden probe.take() must clear DEFERRED".to_string());
+                    }
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    }
+
+                    // Minimized window: discard marks DEFERRED but does NOT arm HAS_DEFERRED.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                    }
+                    if !unsafe { IsIconic(hwnd) }.as_bool() {
+                        return Err(
+                            "ShowWindow(SW_SHOWMINNOACTIVE) did not minimize HWND".to_string()
+                        );
+                    }
+                    probe.request();
+                    HAS_DEFERRED.set(false);
+                    discard_request(&probe);
+                    if !probe.has_deferred() {
+                        return Err("minimized discard_request must record DEFERRED".to_string());
+                    }
+                    if HAS_DEFERRED.replace(false) {
+                        return Err(
+                            "minimized window must not arm bounded deferred poll".to_string()
+                        );
+                    }
+                    if !probe.take() {
+                        return Err("minimized probe.take() must clear DEFERRED".to_string());
+                    }
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+
+                    // Cloaked visible window: discard marks DEFERRED AND arms HAS_DEFERRED.
+                    set_cloaked(hwnd, true)?;
+                    if !is_cloaked(hwnd)? {
+                        return Err(
+                            "DwmSetWindowAttribute(DWMWA_CLOAK=1) did not cloak HWND".to_string()
+                        );
+                    }
+                    probe.request();
+                    HAS_DEFERRED.set(false);
+                    discard_request(&probe);
+                    if !probe.has_deferred() {
+                        return Err("cloaked discard_request must record DEFERRED".to_string());
+                    }
+                    if !HAS_DEFERRED.replace(false) {
+                        return Err("cloaked window must arm bounded deferred poll".to_string());
+                    }
+                    if !probe.take() {
+                        return Err("cloaked probe.take() must clear DEFERRED".to_string());
+                    }
+                    set_cloaked(hwnd, false)?;
                     Ok(())
                 })
             });
