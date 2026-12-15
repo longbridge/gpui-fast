@@ -514,6 +514,7 @@ impl WindowsPlatform {
                                     LPARAM(0),
                                 )
                             }
+                            .or_else(crate::fast::teardown::ignore_closed_window)
                             .log_err();
                         }
                         if !presentable {
@@ -537,6 +538,7 @@ impl WindowsPlatform {
                         unsafe {
                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
                                 .ok()
+                                .or_else(crate::fast::teardown::ignore_closed_window)
                                 .log_err();
                             #[cfg(test)]
                             crate::fast::native_tests::paint_invalidated(hwnd.as_raw());
