@@ -185,6 +185,9 @@ pub fn box_shadow_style_methods(input: TokenStream) -> TokenStream {
 ///
 /// - `SEED`: sets a seed for the first run
 /// - `ITERATIONS`: forces the value of the `iterations` argument
+/// - `RUST_LOG`: filters the log records the test prints. The test installs
+///   `env_logger` unless the process already has a logger, and logs only
+///   errors when `RUST_LOG` is unset.
 #[proc_macro_attribute]
 pub fn test(args: TokenStream, function: TokenStream) -> TokenStream {
     test::test(args, function)
@@ -215,9 +218,12 @@ pub fn test(args: TokenStream, function: TokenStream) -> TokenStream {
 /// }
 /// ```
 ///
-/// The benchmark crate must add `criterion` and `gpui_platform` (with its
-/// `test-support` feature) to its dev-dependencies and enable gpui's `bench`
-/// feature, since the generated code references all three.
+/// The benchmark crate must enable gpui's `bench-support` feature and depend on
+/// `gpui_platform` with its `bench-support` feature, which supplies the headless
+/// renderer and text system. `gpui_platform` depends on `gpui`, so `gpui` cannot
+/// re-export it and the generated code names `gpui_platform` directly. Criterion
+/// is reached through gpui, so the crate needs its own `criterion` dependency only
+/// to name Criterion types itself, such as in a `bench_group!` `config`.
 #[proc_macro_attribute]
 pub fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
     bench::bench(args, function)
@@ -251,6 +257,9 @@ pub fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
 /// a test needs to make a random decision based on the current state of some
 /// structure. In this case, a standard GPUI randomized test may be more
 /// suitable.
+///
+/// Like `#[gpui::test]`, a property test installs `env_logger`, filtered by
+/// `RUST_LOG`.
 ///
 /// ## Customizing random values
 ///

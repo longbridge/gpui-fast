@@ -373,11 +373,7 @@ mod property {
 
 impl PartialEq for Hsla {
     fn eq(&self, other: &Self) -> bool {
-        self.h
-            .total_cmp(&other.h)
-            .then(self.s.total_cmp(&other.s))
-            .then(self.l.total_cmp(&other.l).then(self.a.total_cmp(&other.a)))
-            .is_eq()
+        self.cmp(other).is_eq()
     }
 }
 
@@ -389,10 +385,11 @@ impl PartialOrd for Hsla {
 
 impl Ord for Hsla {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.h
-            .total_cmp(&other.h)
-            .then(self.s.total_cmp(&other.s))
-            .then(self.l.total_cmp(&other.l).then(self.a.total_cmp(&other.a)))
+        let Self { h, s, l, a } = self;
+        h.total_cmp(&other.h)
+            .then(s.total_cmp(&other.s))
+            .then(l.total_cmp(&other.l))
+            .then(a.total_cmp(&other.a))
     }
 }
 
@@ -400,10 +397,11 @@ impl Eq for Hsla {}
 
 impl Hash for Hsla {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u32(u32::from_be_bytes(self.h.to_be_bytes()));
-        state.write_u32(u32::from_be_bytes(self.s.to_be_bytes()));
-        state.write_u32(u32::from_be_bytes(self.l.to_be_bytes()));
-        state.write_u32(u32::from_be_bytes(self.a.to_be_bytes()));
+        let Self { h, s, l, a } = self;
+        state.write_u32(u32::from_be_bytes(h.to_be_bytes()));
+        state.write_u32(u32::from_be_bytes(s.to_be_bytes()));
+        state.write_u32(u32::from_be_bytes(l.to_be_bytes()));
+        state.write_u32(u32::from_be_bytes(a.to_be_bytes()));
     }
 }
 

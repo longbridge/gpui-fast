@@ -542,7 +542,7 @@ mod example {
         })
     }
 
-    pub fn run() {
+    pub(super) fn run() {
         gpui_platform::application().run(|cx: &mut App| {
             if !crate::example_support::load_fonts(cx) {
                 return;

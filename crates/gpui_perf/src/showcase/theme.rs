@@ -6,8 +6,6 @@
 //! Text meant to be read keeps 4.5:1 against the surface it sits on in either
 //! theme, and text on a colored fill keeps it against the fill.
 
-use std::sync::Arc;
-
 use gpui::{App, FontFeatures, Global, Hsla, Pixels, Window, WindowAppearance, hsla, px, rgb};
 
 #[derive(Clone)]
@@ -162,8 +160,16 @@ impl Theme {
     }
 }
 
+// The `upstream` build links the gpui 0.3.0 release, which still spells
+// features as strings in a public `Arc<Vec<_>>`.
+#[cfg(not(feature = "upstream"))]
 fn tabular_numbers() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+    FontFeatures::new([(gpui::FontFeatureTag::new(*b"tnum").unwrap(), 1)])
+}
+
+#[cfg(feature = "upstream")]
+fn tabular_numbers() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }
 
 /// The theme, for elements to read their colors from.

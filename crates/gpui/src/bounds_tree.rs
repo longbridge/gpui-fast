@@ -736,7 +736,7 @@ impl PageTree {
 
 impl BoundsTree {
     /// Clears all bounds from the tree.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         for tier in &mut self.tiers {
             tier.clear();
         }
@@ -753,7 +753,7 @@ impl BoundsTree {
     /// bounds that intersect with the new bounds. The new bounds share that
     /// maximum ordering instead if every intersecting bounds there has a kind
     /// of at most `max_shared_kind`, since those are drawn first.
-    pub fn insert(
+    pub(crate) fn insert(
         &mut self,
         new_bounds: Bounds<ScaledPixels>,
         kind: PrimitiveKind,

@@ -217,7 +217,7 @@ mod conditional {
     }
 
     impl InspectorElementRegistry {
-        pub fn register<T: 'static, R: IntoElement, F>(
+        pub(crate) fn register<T: 'static, R: IntoElement, F>(
             &mut self,
             factory: impl 'static + Fn(&mut Window, &mut App) -> F,
         ) where

@@ -123,46 +123,45 @@ async fn open_window(todos: &Entity<Todos>, cx: &mut AsyncApp) -> anyhow::Result
     Ok(())
 }
 
-/// Builds the environment for `open`: the given `NAME=value` pairs, or this process's
-/// environment when none are given.
-#[cfg(target_os = "linux")]
+/// Builds the environment for `open`: on Linux the given `NAME=value` pairs, on Windows
+/// `SESSION=id`, and elsewhere nothing. Uses this process's environment for what isn't given.
+#[cfg(not(target_family = "wasm"))]
 fn display_environment(arguments: &str) -> anyhow::Result<GraphicalEnvironment> {
-    if arguments.trim().is_empty() {
-        return Ok(GraphicalEnvironment::detect());
-    }
-    let mut environment = GraphicalEnvironment::default();
-    for assignment in arguments.split_whitespace() {
-        let (name, value) = assignment
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("expected NAME=value, got {assignment:?}"))?;
-        match name {
-            "WAYLAND_DISPLAY" => environment.wayland_display = Some(value.into()),
-            "DISPLAY" => environment.x11_display = Some(value.into()),
-            "XDG_RUNTIME_DIR" => environment.xdg_runtime_dir = Some(value.into()),
-            "XDG_ACTIVATION_TOKEN" => environment.activation_token = Some(value.into()),
-            _ => anyhow::bail!("unknown display variable {name}"),
+    cfg_select! {
+        target_os = "linux" => {
+            if arguments.trim().is_empty() {
+                return Ok(GraphicalEnvironment::detect());
+            }
+            let mut environment = GraphicalEnvironment::default();
+            for assignment in arguments.split_whitespace() {
+                let (name, value) = assignment
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("expected NAME=value, got {assignment:?}"))?;
+                match name {
+                    "WAYLAND_DISPLAY" => environment.wayland_display = Some(value.into()),
+                    "DISPLAY" => environment.x11_display = Some(value.into()),
+                    "XDG_RUNTIME_DIR" => environment.xdg_runtime_dir = Some(value.into()),
+                    "XDG_ACTIVATION_TOKEN" => environment.activation_token = Some(value.into()),
+                    _ => anyhow::bail!("unknown display variable {name}"),
+                }
+            }
+            Ok(environment)
+        }
+        target_os = "windows" => {
+            let mut environment = GraphicalEnvironment::detect();
+            for assignment in arguments.split_whitespace() {
+                let session = assignment
+                    .strip_prefix("SESSION=")
+                    .ok_or_else(|| anyhow::anyhow!("expected SESSION=id, got {assignment:?}"))?;
+                environment.session_id = Some(session.parse()?);
+            }
+            Ok(environment)
+        }
+        _ => {
+            let _ = arguments;
+            Ok(GraphicalEnvironment::detect())
         }
     }
-    Ok(environment)
-}
-
-/// Builds the environment for `open`: `SESSION=id`, or this process's session when not given.
-#[cfg(target_os = "windows")]
-fn display_environment(arguments: &str) -> anyhow::Result<GraphicalEnvironment> {
-    let mut environment = GraphicalEnvironment::detect();
-    for assignment in arguments.split_whitespace() {
-        let session = assignment
-            .strip_prefix("SESSION=")
-            .ok_or_else(|| anyhow::anyhow!("expected SESSION=id, got {assignment:?}"))?;
-        environment.session_id = Some(session.parse()?);
-    }
-    Ok(environment)
-}
-
-/// Builds the environment for `open`, which carries nothing on this platform.
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_family = "wasm")))]
-fn display_environment(_arguments: &str) -> anyhow::Result<GraphicalEnvironment> {
-    Ok(GraphicalEnvironment::detect())
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -210,14 +209,12 @@ fn handle_command(
     Ok(None)
 }
 
-#[cfg(target_os = "linux")]
-const USAGE: &str = "commands: ls | create [message] | open [DISPLAY=… WAYLAND_DISPLAY=… XDG_RUNTIME_DIR=… XDG_ACTIVATION_TOKEN=…] | close | quit";
-
-#[cfg(target_os = "windows")]
-const USAGE: &str = "commands: ls | create [message] | open [SESSION=…] | close | quit";
-
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_family = "wasm")))]
-const USAGE: &str = "commands: ls | create [message] | open | close | quit";
+#[cfg(not(target_family = "wasm"))]
+const USAGE: &str = cfg_select! {
+    target_os = "linux" => "commands: ls | create [message] | open [DISPLAY=… WAYLAND_DISPLAY=… XDG_RUNTIME_DIR=… XDG_ACTIVATION_TOKEN=…] | close | quit",
+    target_os = "windows" => "commands: ls | create [message] | open [SESSION=…] | close | quit",
+    _ => "commands: ls | create [message] | open | close | quit",
+};
 
 #[cfg(not(target_family = "wasm"))]
 async fn run_command(
@@ -253,10 +250,10 @@ async fn run_command(
 
 #[cfg(not(target_family = "wasm"))]
 fn main() {
-    #[cfg(target_os = "linux")]
-    let application = gpui_platform::linux(gpui::WindowingModes::all());
-    #[cfg(not(target_os = "linux"))]
-    let application = gpui_platform::application();
+    let application = cfg_select! {
+        target_os = "linux" => gpui_platform::linux(gpui::WindowingModes::all()),
+        _ => gpui_platform::application(),
+    };
     application
         .with_windowing(WindowingRequest::Headless)
         .with_quit_mode(QuitMode::Explicit)

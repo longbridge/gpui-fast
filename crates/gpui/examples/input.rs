@@ -839,7 +839,8 @@ pub fn start() {
     run_example();
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
+#[cfg(feature = "test-support")]
 mod tests {
     use super::*;
     use gpui::TestAppContext;

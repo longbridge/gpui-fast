@@ -100,6 +100,7 @@ impl TestWindow {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_accessibility_activation(&self) {
         let callbacks = self.0.lock().a11y_callbacks.take();
         if let Some(callbacks) = callbacks {
@@ -121,7 +122,7 @@ impl TestWindow {
         };
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
-            bounds: params.bounds,
+            bounds: params.window_bounds.get_bounds(),
             display,
             platform,
             handle,

@@ -170,6 +170,8 @@ pub(crate) struct RetainedContext {
     pub(crate) element_offset: crate::Point<Pixels>,
     pub(crate) content_mask: ContentMask<Pixels>,
     pub(crate) text_style: TextStyle,
+    /// The rem size it was drawn with (upstream keys a cached view on it too).
+    pub(crate) rem_size: Pixels,
     pub(crate) opacity: f32,
 }
 
@@ -679,6 +681,7 @@ impl Window {
             && context.opacity == self.element_opacity
             && context.content_mask == self.content_mask()
             && context.text_style == self.text_style()
+            && context.rem_size == self.rem_size()
             && context.composition_surface == crate::fast::composition::input_surface(self)
             && context.popup_band == crate::fast::beyond_window::bands::prepaint_band(self)
     }
@@ -988,6 +991,7 @@ impl Window {
                     element_offset: crate::Point::default(),
                     content_mask: ContentMask::default(),
                     text_style: TextStyle::default(),
+                    rem_size: Pixels::default(),
                     opacity: 1.,
                 }),
                 dependencies: RenderDependencies::default(),
@@ -1060,6 +1064,7 @@ impl Window {
             element_offset: self.element_offset(),
             content_mask: self.content_mask(),
             text_style: self.text_style(),
+            rem_size: self.rem_size(),
             opacity: self.element_opacity,
         };
         let end = self.prepaint_index();
@@ -2133,7 +2138,7 @@ pub(crate) fn request_view_layout<V: View>(
 #[cfg(feature = "profiler")]
 fn end_view_profile<V: View>(
     view: &ViewElement<V>,
-    start: Option<scheduler::Instant>,
+    start: Option<gpui_scheduler::Instant>,
     phase: crate::profiler::ViewPhase,
     window: &mut Window,
 ) {
