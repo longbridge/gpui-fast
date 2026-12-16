@@ -9,6 +9,7 @@
 
 pub(crate) mod anchored_popup;
 pub(crate) mod composition;
+pub(crate) mod display_link_idle;
 pub(crate) mod marked_text;
 pub(crate) mod menu;
 pub(crate) mod missed_present;
