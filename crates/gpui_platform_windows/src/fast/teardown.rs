@@ -53,6 +53,13 @@ impl Teardown {
     }
 }
 
+/// The HWND can still receive WM_SIZE and WM_MOVE after GPUI removes
+/// the window and before the deferred DestroyWindow runs.
+pub(crate) fn clear_bounds_callbacks(callbacks: &crate::window::Callbacks) {
+    callbacks.resize.take();
+    callbacks.moved.take();
+}
+
 /// Called from `WM_DESTROY`, while the handle is still valid.
 pub(crate) fn on_destroy(teardown: &Teardown, hwnd: HWND) {
     let mut placement = WINDOWPLACEMENT {
@@ -172,7 +179,9 @@ mod tests {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::{
         Foundation::HWND,
-        UI::WindowsAndMessaging::{DestroyWindow, IsWindow, PostQuitMessage},
+        UI::WindowsAndMessaging::{
+            DestroyWindow, IsWindow, PostQuitMessage, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        },
     };
 
     use crate::{
@@ -239,7 +248,7 @@ mod tests {
     }
 
     /// Opens a window, shows it without activating it, removes it from GPUI
-    /// and waits for its HWND to be destroyed.
+    /// and changes its bounds before deferred destruction runs.
     #[test]
     fn removing_a_window_logs_nothing() {
         capture_log();
@@ -271,6 +280,12 @@ mod tests {
                         HWND(handle.hwnd.get() as *mut _)
                     })
                     .unwrap();
+                // The HWND still receives WM_MOVE and WM_SIZE, but GPUI no
+                // longer has a window for the bounds callbacks to update.
+                unsafe {
+                    SetWindowPos(hwnd, None, 80, 80, 480, 320, SWP_NOACTIVATE | SWP_NOZORDER)
+                        .unwrap();
+                }
                 let removed = Instant::now();
                 while unsafe { IsWindow(Some(hwnd)) }.as_bool() {
                     assert!(
