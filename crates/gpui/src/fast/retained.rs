@@ -283,6 +283,11 @@ pub(crate) struct RetainedState {
     /// Room to sort out the layout keys a spliced view keeps, kept from one
     /// splice to the next. See [`crate::fast::splice`].
     pub(crate) splice_keys: FxHashSet<u64>,
+    /// A splice may retry prepaint, so its replay must leave the source intact.
+    pub(crate) retryable_splice: bool,
+    /// Layer changes in retryable prepaint, in order. A nested splice
+    /// checkpoints the same log so its caller can undo a successful carry.
+    pub(crate) splice_layer_undo: Vec<crate::fast::layers::reuse::UndoPrepaint>,
     /// Where in the write generation each view rendered this frame began to
     /// render: what it writes from then on is part of building it, not a
     /// change of what it read. See [`note_rendering`].
@@ -315,6 +320,8 @@ impl RetainedState {
             notified_entities: FxHashSet::default(),
             view_retention: std::env::var("GPUI_VIEW_RETENTION").map_or(true, |value| value != "0"),
             splice_keys: FxHashSet::default(),
+            retryable_splice: false,
+            splice_layer_undo: Vec::new(),
             rendering_since: FxHashMap::default(),
             render_writes: FxHashMap::default(),
             installed_input_focus: None,
@@ -807,6 +814,7 @@ impl Window {
             .views_reused += 1;
         let start = self.prepaint_index();
         self.reuse_prepaint(prepaint_range.clone());
+        self.keep_splice_replay_source(&prepaint_range, &start);
         let end = self.prepaint_index();
         if !layout_reused {
             cx.replay_dependencies(&self.rendered_frame.retained.records[previous].dependencies);
@@ -1921,9 +1929,12 @@ impl<V: View> ViewElement<V> {
                     if window.retained_context_matches(previous, bounds)
                         && window.splice_layout_holds(&splice)
                     {
-                        return window.splice_prepaint(global_id, splice, cx);
+                        if let Some(prepaint) = window.splice_prepaint(global_id, splice, cx) {
+                            return prepaint;
+                        }
+                    } else {
+                        window.abandon_splice(splice);
                     }
-                    window.abandon_splice(splice);
                     self.build_at_retained_layout(previous, global_id, bounds, window, cx)
                 }
                 ViewLayout::Cached {
@@ -1940,12 +1951,13 @@ impl<V: View> ViewElement<V> {
                             self.cached_style.as_ref(),
                             layout.as_ref().and_then(|layout| layout.parent_layout_key),
                         );
-                        let prepaint = window.splice_prepaint(global_id, splice, cx);
-                        if let ViewPrepaint::Spliced(spliced) = &prepaint {
-                            window.next_frame.retained.records[spliced.index()].rebuild =
-                                rebuild.map(Rc::new);
+                        if let Some(prepaint) = window.splice_prepaint(global_id, splice, cx) {
+                            if let ViewPrepaint::Spliced(spliced) = &prepaint {
+                                window.next_frame.retained.records[spliced.index()].rebuild =
+                                    rebuild.map(Rc::new);
+                            }
+                            return prepaint;
                         }
-                        return prepaint;
                     }
                     if !window.dirty_views.contains(&entity_id)
                         && let Some(previous) = window.reusable_cached(global_id, cx)

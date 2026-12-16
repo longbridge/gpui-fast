@@ -1151,6 +1151,23 @@ fn carry_prepaint_rows(window: &mut Window, id: &GlobalElementId) {
     // A tooltip shows where its element was when it was requested; a scroll
     // hides tooltips (spec §7, rule 5).
     let tooltips = layer.rows.last_translation == Some(translation);
+    if window.retained_state.retryable_splice && !carried.is_empty() {
+        let sources: Vec<_> = carried
+            .iter()
+            .filter_map(|ix| Some((*ix, layer.rows.rows.get(ix)?.prepaint.clone())))
+            .collect();
+        window.retained_state.splice_layer_undo.push((
+            id.clone(),
+            Box::new(move |layer| {
+                for (ix, source) in sources {
+                    if let Some(row) = layer.rows.rows.get_mut(&ix) {
+                        row.prepaint = source;
+                    }
+                }
+                layer.rows.frame = None;
+            }),
+        ));
+    }
     let mut rows = mem::take(&mut layer.rows.rows);
     for ix in &carried {
         let Some(row) = rows.get_mut(ix) else {
