@@ -177,9 +177,7 @@ impl Scene {
         }
         let order =
             crate::fast::beyond_window::bands::order(self, layer.bounds, layer.primitives[0].start);
-        for index in layer.primitives.into_iter().flatten() {
-            crate::fast::scene::push_layer_primitive(self, index, order);
-        }
+        crate::scene::fast_layer_primitives::push_layer_primitives(self, layer, order);
     }
 
     /// Inserts a layer that a native view was painted in.

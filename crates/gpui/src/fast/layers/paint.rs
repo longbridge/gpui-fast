@@ -807,7 +807,8 @@ pub(crate) fn draw_into_frame<'a>(
     let scene = &mut window.next_frame.scene;
     // A split quad's pieces are inserted together, as they were painted.
     let mut quads = crate::fast::scene::QuadRun::default();
-    for operation in operations {
+    let mut operations = operations.into_iter().peekable();
+    while let Some(operation) = operations.next() {
         if let PaintOperation::Primitive(Primitive::Quad(quad)) = operation {
             let mut quad = *quad;
             quad.bounds.origin = quad.bounds.origin + delta;
@@ -819,7 +820,9 @@ pub(crate) fn draw_into_frame<'a>(
         quads.flush(scene);
         match operation {
             PaintOperation::Primitive(primitive) => {
-                insert_clipped(scene, primitive, delta, &viewports);
+                if !scene.insert_text_run(primitive, &mut operations, delta, viewport) {
+                    insert_clipped(scene, primitive, delta, &viewports);
+                }
             }
             PaintOperation::StartLayer(bounds) => {
                 let bounds = Bounds {

@@ -291,6 +291,49 @@ fn atlas_tile() -> AtlasTile {
 }
 
 #[test]
+fn text_runs_stop_at_mask_transform_and_layer_boundaries() {
+    use crate::scene::PaintOperation;
+    let viewport = sp(0., 0., 20., 20.);
+    let delta = point(ScaledPixels(2.), ScaledPixels(3.));
+    let mut sprite = glyph(sp(1., 2., 3., 4.));
+    sprite.content_mask.bounds = sp(0., 0., 40., 40.);
+    let mut transformed = sprite;
+    transformed.transformation.translation = [1., 0.];
+    let mut different = sprite;
+    different.content_mask.bounds = viewport;
+    let at = |x, y| {
+        let mut glyph = sprite;
+        glyph.bounds = sp(x, y, 3., 4.);
+        PaintOperation::Primitive(glyph.into())
+    };
+    for stop in [
+        PaintOperation::EndLayer,
+        PaintOperation::Primitive(different.into()),
+        PaintOperation::Primitive(transformed.into()),
+        PaintOperation::Primitive(quad(viewport).into()),
+    ] {
+        let ops = [at(40., 2.), at(18., 2.), at(1., 17.), at(17., 16.), stop];
+        let first = Primitive::from(sprite);
+        let mut rest = ops.iter().peekable();
+        let mut scene = Scene::default();
+        assert!(!scene.insert_text_run(&first, &mut rest, delta, viewport));
+        scene.push_layer(viewport);
+        assert!(scene.insert_text_run(&first, &mut rest, delta, viewport));
+        assert!(std::ptr::eq(rest.next().unwrap(), ops.last().unwrap()));
+        scene.pop_layer();
+        assert_eq!(scene.paint_operations.len(), 4);
+        assert_eq!(scene.monochrome_sprites.len(), 2);
+        let a = scene.monochrome_sprites[0];
+        let b = scene.monochrome_sprites[1];
+        assert_eq!(a.bounds, sp(3., 5., 3., 4.));
+        assert_eq!(b.bounds, sp(19., 19., 3., 4.));
+        assert_eq!(a.content_mask.bounds, sp(2., 3., 18., 17.));
+        assert_eq!(a.content_mask.bounds, b.content_mask.bounds);
+        assert_eq!(a.order, b.order);
+    }
+}
+
+#[test]
 fn flat_layer_replay_records_only_row_operations() {
     use crate::fast::layers::scene::{LayerContent, LayerPart};
     use std::rc::Rc;
