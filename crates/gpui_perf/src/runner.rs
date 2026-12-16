@@ -299,7 +299,7 @@ pub fn run(options: &Options) -> Vec<ScenarioReport> {
 /// Whether scenario `name` scrolls, which `--verify` then also runs with
 /// scroll layers on and off.
 fn is_scroll_scenario(name: &str) -> bool {
-    name.contains("scroll")
+    name.contains("scroll") || name == "chat-drag"
 }
 
 /// A fresh instance of scenario `index`, so no state carries over between runs.
@@ -1025,20 +1025,23 @@ mod tests {
             frames: 6,
             warmup: 2,
             verify: true,
-            filters: vec!["scroll-child-view".into(), "form-typing".into()],
+            filters: vec![
+                "scroll-child-view".into(),
+                "chat-drag".into(),
+                "form-typing".into(),
+            ],
             ..Default::default()
         };
         let reports = run(&options);
-        let scroll = reports
-            .iter()
-            .find(|report| report.name == "scroll-child-view")
-            .unwrap();
-        let layers = scroll
-            .verify_layers
-            .as_ref()
-            .expect("a scroll scenario is verified with layers on and off");
-        assert!(layers.passed, "{:?}", layers.first_mismatch);
-        assert_eq!(layers.frames_compared, 1 + options.warmup + options.frames);
+        for name in ["scroll-child-view", "chat-drag"] {
+            let scroll = reports.iter().find(|report| report.name == name).unwrap();
+            let layers = scroll
+                .verify_layers
+                .as_ref()
+                .expect("a scroll scenario is verified with layers on and off");
+            assert!(layers.passed, "{name}: {:?}", layers.first_mismatch);
+            assert_eq!(layers.frames_compared, 1 + options.warmup + options.frames);
+        }
         let form = reports
             .iter()
             .find(|report| report.name == "form-typing")

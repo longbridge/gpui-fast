@@ -972,7 +972,7 @@ mod uniform {
                 let record = layer.record.as_ref().unwrap();
                 assert!(record.tile_hashes.is_empty());
                 assert!(record.dirty_tiles.is_empty());
-                record.content.part_scenes().cloned().collect::<Vec<_>>()
+                record.content.parts().to_vec()
             })
         };
         for step in 0..10 {
@@ -985,7 +985,11 @@ mod uniform {
             assert_eq!(after.len(), before.len() + 1, "step {step}");
             let kept = after
                 .iter()
-                .filter(|part| before.iter().any(|old| std::rc::Rc::ptr_eq(old, part)))
+                .filter(|part| {
+                    before
+                        .iter()
+                        .any(|old| std::ptr::eq(old.operations(), part.operations()))
+                })
                 .count();
             assert_eq!(kept, before.len(), "step {step}");
         }

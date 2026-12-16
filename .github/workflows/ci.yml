@@ -78,6 +78,10 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test -p gpui_renderer_d3d11 --features test-support fast::layers -- --nocapture
 
+      - name: Verify scroll layers during scrolling and dragging
+        if: runner.os == 'Linux'
+        run: cargo test -p gpui_perf --lib verify_compares_scroll_scenarios_with_scroll_layers_on_and_off
+
       - name: Check gpui_perf
         run: cargo check -p gpui_perf --all-targets
 

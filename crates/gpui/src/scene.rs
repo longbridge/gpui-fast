@@ -69,6 +69,7 @@ pub struct Scene {
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
     pub(crate) sort_scratch: crate::fast::scene::SortScratch,
+    pub(crate) fast_purpose: crate::fast::scene::ScenePurpose,
     pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
     pub(crate) fast_quad_pieces: Option<smallvec::SmallVec<[Quad; 5]>>,
     pub layers: crate::fast::layers::scene::SceneLayers,

@@ -7,6 +7,9 @@ pub(super) fn record(
     kind: PrimitiveKind,
     clipped_bounds: Bounds<ScaledPixels>,
 ) -> bool {
+    if scene.fast_purpose == crate::fast::scene::ScenePurpose::RowRecording {
+        return true;
+    }
     if let Some(&layer) = scene.layer_stack.last()
         && let Some(layer) = scene.pending_layers.get_mut(layer)
     {

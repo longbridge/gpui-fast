@@ -9,6 +9,13 @@ use crate::{
 };
 use std::mem;
 
+#[derive(Default, PartialEq)]
+pub(crate) enum ScenePurpose {
+    #[default]
+    Draw,
+    RowRecording,
+}
+
 /// Room to sort a scene's primitives in, kept from one frame to the next so
 /// that a frame does not allocate megabytes to put what it drew in order.
 #[derive(Default)]
@@ -747,7 +754,7 @@ fn quad_clipped_bounds(quad: &Quad) -> crate::Bounds<crate::ScaledPixels> {
 
 /// [`insert_quad_pieces`] with each piece's clipped bounds worked out once.
 fn insert_bounded_pieces(scene: &mut Scene, pieces: &[(Quad, crate::Bounds<crate::ScaledPixels>)]) {
-    if !scene.fast_top_level() {
+    if scene.fast_purpose == ScenePurpose::RowRecording || !scene.fast_top_level() {
         for (piece, _) in pieces {
             scene.insert_primitive(*piece);
         }
@@ -825,6 +832,9 @@ pub(crate) fn replay_flat_layer(
     operations: &[crate::scene::PaintOperation],
 ) -> Option<usize> {
     use crate::scene::{PaintOperation, Primitive};
+    if scene.fast_purpose == ScenePurpose::RowRecording {
+        return None;
+    }
     let PaintOperation::StartLayer(layer_bounds) = operations.first()? else {
         return None;
     };

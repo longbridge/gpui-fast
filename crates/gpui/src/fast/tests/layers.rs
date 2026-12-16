@@ -232,31 +232,27 @@ fn content_in_parts_draws_each_tile_as_one_scene_does() {
         }
     }
     whole.finish();
-    let parts = rows.iter().map(|operations| {
-        let reach = part_bounds(operations);
-        assert_eq!(reach, part_tile_hashes(operations, 512).1);
-        let mut scene = Scene::default();
-        scene.paint_operations = operations
-            .iter()
-            .map(|operation| match operation {
-                PaintOperation::Primitive(primitive) => {
-                    PaintOperation::Primitive(primitive.clone())
-                }
-                PaintOperation::StartLayer(bounds) => PaintOperation::StartLayer(*bounds),
-                PaintOperation::EndLayer => PaintOperation::EndLayer,
-                PaintOperation::FastRoundedClip(clip) => PaintOperation::FastRoundedClip(*clip),
-            })
-            .collect();
-        LayerPart {
-            bounds: Some(reach.unwrap_or_default()),
-            scene: Rc::new(scene),
-        }
-    });
+    let mut parts: Vec<_> = rows
+        .into_iter()
+        .map(|operations| {
+            let reach = part_bounds(&operations);
+            assert_eq!(reach, part_tile_hashes(&operations, 512).1);
+            LayerPart::Row {
+                bounds: Some(reach.unwrap_or_default()),
+                operations: Rc::new(operations),
+            }
+        })
+        .collect();
     let whole = layer(whole);
     let in_parts = LayerFrame {
-        content: LayerContent::from_parts(parts),
+        content: LayerContent::from_parts(parts.iter_mut()),
         ..whole.clone()
     };
+    assert!(in_parts.content.scene().is_none());
+    let single = LayerContent::from_parts(parts[..1].iter_mut());
+    let scene = single.scene().unwrap();
+    assert_eq!(scene.len(), in_parts.content.parts()[0].operations().len());
+    assert!(scene.len() > 0);
     for y in -1..4 {
         for x in -1..3 {
             let tile = TileCoord { x, y };
@@ -292,6 +288,53 @@ fn atlas_tile() -> AtlasTile {
             size: size(DevicePixels(4), DevicePixels(4)),
         },
     }
+}
+
+#[test]
+fn flat_layer_replay_records_only_row_operations() {
+    use crate::fast::layers::scene::{LayerContent, LayerPart};
+    use std::rc::Rc;
+
+    let bounds = sp(1., 2., 8., 8.);
+    let mut source = Scene::default();
+    source.push_layer(bounds);
+    source.insert_primitive(quad(bounds));
+    source.insert_primitive(glyph(bounds));
+    source.pop_layer();
+    source.finish();
+
+    let mut row = Scene::default();
+    row.fast_purpose = crate::fast::scene::ScenePurpose::RowRecording;
+    row.replay(0..source.len(), &source);
+    assert_eq!(row.len(), 4);
+    assert!(row.quads.is_empty());
+    assert!(row.monochrome_sprites.is_empty());
+    assert_eq!(
+        row.primitive_bounds.insert(bounds),
+        Scene::default().primitive_bounds.insert(bounds)
+    );
+
+    let mut frame = Scene::default();
+    frame.replay(0..row.len(), &row);
+    frame.finish();
+    assert_eq!(frame.describe(), source.describe());
+
+    let scene = Rc::new(source);
+    let content = LayerContent::from(scene.clone());
+    assert!(std::ptr::eq(content.scene().unwrap(), scene.as_ref()));
+    let original = row.paint_operations.as_ptr();
+    let mut part = LayerPart::Row {
+        bounds: Some(bounds),
+        operations: Rc::new(row.paint_operations),
+    };
+    let row = LayerContent::from_parts(std::iter::once(&mut part));
+    let single = row.scene().unwrap();
+    assert_eq!(single.paint_operations.as_ptr(), original);
+    assert_eq!(single.len(), 4);
+    let again = LayerContent::from_parts(std::iter::once(&mut part));
+    assert!(std::ptr::eq(single, again.scene().unwrap()));
+    assert_eq!(row.operations_over(bounds).count(), 4);
+    assert_eq!(row.operations_over(sp(0., 0., 1., 1.)).count(), 0);
 }
 
 #[test]

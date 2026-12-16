@@ -147,13 +147,29 @@ pub struct LayerContent {
 
 /// A part of a layer's content.
 #[derive(Clone)]
-pub(crate) struct LayerPart {
-    /// Where the part's primitives can draw, if known: a tile it misses
-    /// draws nothing of it.
-    pub(crate) bounds: Option<Bounds<ScaledPixels>>,
-    /// The part's paint operations, in drawing order. A row's scene holds
-    /// nothing else.
-    pub(crate) scene: Rc<Scene>,
+pub(crate) enum LayerPart {
+    Scene {
+        bounds: Option<Bounds<ScaledPixels>>,
+        scene: Rc<Scene>,
+    },
+    Row {
+        bounds: Option<Bounds<ScaledPixels>>,
+        operations: Rc<Vec<PaintOperation>>,
+    },
+}
+
+impl LayerPart {
+    pub(crate) fn operations(&self) -> &[PaintOperation] {
+        match self {
+            Self::Scene { scene, .. } => &scene.paint_operations,
+            Self::Row { operations, .. } => operations,
+        }
+    }
+
+    fn intersects(&self, viewport: &Bounds<ScaledPixels>) -> bool {
+        let (Self::Row { bounds, .. } | Self::Scene { bounds, .. }) = self;
+        bounds.is_none_or(|bounds| bounds.intersects(viewport))
+    }
 }
 
 impl From<Scene> for LayerContent {
@@ -165,7 +181,7 @@ impl From<Scene> for LayerContent {
 impl From<Rc<Scene>> for LayerContent {
     fn from(scene: Rc<Scene>) -> Self {
         LayerContent {
-            parts: Rc::new([LayerPart {
+            parts: Rc::new([LayerPart::Scene {
                 bounds: None,
                 scene,
             }]),
@@ -175,24 +191,39 @@ impl From<Rc<Scene>> for LayerContent {
 
 impl LayerContent {
     /// Content made of `parts`, drawn in order.
-    pub(crate) fn from_parts(parts: impl IntoIterator<Item = LayerPart>) -> Self {
-        LayerContent {
-            parts: parts.into_iter().collect(),
+    pub(crate) fn from_parts<'a>(
+        mut parts: impl ExactSizeIterator<Item = &'a mut LayerPart>,
+    ) -> Self {
+        if parts.len() == 1 {
+            let part = parts.next().unwrap();
+            if let LayerPart::Row { bounds, operations } = part {
+                let mut scene = Scene::default();
+                scene.paint_operations = std::mem::take(Rc::make_mut(operations));
+                *part = LayerPart::Scene {
+                    bounds: *bounds,
+                    scene: Rc::new(scene),
+                };
+            }
+            return Self {
+                parts: Rc::new([part.clone()]),
+            };
+        }
+        Self {
+            parts: parts.map(|part| part.clone()).collect(),
         }
     }
 
     /// The content's scene, when it is one part, as a `div`'s is.
     pub fn scene(&self) -> Option<&Scene> {
         match &*self.parts {
-            [part] => Some(&part.scene),
+            [LayerPart::Scene { scene, .. }] => Some(scene),
             _ => None,
         }
     }
 
-    /// The scenes of the content's parts, in order.
     #[cfg(test)]
-    pub(crate) fn part_scenes(&self) -> impl Iterator<Item = &Rc<Scene>> {
-        self.parts.iter().map(|part| &part.scene)
+    pub(crate) fn parts(&self) -> &[LayerPart] {
+        &self.parts
     }
 
     /// Whether `self` and `other` are the same content, shared.
@@ -202,9 +233,7 @@ impl LayerContent {
 
     /// Every paint operation of the content, in drawing order.
     pub(crate) fn operations(&self) -> impl Iterator<Item = &PaintOperation> {
-        self.parts
-            .iter()
-            .flat_map(|part| part.scene.paint_operations.iter())
+        self.parts.iter().flat_map(|part| part.operations().iter())
     }
 
     /// The paint operations of the parts that can draw over `bounds`, in
@@ -217,8 +246,8 @@ impl LayerContent {
     ) -> impl Iterator<Item = &PaintOperation> {
         self.parts
             .iter()
-            .filter(move |part| part.bounds.is_none_or(|part| part.intersects(&bounds)))
-            .flat_map(|part| part.scene.paint_operations.iter())
+            .filter(move |part| part.intersects(&bounds))
+            .flat_map(|part| part.operations().iter())
     }
 }
 
@@ -567,10 +596,29 @@ mod tests {
         assert!(child > parent);
         assert_eq!(scene.monochrome_sprites[0].order, parent);
         assert_eq!(scene.monochrome_sprites[1].order, child);
+        let mut recording = Scene::default();
+        recording.fast_purpose = crate::fast::scene::ScenePurpose::RowRecording;
+        recording.replay(0..scene.len(), &scene);
+        assert!(recording.monochrome_sprites.is_empty());
+        assert!(recording.subpixel_sprites.is_empty());
+        assert!(recording.quads.is_empty());
+        assert_eq!(recording.len(), scene.len());
+        let mut direct = Scene::default();
+        direct.fast_purpose = crate::fast::scene::ScenePurpose::RowRecording;
+        paint(&mut direct);
+        let orders = direct.paint_operations.iter().filter_map(|op| match op {
+            PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) => Some(sprite.order),
+            PaintOperation::Primitive(Primitive::SubpixelSprite(sprite)) => Some(sprite.order),
+            PaintOperation::Primitive(Primitive::Quad(quad)) => Some(quad.order),
+            _ => None,
+        });
+        assert!(orders.eq([99; 4]));
 
-        let mut frame = Scene::default();
-        frame.replay(0..scene.len(), &scene);
-        frame.finish();
-        assert_eq!(frame.describe(), scene.describe());
+        for source in [&scene, &recording, &direct] {
+            let mut frame = Scene::default();
+            frame.replay(0..source.len(), source);
+            frame.finish();
+            assert_eq!(frame.describe(), scene.describe());
+        }
     }
 }
