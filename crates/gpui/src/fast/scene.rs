@@ -747,9 +747,17 @@ fn quad_clipped_bounds(quad: &Quad) -> crate::Bounds<crate::ScaledPixels> {
 
 /// [`insert_quad_pieces`] with each piece's clipped bounds worked out once.
 fn insert_bounded_pieces(scene: &mut Scene, pieces: &[(Quad, crate::Bounds<crate::ScaledPixels>)]) {
-    if pieces.len() < 2 || !scene.fast_top_level() {
+    if !scene.fast_top_level() {
         for (piece, _) in pieces {
             scene.insert_primitive(*piece);
+        }
+        return;
+    }
+    if let [(piece, bounds)] = pieces {
+        if !bounds.is_empty() {
+            let index = scene.paint_operations.len();
+            let order = crate::fast::beyond_window::bands::order(scene, *bounds, index);
+            scene.fast_push_quad(*piece, order);
         }
         return;
     }
@@ -833,7 +841,7 @@ pub(crate) fn replay_flat_layer(
                     clipped_away.push(index);
                 } else {
                     union = Some(match union {
-                        Some(union) => union.join(&bounds),
+                        Some(union) => union.union(&bounds),
                         None => bounds,
                     });
                 }
@@ -862,4 +870,27 @@ pub(crate) fn replay_flat_layer(
     }
     scene.paint_operations.push(PaintOperation::EndLayer);
     Some(end + 1)
+}
+
+#[inline]
+pub(crate) fn push_layer_primitive(scene: &mut Scene, index: usize, order: DrawOrder) {
+    use crate::scene::{PaintOperation, Primitive};
+    let PaintOperation::Primitive(primitive) = &mut scene.paint_operations[index] else {
+        return;
+    };
+    match primitive {
+        Primitive::MonochromeSprite(sprite) => {
+            sprite.order = order;
+            scene.monochrome_sprites.push(*sprite);
+        }
+        Primitive::SubpixelSprite(sprite) => {
+            sprite.order = order;
+            scene.subpixel_sprites.push(*sprite);
+        }
+        _ => {
+            set_draw_order(primitive, order);
+            let primitive = primitive.clone();
+            scene.push_primitive(primitive, order);
+        }
+    }
 }

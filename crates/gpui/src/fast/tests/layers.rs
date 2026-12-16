@@ -45,7 +45,7 @@ fn layer_tile_ids_round_trip_and_never_collide_with_the_atlas() {
     );
 }
 
-fn sp(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+pub(in crate::fast) fn sp(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
     Bounds {
         origin: point(ScaledPixels(x), ScaledPixels(y)),
         size: size(ScaledPixels(w), ScaledPixels(h)),
@@ -58,7 +58,7 @@ fn wide_mask() -> ContentMask<ScaledPixels> {
     }
 }
 
-fn quad(bounds: Bounds<ScaledPixels>) -> Quad {
+pub(in crate::fast) fn quad(bounds: Bounds<ScaledPixels>) -> Quad {
     Quad {
         bounds,
         content_mask: wide_mask(),
@@ -166,7 +166,7 @@ fn a_tile_scene_keeps_layers_sharing_one_draw_order() {
 fn content_in_parts_draws_each_tile_as_one_scene_does() {
     use crate::fast::layers::{
         scene::{LayerContent, LayerPart},
-        tiles::part_tile_hashes,
+        tiles::{part_bounds, part_tile_hashes},
     };
     use crate::scene::PaintOperation;
     use std::rc::Rc;
@@ -233,7 +233,8 @@ fn content_in_parts_draws_each_tile_as_one_scene_does() {
     }
     whole.finish();
     let parts = rows.iter().map(|operations| {
-        let (_, reach) = part_tile_hashes(operations, 512);
+        let reach = part_bounds(operations);
+        assert_eq!(reach, part_tile_hashes(operations, 512).1);
         let mut scene = Scene::default();
         scene.paint_operations = operations
             .iter()
@@ -263,6 +264,18 @@ fn content_in_parts_draws_each_tile_as_one_scene_does() {
                 |frame: &LayerFrame| crate::fast::layers::verify::drawn(&frame.tile_scene(tile));
             assert_eq!(drawn(&in_parts), drawn(&whole), "tile {tile:?}");
         }
+    }
+}
+
+pub(in crate::fast) fn glyph(bounds: Bounds<ScaledPixels>) -> MonochromeSprite {
+    MonochromeSprite {
+        order: 99,
+        animation: Default::default(),
+        bounds,
+        content_mask: wide_mask(),
+        color: Hsla::red(),
+        tile: atlas_tile(),
+        transformation: TransformationMatrix::unit(),
     }
 }
 
@@ -491,6 +504,19 @@ fn glyph_quantization_is_unchanged_on_screen() {
 }
 
 #[test]
+fn glyph_y_quantization_preserves_half_pixel_boundaries() {
+    for midpoint in [-1024.5_f32, -1.5, -0.5, 0.5, 1.5, 1024.5] {
+        for y in [midpoint.next_down(), midpoint, midpoint.next_up()] {
+            let whole = y.floor();
+            let expected = whole + crate::util::round_half_toward_zero(y - whole);
+            let (origin, variant) =
+                crate::fast::glyphs::quantize_origin(point(ScaledPixels(0.), ScaledPixels(y)));
+            assert_eq!((origin.y.0, variant.y), (expected, 0), "at {y}");
+        }
+    }
+}
+
+#[test]
 fn glyph_quantization_moves_with_whole_pixel_shifts() {
     for i in 0..5_000 {
         let x = -300. + i as f32 * 0.0731;
@@ -633,14 +659,14 @@ mod paint {
     use crate::fast::layers::tiles::{dirty_tiles, tile_hashes};
     use crate::{Bounds, ContentMask, Hsla, Quad, ScaledPixels, Scene, TileCoord, point, size};
 
-    fn sp(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+    pub(in crate::fast) fn sp(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
         Bounds {
             origin: point(ScaledPixels(x), ScaledPixels(y)),
             size: size(ScaledPixels(w), ScaledPixels(h)),
         }
     }
 
-    fn quad(bounds: Bounds<ScaledPixels>, color: Hsla) -> Quad {
+    pub(in crate::fast) fn quad(bounds: Bounds<ScaledPixels>, color: Hsla) -> Quad {
         Quad {
             bounds,
             content_mask: ContentMask {

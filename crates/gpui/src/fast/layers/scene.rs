@@ -313,43 +313,105 @@ pub(crate) fn translate_primitive(primitive: &Primitive, delta: Point<ScaledPixe
 
 /// Moves `primitive` by `delta`, as [`translate_primitive`] does, in place.
 pub(crate) fn move_primitive(primitive: &mut Primitive, delta: Point<ScaledPixels>) {
+    move_with_clip(primitive, delta, None);
+}
+
+pub(super) fn insert_clipped(
+    scene: &mut Scene,
+    primitive: &Primitive,
+    delta: Point<ScaledPixels>,
+    viewports: &super::paint::Viewports,
+) {
+    let visible = |bounds| {
+        let moved = translate_bounds(bounds, delta);
+        moved.intersects(&viewports.snapped).then_some(moved)
+    };
+    let clip = |bounds| translate_bounds(bounds, delta).intersect(&viewports.snapped);
+    match primitive {
+        Primitive::MonochromeSprite(sprite)
+            if sprite.transformation == TransformationMatrix::unit() =>
+        {
+            if let Some(bounds) = visible(sprite.bounds) {
+                let mut sprite = *sprite;
+                sprite.bounds = bounds;
+                sprite.content_mask.bounds = clip(sprite.content_mask.bounds);
+                scene.insert_layer_text(sprite, bounds, sprite.content_mask.bounds);
+            }
+        }
+        Primitive::SubpixelSprite(sprite)
+            if sprite.transformation == TransformationMatrix::unit() =>
+        {
+            if let Some(bounds) = visible(sprite.bounds) {
+                let mut sprite = *sprite;
+                sprite.bounds = bounds;
+                sprite.content_mask.bounds = clip(sprite.content_mask.bounds);
+                scene.insert_layer_text(sprite, bounds, sprite.content_mask.bounds);
+            }
+        }
+        Primitive::PolychromeSprite(p) if visible(p.bounds).is_none() => {}
+        Primitive::Underline(p) if visible(p.bounds).is_none() => {}
+        _ => {
+            let mut moved = primitive.clone();
+            move_with_clip(&mut moved, delta, Some(viewports));
+            scene.insert_primitive(moved);
+        }
+    }
+}
+
+#[inline(always)]
+fn move_with_clip(
+    primitive: &mut Primitive,
+    delta: Point<ScaledPixels>,
+    viewports: Option<&super::paint::Viewports>,
+) {
     let mv = |bounds: &mut Bounds<ScaledPixels>| *bounds = translate_bounds(*bounds, delta);
+    let mask = |bounds: &mut Bounds<ScaledPixels>| {
+        mv(bounds);
+        if let Some(viewports) = viewports {
+            *bounds = bounds.intersect(&viewports.snapped);
+        }
+    };
     match primitive {
         Primitive::Shadow(shadow) => {
             mv(&mut shadow.bounds);
             mv(&mut shadow.shape_bounds);
-            mv(&mut shadow.content_mask.bounds);
+            mask(&mut shadow.content_mask.bounds);
         }
         Primitive::Quad(quad) => {
             mv(&mut quad.bounds);
-            mv(&mut quad.content_mask.bounds);
+            mask(&mut quad.content_mask.bounds);
         }
-        Primitive::Path(path) => path.translate(delta),
+        Primitive::Path(path) => {
+            path.translate(delta);
+            if let Some(viewports) = viewports {
+                path.clip_content_mask(&viewports.exact);
+            }
+        }
         Primitive::Underline(underline) => {
             mv(&mut underline.bounds);
-            mv(&mut underline.content_mask.bounds);
+            mask(&mut underline.content_mask.bounds);
         }
         Primitive::MonochromeSprite(sprite) => {
             mv(&mut sprite.bounds);
-            mv(&mut sprite.content_mask.bounds);
+            mask(&mut sprite.content_mask.bounds);
             translate_transformation(&mut sprite.transformation, delta);
         }
         Primitive::SubpixelSprite(sprite) => {
             mv(&mut sprite.bounds);
-            mv(&mut sprite.content_mask.bounds);
+            mask(&mut sprite.content_mask.bounds);
             translate_transformation(&mut sprite.transformation, delta);
         }
         Primitive::PolychromeSprite(sprite) => {
             mv(&mut sprite.bounds);
-            mv(&mut sprite.content_mask.bounds);
+            mask(&mut sprite.content_mask.bounds);
         }
         Primitive::Surface(surface) => {
             mv(&mut surface.bounds);
-            mv(&mut surface.content_mask.bounds);
+            mask(&mut surface.content_mask.bounds);
         }
         Primitive::NativeView(native_view) => {
             mv(&mut native_view.bounds);
-            mv(&mut native_view.content_mask.bounds);
+            mask(&mut native_view.content_mask.bounds);
         }
     }
 }
@@ -367,3 +429,148 @@ fn translate_transformation(matrix: &mut TransformationMatrix, delta: Point<Scal
 
 /// Exported with the layer types (`gpui::painted_path_key`).
 pub use crate::fast::scene::painted_path_key;
+
+#[cfg(test)]
+mod tests {
+    use super::{insert_clipped, translate_primitive};
+    use crate::fast::{
+        layers::paint::Viewports,
+        tests::layers::{glyph, quad, sp},
+    };
+    use crate::{
+        Bounds, ScaledPixels, Scene, SubpixelSprite, point,
+        scene::{PaintOperation, Primitive, TransformationMatrix},
+    };
+
+    fn sprites(
+        bounds: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        transformation: TransformationMatrix,
+    ) -> [Primitive; 2] {
+        let mut mono = glyph(bounds);
+        mono.content_mask.bounds = mask;
+        mono.transformation = transformation;
+        let subpixel = SubpixelSprite {
+            order: mono.order,
+            pad: 0,
+            bounds,
+            content_mask: mono.content_mask,
+            tile: mono.tile,
+            color: mono.color,
+            transformation,
+        };
+        [mono.into(), subpixel.into()]
+    }
+
+    #[test]
+    fn clipped_text_matches_general_translation() {
+        let viewport = sp(0., 0., 20., 20.);
+        let viewports = Viewports {
+            snapped: viewport,
+            exact: viewport,
+        };
+        let delta = point(ScaledPixels(1.5), ScaledPixels(-3.25));
+        for transformation in [
+            TransformationMatrix::unit(),
+            TransformationMatrix {
+                rotation_scale: [[0., -1.], [1., 0.]],
+                translation: [12., 5.],
+            },
+        ] {
+            for (y, mask_x, in_layer) in [
+                (-15., 2., false),
+                (-0.75, 2., false),
+                (0., 2., false),
+                (12., 2., false),
+                (12., 2., true),
+                (12., 10., false),
+                (23., 2., false),
+                (23.25, 2., false),
+                (40., 2., false),
+            ] {
+                let mut actual = Scene::default();
+                let mut expected = Scene::default();
+                if in_layer {
+                    actual.push_layer(viewport);
+                    expected.push_layer(viewport);
+                }
+                let bounds = sp(1., y, 4., 4.);
+                let mask = sp(mask_x, -5., 15., 35.);
+                for p in sprites(bounds, mask, transformation) {
+                    insert_clipped(&mut actual, &p, delta, &viewports);
+                    let mut moved = translate_primitive(&p, delta);
+                    let mask = match &mut moved {
+                        Primitive::MonochromeSprite(s) => &mut s.content_mask,
+                        Primitive::SubpixelSprite(s) => &mut s.content_mask,
+                        _ => unreachable!(),
+                    };
+                    mask.bounds = mask.bounds.intersect(&viewport);
+                    expected.insert_primitive(moved);
+                }
+                if in_layer {
+                    actual.pop_layer();
+                    expected.pop_layer();
+                }
+                let text = |op: &PaintOperation| match op {
+                    PaintOperation::Primitive(Primitive::MonochromeSprite(s)) => Some((0, s.order)),
+                    PaintOperation::Primitive(Primitive::SubpixelSprite(s)) => Some((1, s.order)),
+                    _ => None,
+                };
+                assert_eq!(actual.describe(), expected.describe());
+                let transforms = |scene: &Scene| {
+                    (
+                        scene.monochrome_sprites.first().map(|s| s.transformation),
+                        scene.subpixel_sprites.first().map(|s| s.transformation),
+                    )
+                };
+                assert_eq!(transforms(&actual), transforms(&expected));
+                assert!(
+                    actual
+                        .paint_operations
+                        .iter()
+                        .map(text)
+                        .eq(expected.paint_operations.iter().map(text))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_text_keeps_the_parent_order_across_disjoint_ranges() {
+        let viewport = sp(0., 0., 20., 20.);
+        let viewports = Viewports {
+            snapped: viewport,
+            exact: viewport,
+        };
+        let [mono, subpixel] = sprites(viewport, viewport, TransformationMatrix::unit());
+        let delta = point(ScaledPixels(0.), ScaledPixels(-1.));
+        let paint = |scene: &mut Scene| {
+            scene.push_layer(viewport);
+            insert_clipped(scene, &mono, delta, &viewports);
+            scene.push_layer(viewport);
+            scene.insert_primitive(crate::Quad {
+                order: 99,
+                ..quad(viewport)
+            });
+            insert_clipped(scene, &mono, delta, &viewports);
+            scene.pop_layer();
+            insert_clipped(scene, &subpixel, delta, &viewports);
+            scene.pop_layer();
+        };
+        let mut scene = Scene::default();
+        paint(&mut scene);
+        scene.finish();
+        assert_eq!(scene.monochrome_sprites.len(), 2);
+        assert_eq!(scene.subpixel_sprites.len(), 1);
+        let parent = scene.subpixel_sprites[0].order;
+        let child = scene.quads[0].order;
+        assert!(child > parent);
+        assert_eq!(scene.monochrome_sprites[0].order, parent);
+        assert_eq!(scene.monochrome_sprites[1].order, child);
+
+        let mut frame = Scene::default();
+        frame.replay(0..scene.len(), &scene);
+        frame.finish();
+        assert_eq!(frame.describe(), scene.describe());
+    }
+}
