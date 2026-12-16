@@ -11,6 +11,7 @@
 use gpui::{Rgba, Scene, SceneLayers, TileCoord};
 
 use crate::fast::frame::{DrawGraph, FrameState, FrameTarget, SceneDraw, draw_scene};
+use crate::fast::rounded_clip::{ClipPass, Masks};
 use crate::wgpu_renderer::GlobalParams;
 
 /// A tile to rasterize this frame, with the part of its layer's content
@@ -51,6 +52,7 @@ pub(crate) fn clear_color(background: Rgba) -> wgpu::Color {
 pub(crate) fn rasterize(
     target: &FrameTarget,
     state: &FrameState,
+    masks: &mut Masks,
     globals: &[GlobalParams],
     encoder: &mut wgpu::CommandEncoder,
     layers: &SceneLayers,
@@ -66,6 +68,7 @@ pub(crate) fn rasterize(
     draw_scene(
         target,
         state,
+        masks,
         globals,
         encoder,
         &SceneDraw {
@@ -74,6 +77,7 @@ pub(crate) fn rasterize(
             clear: clear_color(layer.background),
             label: "layer_tile_pass",
             graph,
+            clip_pass: ClipPass::Tile,
         },
     );
 }
