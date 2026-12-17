@@ -397,15 +397,16 @@ pub(crate) struct WaylandClientState {
     external_drag: Option<ExternalDrag>,
     click: ClickState,
     repeat: KeyRepeat,
-    pub(super) modifiers: Modifiers,
+    pub(crate) modifiers: Modifiers,
     pub(super) capslock: Capslock,
-    axis_source: AxisSource,
+    pub(crate) axis_source: AxisSource,
     pub(super) mouse_location: Option<Point<Pixels>>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
-    vertical_modifier: f32,
-    horizontal_modifier: f32,
-    scroll_event_received: bool,
+    pub(crate) fast_wheel: crate::fast::wayland_wheel::WheelScroll,
+    pub(crate) vertical_modifier: f32,
+    pub(crate) horizontal_modifier: f32,
+    pub(crate) scroll_event_received: bool,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -1130,6 +1131,7 @@ impl WaylandConnection {
             mouse_location: None,
             continuous_scroll_delta: None,
             discrete_scroll_delta: None,
+            fast_wheel: crate::fast::wayland_wheel::WheelScroll::default(),
             vertical_modifier: -1.0,
             horizontal_modifier: -1.0,
             button_pressed: None,
@@ -2665,6 +2667,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 value,
                 ..
             } => {
+                crate::fast::wayland_wheel::axis(&mut state, axis, value);
                 if state.axis_source == AxisSource::Wheel {
                     return;
                 }
@@ -2697,6 +2700,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 axis: WEnum::Value(axis),
                 discrete,
             } => {
+                crate::fast::wayland_wheel::notches(&mut state.fast_wheel, false);
                 state.scroll_event_received = true;
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
@@ -2724,6 +2728,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 axis: WEnum::Value(axis),
                 value120,
             } => {
+                crate::fast::wayland_wheel::notches(&mut state.fast_wheel, true);
                 state.scroll_event_received = true;
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
@@ -2753,6 +2758,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.scroll_event_received = false;
                     let continuous = state.continuous_scroll_delta.take();
                     let discrete = state.discrete_scroll_delta.take();
+                    let discrete =
+                        crate::fast::wayland_wheel::frame(&mut state.fast_wheel, discrete);
                     if let Some(continuous) = continuous {
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::Scroll(ScrollEvent {
