@@ -1351,7 +1351,7 @@ mod around_cached_parts {
     use crate::{
         AnyView, AppContext as _, Context, Entity, Hsla, IntoElement, ParentElement as _, Render,
         ScrollHandle, StyleRefinement, Styled as _, TestAppContext, VisualTestContext, WeakEntity,
-        Window, div, point, px, rgb,
+        Window, canvas, div, point, px, rgb,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -1362,6 +1362,8 @@ mod around_cached_parts {
         root: WeakEntity<Root>,
         value: u32,
         scroll: Option<ScrollHandle>,
+        /// The root a canvas in the part notes its prepaints and paints in.
+        drawn_root: WeakEntity<Root>,
     }
     impl Render for Part {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1372,7 +1374,22 @@ mod around_cached_parts {
                 .scroll
                 .as_ref()
                 .map_or(0, |scroll| -f32::from(scroll.offset().y) as u32);
-            div().size(px(24.)).bg(rgb(self.value + scrolled))
+            let part = div().size(px(24.)).bg(rgb(self.value + scrolled));
+            if self.drawn_root.upgrade().is_none() {
+                return part;
+            }
+            let (prepainted, painted) = (self.drawn_root.clone(), self.drawn_root.clone());
+            part.child(
+                canvas(
+                    move |_, _, cx| {
+                        prepainted.update(cx, |root, _| root.parts_drawn += 1).ok();
+                    },
+                    move |_, _, _, cx| {
+                        painted.update(cx, |root, _| root.parts_drawn += 1).ok();
+                    },
+                )
+                .size_full(),
+            )
         }
     }
 
@@ -1398,9 +1415,26 @@ mod around_cached_parts {
         scroll: Option<ScrollHandle>,
         write: bool,
     ) -> (Entity<Root>, Rc<Cell<usize>>, &'a mut VisualTestContext) {
+        open_writing(cx, values, scroll, write, false)
+    }
+
+    /// As [`open`], the first part also noting in the root, from a canvas,
+    /// that it was prepainted and painted if `canvas_writes`.
+    fn open_writing<'a>(
+        cx: &'a mut TestAppContext,
+        values: &[u32],
+        scroll: Option<ScrollHandle>,
+        write: bool,
+        canvas_writes: bool,
+    ) -> (Entity<Root>, Rc<Cell<usize>>, &'a mut VisualTestContext) {
         let renders = Rc::new(Cell::new(0));
         let (root, cx) = cx.add_window_view(|_, cx| {
             let this = if write {
+                cx.entity().downgrade()
+            } else {
+                WeakEntity::new_invalid()
+            };
+            let drawn = if canvas_writes {
                 cx.entity().downgrade()
             } else {
                 WeakEntity::new_invalid()
@@ -1415,6 +1449,11 @@ mod around_cached_parts {
                             root: this.clone(),
                             value,
                             scroll,
+                            drawn_root: if index == 0 {
+                                drawn.clone()
+                            } else {
+                                WeakEntity::new_invalid()
+                            },
                         })
                     })
                     .collect(),
@@ -1465,6 +1504,40 @@ mod around_cached_parts {
             "the root is drawn from last frame around the part"
         );
         assert!(root.read_with(cx, |root, _| root.parts_drawn) > 3);
+    }
+
+    /// What a part's canvas writes in the root as it is prepainted and
+    /// painted is the root's own, whether the root was built in full or drawn
+    /// from last frame around the part.
+    #[crate::test]
+    fn a_parts_prepaint_and_paint_writes_are_the_roots_own_built_or_spliced(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, renders, cx) = open_writing(cx, &[0x100, 0x200], None, false, true);
+        let drawn = |cx: &mut VisualTestContext| root.read_with(cx, |root, _| root.parts_drawn);
+
+        // Built in full: the root and the writing part are both notified, so
+        // the canvas writes the root while the root is built.
+        let writer = root.read_with(cx, |root, _| root.parts[0].clone());
+        let before = (drawn(cx), renders.get());
+        root.update(cx, |_, cx| cx.notify());
+        writer.update(cx, |writer, cx| {
+            writer.value = 0x150;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(drawn(cx) > before.0, "the canvas wrote the root");
+        let built = renders.get();
+        assert!(built > before.1, "the root is built in full");
+        notify_part(&root, 1, cx);
+        assert_eq!(renders.get(), built, "after a full build");
+
+        // Drawn from last frame around the writing part.
+        let before = drawn(cx);
+        notify_part(&root, 0, cx);
+        assert!(drawn(cx) > before, "the canvas wrote the root");
+        notify_part(&root, 1, cx);
+        assert_eq!(renders.get(), built, "after a splice around the writer");
     }
 
     #[crate::test]
