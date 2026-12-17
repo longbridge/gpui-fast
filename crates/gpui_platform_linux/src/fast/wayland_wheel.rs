@@ -126,18 +126,17 @@ mod tests {
 
     #[test]
     fn every_wslg_wheel_notch_scrolls_even_when_its_count_is_zero() {
-        // A wheel on WSLg turned one notch up, five down, five up, as logged from its weston:
-        // the first notch each way says 0.
+        // Frames logged from WSLg's weston, a plain wheel turned one notch a second: the first
+        // notch, and the first after the wheel turns the other way, count 0.
         let frames = [
             (0, -10.0),
+            (-1, -10.0),
             (-1, -10.0),
             (0, 9.0),
             (1, 10.0),
             (1, 10.0),
             (1, 9.0),
             (1, 10.0),
-            (-1, -10.0),
-            (0, -10.0),
         ];
         let mut wheel = WheelScroll::default();
         for (discrete, value) in frames {
