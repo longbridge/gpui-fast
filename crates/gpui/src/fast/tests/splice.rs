@@ -258,6 +258,7 @@ mod copied_beside_gaps {
         Render, ScrollHandle, StyleRefinement, Styled as _, TestAppContext, VisualTestContext,
         Window, canvas, deferred, div, point, px, rgb,
     };
+    use std::{cell::Cell, rc::Rc};
 
     /// A square of the colour `value`.
     struct Swatch {
@@ -350,8 +351,8 @@ mod copied_beside_gaps {
     struct Row {
         views: Vec<(AnyView, bool)>,
     }
-    impl Render for Row {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    impl Row {
+        fn element(&self) -> crate::Div {
             div()
                 .flex()
                 .children(self.views.iter().map(|(view, cached)| {
@@ -363,6 +364,24 @@ mod copied_beside_gaps {
                         view.clone().into_any_element()
                     }
                 }))
+        }
+    }
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.element()
+        }
+    }
+
+    struct CountedRow {
+        row: Row,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for CountedRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            self.row.element()
         }
     }
 
@@ -515,6 +534,265 @@ mod copied_beside_gaps {
         assert_eq!(drawn, redraw(cx));
     }
 
+    fn check_offset_splice(cx: &mut TestAppContext, offset: u32) {
+        for cached in [false, true] {
+            let scroll = ScrollHandle::new();
+            let setter = cx.new(|_| Setter {
+                scroll: scroll.clone(),
+                value: 0,
+            });
+            let reader = cx.new(|_| Reader { scroll });
+            let renders = Rc::new(Cell::new(0));
+            let row = CountedRow {
+                row: Row {
+                    views: vec![(setter.clone().into(), cached), (reader.into(), cached)],
+                },
+                renders: renders.clone(),
+            };
+            let (root, cx) = if cached {
+                let (root, cx) = cx.add_window_view(|_, cx| CachedRow {
+                    row: cx.new(|_| row),
+                });
+                (Some(root), cx)
+            } else {
+                (None, cx.add_window_view(|_, _| row).1)
+            };
+            draw(cx);
+            assert!(painted(&draw(cx), 0x100));
+            let before = renders.get();
+
+            let drawn = draw_after(cx, |_, cx| {
+                if let Some(root) = root {
+                    root.update(cx, |_, cx| cx.notify());
+                }
+                setter.update(cx, |setter, cx| {
+                    setter.value = offset;
+                    cx.notify();
+                });
+            });
+            assert_eq!(
+                renders.get() - before,
+                usize::from(offset != 0),
+                "ancestor render count (cached: {cached})"
+            );
+            assert!(painted(&drawn, 0x100 + offset));
+            assert_eq!(drawn, redraw(cx));
+        }
+    }
+
+    #[crate::test]
+    fn an_unchanged_offset_reader_does_not_prevent_splicing(cx: &mut TestAppContext) {
+        check_offset_splice(cx, 0);
+    }
+
+    #[crate::test]
+    fn a_gap_changing_a_copied_offset_rebuilds_the_ancestor(cx: &mut TestAppContext) {
+        check_offset_splice(cx, 7);
+    }
+
+    crate::actions!(splice_test, [ActivateRow]);
+
+    struct ScrollGap {
+        scroll: crate::UniformListScrollHandle,
+        uniform: bool,
+        offset: Option<crate::Pixels>,
+        prepaints: Rc<Cell<usize>>,
+        focus: crate::FocusHandle,
+        actions: Rc<Cell<usize>>,
+        hitbox: Rc<Cell<Option<crate::HitboxId>>>,
+        tooltip: AnyView,
+    }
+
+    impl Render for ScrollGap {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{InteractiveElement as _, StatefulInteractiveElement as _};
+
+            let scroll = self.scroll.0.borrow().base_handle.clone();
+            let focus = self.focus.clone();
+            let actions = self.actions.clone();
+            let hitbox = self.hitbox.clone();
+            let tooltip = self.tooltip.clone();
+            let row = move |ix| {
+                let row = div().size(px(20.)).bg(rgb(0x224466));
+                if ix != 0 {
+                    return row;
+                }
+                let actions = actions.clone();
+                let hitbox = hitbox.clone();
+                let tooltip = tooltip.clone();
+                row.track_focus(&focus)
+                    .on_action(move |_: &ActivateRow, _, _| actions.set(actions.get() + 1))
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                let row =
+                                    window.insert_hitbox(bounds, crate::HitboxBehavior::Normal);
+                                hitbox.set(Some(row.id));
+                                window.set_tooltip(crate::AnyTooltip {
+                                    view: tooltip,
+                                    mouse_position: point(px(100.), px(100.)),
+                                    check_visible_and_update: Rc::new(|_, _, _| true),
+                                });
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .size_full(),
+                    )
+            };
+            let list = if self.uniform {
+                crate::uniform_list("rows", 8, move |range, _, _| range.map(&row).collect())
+                    .track_scroll(&self.scroll)
+                    .size(px(24.))
+                    .into_any_element()
+            } else {
+                div()
+                    .id("rows")
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .size(px(24.))
+                    .children((0..8).map(row))
+                    .into_any_element()
+            };
+            // The extra node before the rows also moves their dispatch range.
+            let prepaints = self.prepaints.clone();
+            let prefix = div().h(px(0.)).children(self.offset.map(|offset| {
+                canvas(
+                    move |_, _, _| {
+                        prepaints.set(prepaints.get() + 1);
+                        scroll.set_offset(point(px(0.), offset));
+                    },
+                    |_, (), _, _| {},
+                )
+                .size(px(0.))
+            }));
+            div().bg(crate::white()).child(prefix).child(list)
+        }
+    }
+
+    #[crate::test]
+    fn a_retried_gap_keeps_its_carried_row_input(cx: &mut TestAppContext) {
+        use crate::fast::layers::policy::Decision;
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        for uniform in [true, false] {
+            for moved_pixel in [false, true] {
+                let scroll = crate::UniformListScrollHandle::new();
+                let base = scroll.0.borrow().base_handle.clone();
+                let reader = cx.new(|_| Reader {
+                    scroll: base.clone(),
+                });
+                let focus = cx.update(|cx| cx.focus_handle());
+                let actions = Rc::new(Cell::new(0));
+                let hitbox = Rc::new(Cell::new(None));
+                let prepaints = Rc::new(Cell::new(0));
+                let renders = Rc::new(Cell::new(0));
+                let gap = cx.new(|cx| ScrollGap {
+                    scroll,
+                    uniform,
+                    offset: None,
+                    prepaints: prepaints.clone(),
+                    focus: focus.clone(),
+                    actions: actions.clone(),
+                    hitbox: hitbox.clone(),
+                    tooltip: cx.new(|_| Swatch { value: 0xabcdef }).into(),
+                });
+                let (root, cx) = cx.add_window_view(|_, cx| CachedRow {
+                    row: cx.new(|_| CountedRow {
+                        row: Row {
+                            views: vec![(gap.clone().into(), true), (reader.into(), true)],
+                        },
+                        renders: renders.clone(),
+                    }),
+                });
+                draw(cx);
+                let baseline = draw_after(cx, |window, cx| {
+                    window.fast_layers.forced_decision = Some(Decision::Repaint);
+                    root.update(cx, |_, cx| cx.notify());
+                    gap.update(cx, |_, cx| cx.notify());
+                });
+                assert!(painted(&baseline, 0xabcdef), "row zero showed its tooltip");
+                cx.update(|window, cx| {
+                    let original = hitbox.get().expect("row zero was prepainted");
+                    let before = renders.get();
+                    // Both writes invalidate the sibling's read. The smaller
+                    // one leaves the row at the same device pixel.
+                    let offset = if moved_pixel {
+                        px(-7.)
+                    } else {
+                        px(-0.25 / window.scale_factor())
+                    };
+                    window.fast_layers.forced_decision = Some(Decision::Composite);
+                    root.update(cx, |_, cx| cx.notify());
+                    gap.update(cx, |gap, cx| {
+                        gap.offset = Some(offset);
+                        cx.notify();
+                    });
+                    window.draw(cx).clear(cx);
+
+                    assert_eq!(prepaints.get(), 2, "speculative prepaint and retry");
+                    assert_eq!(renders.get(), before + 1, "ancestor rebuilt");
+                    assert_eq!(base.offset().y, offset);
+                    let color = Hsla::from(rgb(offset_color(&base)));
+                    assert!(
+                        window
+                            .painted_quads()
+                            .iter()
+                            .any(|quad| quad.background.as_solid() == Some(color)),
+                        "sibling painted with the new offset"
+                    );
+                    assert_eq!(hitbox.get(), Some(original), "row carried on both walks");
+                    let frame = &window.rendered_frame;
+                    let hit = frame.hit_test(point(px(8.), px(8.)));
+                    assert!(hit.ids.contains(&original), "row zero is hittable");
+                    assert_eq!(
+                        frame.tooltip_requests.iter().flatten().count(),
+                        usize::from(!moved_pixel),
+                        "tooltip after retry (uniform: {uniform}, offset: {offset:?})"
+                    );
+                    focus.dispatch_action(&ActivateRow, window, cx);
+                    assert_eq!(actions.get(), 1);
+                });
+            }
+        }
+    }
+
+    /// A cached view beside the changing one reads a scroll offset that no
+    /// view moves. Changing the other view must not build their ancestor
+    /// again: the offset it read on the copied frame is still the same.
+    #[crate::test]
+    fn a_sibling_reading_an_unmoved_offset_keeps_its_ancestor(cx: &mut TestAppContext) {
+        let swatch = cx.new(|_| Swatch { value: 1 });
+        let reader = cx.new(|_| Reader {
+            scroll: ScrollHandle::new(),
+        });
+        let renders = Rc::new(Cell::new(0));
+        let row = CountedRow {
+            row: Row {
+                views: vec![(swatch.clone().into(), true), (reader.into(), true)],
+            },
+            renders: renders.clone(),
+        };
+        let (_, cx) = cx.add_window_view(|_, _| row);
+        draw(cx);
+        assert!(painted(&draw(cx), 0x100));
+
+        for value in 2..=4 {
+            let before = renders.get();
+            let drawn = draw_after(cx, |_, cx| {
+                swatch.update(cx, |swatch, cx| {
+                    swatch.value = value;
+                    cx.notify();
+                });
+            });
+            assert_eq!(renders.get(), before, "ancestor renders (value {value})");
+            assert!(painted(&drawn, value));
+            assert!(painted(&drawn, 0x100));
+            assert_eq!(drawn, redraw(cx));
+        }
+    }
+
     /// A view that reads an offset a view before it, built again, set as it
     /// rendered shows the new offset on the same frame, as it would were
     /// the view around them built again.
@@ -578,7 +856,7 @@ mod copied_beside_gaps {
     }
 
     #[crate::test]
-    fn a_paint_offset_reader_is_repaired_after_a_later_layout_write(cx: &mut TestAppContext) {
+    fn a_copied_paint_offset_reader_is_redrawn_after_a_later_layout_write(cx: &mut TestAppContext) {
         let scroll = ScrollHandle::new();
         let setter = cx.new(|_| Setter {
             scroll: scroll.clone(),
@@ -598,7 +876,10 @@ mod copied_beside_gaps {
                 cx.notify();
             });
         });
-        assert_offset_paint_repaired(cx, &drawn);
+        // The layout splice saw the write before the fallback laid out the
+        // reader. Its first frame can already paint the current offset.
+        assert!(painted(&drawn, 0x107));
+        assert_eq!(drawn, redraw(cx));
     }
 
     #[crate::test]
