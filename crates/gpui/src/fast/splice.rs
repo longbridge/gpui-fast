@@ -222,6 +222,8 @@ pub(crate) struct Splice {
     /// layout the same for it to be drawn around the gap. See
     /// [`Window::splice_layout_holds`].
     held: Vec<(LayoutId, taffy::Layout)>,
+    /// The stretch of the write generation its gaps were built in.
+    layout_writes: Range<u64>,
 }
 
 impl Splice {
@@ -241,6 +243,9 @@ pub(crate) struct SplicedPrepaint {
     /// stretch of last frame's range, between gaps, it was copied from.
     copied: Vec<(usize, usize)>,
     offset_readers: SmallVec<[usize; 4]>,
+    /// The stretches of the write generation its gaps were built and
+    /// prepainted in: what they wrote is part of drawing it.
+    gap_writes: [Range<u64>; 2],
 }
 
 impl SplicedPrepaint {
@@ -405,6 +410,7 @@ impl Window {
         // Capture before rebuilding gaps; changes made while they render must
         // still invalidate the ancestor's aggregate on the next frame.
         let entity_updates = cx.entities.access_log.update_generation();
+        let writes_before = cx.entities.write_generation();
         let previous_layout = layout.clone();
         let engine = self.layout_engine.as_mut().unwrap();
         let transient_before = engine.transient_count();
@@ -484,6 +490,7 @@ impl Window {
             offset_readers,
             layout,
             held,
+            layout_writes: writes_before..cx.entities.write_generation(),
         })
     }
 
@@ -562,6 +569,7 @@ impl Window {
         // As in `splice_layout`: keep the reused parts' reads in the window's
         // entity subscriptions and in any enclosing dependency recording.
         cx.replay_dependencies(&self.rendered_frame.retained.records[previous].dependencies);
+        let writes_now = cx.entities.write_generation();
         Some(Splice {
             previous,
             entity_updates,
@@ -569,6 +577,7 @@ impl Window {
             offset_readers,
             layout,
             held: Vec::new(),
+            layout_writes: writes_now..writes_now,
         })
     }
 
@@ -995,6 +1004,7 @@ impl Window {
             offset_readers,
             layout,
             entity_updates,
+            layout_writes,
             ..
         } = splice;
         let writes_now = cx.entities.write_generation();
@@ -1164,7 +1174,11 @@ impl Window {
         record.prepaint_range = start..end;
         record.nested = nested;
         record.layout_keys = layout_keys.into();
-        record.dependencies = dependencies;
+        // What the gaps wrote as they were prepainted is part of drawing it,
+        // as it would be had it been built.
+        let prepaint_writes = writes_now..cx.entities.write_generation();
+        record.dependencies =
+            dependencies.with_own_writes(prepaint_writes.start, prepaint_writes.end);
 
         Ok(ViewPrepaint::Spliced(SplicedPrepaint {
             previous,
@@ -1172,6 +1186,7 @@ impl Window {
             gaps,
             copied,
             offset_readers,
+            gap_writes: [layout_writes, prepaint_writes],
         }))
     }
 
@@ -1296,7 +1311,9 @@ impl Window {
             gaps,
             copied,
             offset_readers,
+            gap_writes,
         } = spliced;
+        let writes_before = cx.entities.write_generation();
         let record = &self.rendered_frame.retained.records[*previous];
         let paint_range = record.paint_range.clone();
         let own_hovers = record.own_hovers.clone();
@@ -1369,7 +1386,22 @@ impl Window {
         hovers.extend_from_slice(&own_hovers);
         hovers.extend_from_slice(&copied_hovers);
         hovers.extend_from_slice(gap_hovers);
+        // What the gaps wrote while it was drawn is its own, as what views
+        // nested in it write is when it is built; what it read itself was
+        // checked before it was spliced, so it is up to date with every
+        // write until then.
+        let [layout_writes, prepaint_writes] = gap_writes;
+        let writes_now = cx.entities.write_generation();
         let record = &mut self.next_frame.retained.records[*index];
+        record.own_dependencies = record
+            .own_dependencies
+            .written_up_to(layout_writes.start)
+            .with_own_writes(layout_writes.start, layout_writes.end)
+            .with_own_writes(prepaint_writes.start, prepaint_writes.end)
+            .with_own_writes(writes_before, writes_now);
+        record.dependencies = record
+            .dependencies
+            .with_own_writes(writes_before, writes_now);
         record.paint_range = start..end;
         record.paint = PaintStatus::Painted { source: None };
         record.hover_dependencies = hovers.into();
