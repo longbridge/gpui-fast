@@ -757,3 +757,308 @@ mod copied_beside_gaps {
         assert_eq!(drawn, redraw(cx));
     }
 }
+
+/// A view drawn from last frame around the views built again in it copies
+/// the deferred draws beside them, which it made itself or which a view
+/// nested in it made, unless a view one of them holds has to be built again
+/// too.
+mod deferred_beside_gaps {
+    use crate::{
+        AnyView, AppContext as _, Context, Entity, Hsla, IntoElement, ParentElement as _, Render,
+        StyleRefinement, Styled as _, TestAppContext, VisualTestContext, Window, canvas, deferred,
+        div, point, px, rgb,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    /// A square of the colour `value`.
+    struct Swatch {
+        value: u32,
+    }
+    impl Render for Swatch {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(24.)).bg(rgb(self.value))
+        }
+    }
+
+    /// A square of the colour `model` holds.
+    struct ModelSwatch {
+        model: Entity<u32>,
+    }
+    impl Render for ModelSwatch {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(24.)).bg(rgb(*self.model.read(cx)))
+        }
+    }
+
+    /// A square that asks, as it is painted, whether the pointer is over it:
+    /// 0xff0000 if it is, 0x0000ff if not.
+    struct HoverProbe;
+    impl Render for HoverProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                |bounds, hitbox, window, _| {
+                    let color = if hitbox.is_hovered(window) {
+                        rgb(0xff0000)
+                    } else {
+                        rgb(0x0000ff)
+                    };
+                    window.paint_quad(crate::fill(bounds, color));
+                },
+            )
+            .size(px(24.))
+        }
+    }
+
+    /// A square of the colour `value`, deferred, as a popup is.
+    struct Popup {
+        value: u32,
+    }
+    impl Render for Popup {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            deferred(div().size(px(24.)).bg(rgb(self.value)))
+        }
+    }
+
+    /// `gap` in place, a square of the colour 0x400 and each of `held`
+    /// deferred by the row itself, and `popup`, which defers its own square;
+    /// the views drawn as cached views if `cached`. Each of `held` is laid out
+    /// on its own and deferred as the row is prepainted, as a webview's
+    /// surface is, so it is built, and reads what it shows, after the row's
+    /// own reading.
+    struct Row {
+        gap: Entity<Swatch>,
+        held: Vec<AnyView>,
+        popup: Entity<Popup>,
+        cached: bool,
+        renders: Rc<Cell<usize>>,
+    }
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let cached = self.cached;
+            let view = move |view: AnyView| {
+                if cached {
+                    view.cached(StyleRefinement::default().size(px(24.)))
+                        .into_any_element()
+                } else {
+                    view.into_any_element()
+                }
+            };
+            div()
+                .flex()
+                .child(view(self.gap.clone().into()))
+                .child(deferred(div().size(px(24.)).bg(rgb(0x400))))
+                .children(self.held.iter().map(|held| {
+                    let mut held = view(held.clone());
+                    canvas(
+                        move |bounds, window, cx| {
+                            held.layout_as_root(bounds.size.into(), window, cx);
+                            window.defer_draw(held, bounds.origin, 0, None);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size(px(24.))
+                }))
+                .child(view(self.popup.clone().into()))
+        }
+    }
+
+    /// `row` drawn as a cached view.
+    struct CachedRow {
+        row: Entity<Row>,
+    }
+    impl Render for CachedRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.row
+                    .clone()
+                    .cached(StyleRefinement::default().w(px(200.)).h(px(24.))),
+            )
+        }
+    }
+
+    struct Views {
+        gap: Entity<Swatch>,
+        held: Entity<ModelSwatch>,
+        model: Entity<u32>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    /// Opens a window of a row whose views are drawn as cached views, the
+    /// row too, if `cached`, and draws it twice.
+    fn open(cx: &mut TestAppContext, cached: bool) -> (Views, &mut VisualTestContext) {
+        let renders = Rc::new(Cell::new(0));
+        let gap = cx.new(|_| Swatch { value: 0x100 });
+        let model = cx.new(|_| 0x200u32);
+        let held = cx.new(|_| ModelSwatch {
+            model: model.clone(),
+        });
+        let popup = cx.new(|_| Popup { value: 0x300 });
+        let probe = cx.new(|_| HoverProbe);
+        let new_row = {
+            let (gap, renders) = (gap.clone(), renders.clone());
+            let held = vec![held.clone().into(), probe.into()];
+            move || Row {
+                gap,
+                held,
+                popup,
+                cached,
+                renders,
+            }
+        };
+        let cx = if cached {
+            cx.add_window_view(|_, cx| CachedRow {
+                row: cx.new(|_| new_row()),
+            })
+            .1
+        } else {
+            cx.add_window_view(|_, _| new_row()).1
+        };
+        draw(cx);
+        draw(cx);
+        (
+            Views {
+                gap,
+                held,
+                model,
+                renders,
+            },
+            cx,
+        )
+    }
+
+    /// Draws a frame, returning the colours it painted.
+    fn draw(cx: &mut VisualTestContext) -> Vec<Option<Hsla>> {
+        draw_after(cx, |_, _| {})
+    }
+
+    /// Makes `change` and draws the frame that follows it, before a test
+    /// window draws itself as it does once the change is taken in, returning
+    /// the colours it painted.
+    fn draw_after(
+        cx: &mut VisualTestContext,
+        change: impl FnOnce(&mut Window, &mut crate::App),
+    ) -> Vec<Option<Hsla>> {
+        cx.update(|window, cx| {
+            change(window, cx);
+            window.draw(cx).clear(cx);
+            window
+                .painted_quads()
+                .iter()
+                .map(|quad| quad.background.as_solid())
+                .collect()
+        })
+    }
+
+    /// Draws the window built again in full, returning the colours painted.
+    fn redraw(cx: &mut VisualTestContext) -> Vec<Option<Hsla>> {
+        cx.update(|window, _| window.refresh());
+        draw(cx)
+    }
+
+    fn painted(colors: &[Option<Hsla>], color: u32) -> bool {
+        colors.contains(&Some(Hsla::from(rgb(color))))
+    }
+
+    fn set(swatch: &Entity<Swatch>, value: u32, cx: &mut VisualTestContext) {
+        swatch.update(cx, |swatch, cx| {
+            swatch.value = value;
+            cx.notify();
+        });
+    }
+
+    /// A view notified beside deferred draws none of whose views changed
+    /// builds that view alone: the row is drawn from last frame around it,
+    /// its deferred draws with it, and paints what it would built again.
+    #[crate::test]
+    fn deferred_draws_beside_a_rebuilt_view_are_copied(cx: &mut TestAppContext) {
+        for cached in [false, true] {
+            let (views, cx) = open(cx, cached);
+            let renders = views.renders.get();
+
+            set(&views.gap, 0x101, cx);
+            let drawn = draw(cx);
+            assert_eq!(
+                views.renders.get(),
+                renders,
+                "the row is drawn around the view (cached: {cached})"
+            );
+            for color in [0x101, 0x400, 0x200, 0x300] {
+                assert!(painted(&drawn, color), "{color:#x} (cached: {cached})");
+            }
+            assert_eq!(drawn, redraw(cx), "cached: {cached}");
+        }
+    }
+
+    /// A view held by a deferred draw that the row made itself, notified
+    /// with a view beside it, is built again too, though it is no view
+    /// nested in the row's record to be built in a gap. What it shows comes
+    /// from a model written without a notification, which leaves the row's
+    /// own reads unchanged: only the held view's notification tells.
+    #[crate::test]
+    fn a_view_held_by_a_deferred_draw_beside_a_rebuilt_view_is_built_again(
+        cx: &mut TestAppContext,
+    ) {
+        for cached in [false, true] {
+            let (views, cx) = open(cx, cached);
+
+            set(&views.gap, 0x101, cx);
+            views.model.update(cx, |model, _| *model = 0x201);
+            views.held.update(cx, |_, cx| cx.notify());
+            let drawn = draw(cx);
+            assert!(painted(&drawn, 0x101), "cached: {cached}");
+            assert!(
+                painted(&drawn, 0x201),
+                "the held view shows its change (cached: {cached})"
+            );
+            assert!(!painted(&drawn, 0x200), "cached: {cached}");
+            assert_eq!(drawn, redraw(cx), "cached: {cached}");
+        }
+    }
+
+    /// A view held by a deferred draw that the row made itself, whose model
+    /// was changed and notified, with a view beside it notified, is built
+    /// again too, though only the model was notified, not the view.
+    #[crate::test]
+    fn a_held_view_whose_model_was_notified_is_built_again(cx: &mut TestAppContext) {
+        for cached in [false, true] {
+            let (views, cx) = open(cx, cached);
+
+            set(&views.gap, 0x101, cx);
+            views.model.update(cx, |model, cx| {
+                *model = 0x201;
+                cx.notify();
+            });
+            let drawn = draw(cx);
+            assert!(painted(&drawn, 0x201), "cached: {cached}");
+            assert!(!painted(&drawn, 0x200), "cached: {cached}");
+            assert_eq!(drawn, redraw(cx), "cached: {cached}");
+        }
+    }
+
+    /// A view held by a deferred draw that the row made itself, whose hover
+    /// changed, though nothing notified it, beside a view that was notified,
+    /// is built again with it.
+    #[crate::test]
+    fn a_held_view_whose_hover_changed_is_built_again(cx: &mut TestAppContext) {
+        for cached in [false, true] {
+            let (views, cx) = open(cx, cached);
+            assert!(painted(&draw(cx), 0x0000ff), "cached: {cached}");
+
+            let drawn = draw_after(cx, |window, cx| {
+                window.simulate_mouse_move(point(px(84.), px(12.)), cx);
+                views.gap.update(cx, |swatch, cx| {
+                    swatch.value = 0x101;
+                    cx.notify();
+                });
+            });
+            assert!(painted(&drawn, 0x101), "cached: {cached}");
+            assert!(
+                painted(&drawn, 0xff0000),
+                "the pointer is over the probe (cached: {cached})"
+            );
+            assert_eq!(drawn, redraw(cx), "cached: {cached}");
+        }
+    }
+}

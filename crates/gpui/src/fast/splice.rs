@@ -380,21 +380,7 @@ impl Window {
             return None;
         }
 
-        // Deferred views are prepainted after their ancestors have closed
-        // their records, so they are not among the nested gaps above. Their
-        // reads belong to the ancestor's dependencies, but not its own reads.
-        // Copying a deferred draw outside the rebuilt gaps could therefore
-        // replay a dirty view. Rebuild the ancestor to reach those draws;
-        // deferred draws inside a gap are safe because that gap rebuilds them.
-        let mut deferred_cursor = record.prepaint_range.start.deferred_draws_index;
-        for &gap in &gaps {
-            let range = &records[gap].prepaint_range;
-            if deferred_cursor != range.start.deferred_draws_index {
-                return None;
-            }
-            deferred_cursor = range.end.deferred_draws_index;
-        }
-        if deferred_cursor != record.prepaint_range.end.deferred_draws_index {
+        if self.deferred_beside_gaps_changed(previous, &gaps) {
             return None;
         }
 
@@ -555,17 +541,7 @@ impl Window {
         if gaps.is_empty() {
             return None;
         }
-        // As in `splice_layout`: deferred draws outside the gaps could replay
-        // a dirty view.
-        let mut deferred_cursor = record.prepaint_range.start.deferred_draws_index;
-        for &gap in &gaps {
-            let range = &records[gap].prepaint_range;
-            if deferred_cursor != range.start.deferred_draws_index {
-                return None;
-            }
-            deferred_cursor = range.end.deferred_draws_index;
-        }
-        if deferred_cursor != record.prepaint_range.end.deferred_draws_index {
+        if self.deferred_beside_gaps_changed(previous, &gaps) {
             return None;
         }
 
@@ -608,6 +584,51 @@ impl Window {
         } else {
             cx.dependencies_changed(&nested.dependencies, self.inside_notified_view())
         }
+    }
+
+    /// Whether a deferred draw that drawing last frame's record `previous`
+    /// around its `gaps` would copy from last frame holds a dirty view.
+    ///
+    /// A deferred draw is prepainted after the views it was deferred from
+    /// have closed their records, so the views it holds are nested in none
+    /// of them and none of them is a gap. The rest of what builds a nested
+    /// view again is checked with the views it was deferred from, or has
+    /// already made the view it holds dirty: what the draw read and the
+    /// hovers it was painted by are theirs too, a view in it that read
+    /// something changed since was marked dirty as the frame began (see
+    /// [`Self::mark_changed_retained_views_dirty`]), and an interaction in it
+    /// notifies the view it happened in. A draw holding a dirty view is not
+    /// copied; `previous` is built again. A draw in a gap is drawn again with
+    /// it.
+    fn deferred_beside_gaps_changed(&self, previous: usize, gaps: &[usize]) -> bool {
+        let records = &self.rendered_frame.retained.records;
+        let range = &records[previous].prepaint_range;
+        let mut cursor = range.start.deferred_draws_index;
+        for &gap in gaps {
+            let gap_range = &records[gap].prepaint_range;
+            if self.deferred_draws_changed(cursor..gap_range.start.deferred_draws_index) {
+                return true;
+            }
+            cursor = gap_range.end.deferred_draws_index;
+        }
+        self.deferred_draws_changed(cursor..range.end.deferred_draws_index)
+    }
+
+    /// Whether one of last frame's deferred draws `draws`, or a draw deferred
+    /// as one was prepainted, holds a dirty view, whether or not it kept a
+    /// record.
+    fn deferred_draws_changed(&self, draws: Range<usize>) -> bool {
+        let frame = &self.rendered_frame;
+        frame.deferred_draws[draws].iter().any(|draw| {
+            let range = &draw.prepaint_range;
+            let dispatch = range.start.dispatch_tree_index..range.end.dispatch_tree_index;
+            frame.dispatch_tree.nodes[dispatch].iter().any(|node| {
+                node.view_id
+                    .is_some_and(|view| self.dirty_views.contains(&view))
+            }) || self.deferred_draws_changed(
+                range.start.deferred_draws_index..range.end.deferred_draws_index,
+            )
+        })
     }
 
     /// The cached view last frame's record `record` stands for, to be built
