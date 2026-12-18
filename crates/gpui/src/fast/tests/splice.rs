@@ -1343,3 +1343,270 @@ mod deferred_beside_gaps {
         }
     }
 }
+
+/// A view drawn from last frame around the cached views nested in it that
+/// were notified, as an application's root view is drawn around its parts:
+/// what the parts read and write as they are drawn does not build it again.
+mod around_cached_parts {
+    use crate::{
+        AnyView, AppContext as _, Context, Entity, Hsla, IntoElement, ParentElement as _, Render,
+        ScrollHandle, StyleRefinement, Styled as _, TestAppContext, VisualTestContext, WeakEntity,
+        Window, div, point, px, rgb,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    /// A part that notes, in the root, that it was drawn, as a part drawn
+    /// through the root's state does, and shows `value` and how far `scroll`
+    /// is scrolled down.
+    struct Part {
+        root: WeakEntity<Root>,
+        value: u32,
+        scroll: Option<ScrollHandle>,
+    }
+    impl Render for Part {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if let Some(root) = self.root.upgrade() {
+                root.update(cx, |root, _| root.parts_drawn += 1);
+            }
+            let scrolled = self
+                .scroll
+                .as_ref()
+                .map_or(0, |scroll| -f32::from(scroll.offset().y) as u32);
+            div().size(px(24.)).bg(rgb(self.value + scrolled))
+        }
+    }
+
+    struct Root {
+        parts: Vec<Entity<Part>>,
+        parts_drawn: usize,
+        renders: Rc<Cell<usize>>,
+    }
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().flex().children(self.parts.iter().map(|part| {
+                AnyView::from(part.clone()).cached(StyleRefinement::default().w(px(24.)).h(px(24.)))
+            }))
+        }
+    }
+
+    /// A window whose root draws a part of each of `values`, the first
+    /// reading `scroll`, each noting its draws in the root if `write`.
+    fn open<'a>(
+        cx: &'a mut TestAppContext,
+        values: &[u32],
+        scroll: Option<ScrollHandle>,
+        write: bool,
+    ) -> (Entity<Root>, Rc<Cell<usize>>, &'a mut VisualTestContext) {
+        let renders = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view(|_, cx| {
+            let this = if write {
+                cx.entity().downgrade()
+            } else {
+                WeakEntity::new_invalid()
+            };
+            Root {
+                parts: values
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &value)| {
+                        let scroll = scroll.clone().filter(|_| index == 0);
+                        cx.new(|_| Part {
+                            root: this.clone(),
+                            value,
+                            scroll,
+                        })
+                    })
+                    .collect(),
+                parts_drawn: 0,
+                renders: renders.clone(),
+            }
+        });
+        draw(cx);
+        draw(cx);
+        (root, renders, cx)
+    }
+
+    fn draw(cx: &mut VisualTestContext) -> Vec<Option<Hsla>> {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window
+                .painted_quads()
+                .iter()
+                .map(|quad| quad.background.as_solid())
+                .collect()
+        })
+    }
+
+    /// Notifies the root's part `index` with `value` and draws, three times.
+    fn notify_part(root: &Entity<Root>, index: usize, cx: &mut VisualTestContext) {
+        let part = root.read_with(cx, |root, _| root.parts[index].clone());
+        for value in 1..=3 {
+            part.update(cx, |part, cx| {
+                part.value = 0x200 + value;
+                cx.notify();
+            });
+            let drawn = draw(cx);
+            assert!(
+                drawn.contains(&Some(Hsla::from(rgb(0x200 + value)))),
+                "the part shows {value}"
+            );
+        }
+    }
+
+    #[crate::test]
+    fn the_parts_writes_while_drawn_are_part_of_drawing_the_root(cx: &mut TestAppContext) {
+        let (root, renders, cx) = open(cx, &[0x100, 0x200], None, true);
+        let before = renders.get();
+        notify_part(&root, 1, cx);
+        assert_eq!(
+            renders.get(),
+            before,
+            "the root is drawn from last frame around the part"
+        );
+        assert!(root.read_with(cx, |root, _| root.parts_drawn) > 3);
+    }
+
+    #[crate::test]
+    fn an_offset_read_inside_a_cached_part_keeps_the_root(cx: &mut TestAppContext) {
+        let scroll = ScrollHandle::new();
+        let (root, renders, cx) = open(cx, &[0x100, 0x200], Some(scroll.clone()), false);
+        let before = renders.get();
+        notify_part(&root, 1, cx);
+        assert_eq!(
+            renders.get(),
+            before,
+            "the root is drawn from last frame around the part"
+        );
+
+        // The reading part, drawn from last frame, still follows its offset.
+        scroll.set_offset(point(px(0.), -px(5.)));
+        let reader = root.read_with(cx, |root, _| root.parts[0].clone());
+        reader.update(cx, |_, cx| cx.notify());
+        assert!(draw(cx).contains(&Some(Hsla::from(rgb(0x105)))));
+    }
+
+    /// A square of the colour `value`, which can scroll `scroll` down by
+    /// `scrolls` as it renders.
+    struct Child {
+        value: u32,
+        scroll: ScrollHandle,
+        scrolls: Option<u32>,
+    }
+    impl Render for Child {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            if let Some(scrolled) = self.scrolls {
+                self.scroll.set_offset(point(px(0.), -px(scrolled as f32)));
+            }
+            div().size(px(8.)).bg(rgb(self.value))
+        }
+    }
+
+    /// A view that reads `scroll` as it renders, as an editor part reads its
+    /// tab strip's scroll, and draws `child` as a cached view.
+    struct Reader {
+        scroll: ScrollHandle,
+        child: Entity<Child>,
+        renders: Rc<Cell<usize>>,
+    }
+    impl Render for Reader {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let scrolled = -f32::from(self.scroll.offset().y) as u32;
+            div().size(px(24.)).bg(rgb(0x300 + scrolled)).child(
+                AnyView::from(self.child.clone())
+                    .cached(StyleRefinement::default().w(px(8.)).h(px(8.))),
+            )
+        }
+    }
+
+    /// A window of a `Reader` of a fresh scroll handle, drawn as a cached view
+    /// inside the window's view if `cached`, its child scrolling it if
+    /// `scrolls`.
+    fn open_reader(
+        cx: &mut TestAppContext,
+        cached: bool,
+        scrolls: bool,
+    ) -> (Entity<Child>, Rc<Cell<usize>>, &mut VisualTestContext) {
+        let renders = Rc::new(Cell::new(0));
+        let scroll = ScrollHandle::new();
+        let child = cx.new(|_| Child {
+            value: 0x400,
+            scroll: scroll.clone(),
+            scrolls: scrolls.then_some(0),
+        });
+        let reader = cx.new(|_| Reader {
+            scroll,
+            child: child.clone(),
+            renders: renders.clone(),
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Host { reader, cached });
+        draw(cx);
+        draw(cx);
+        (child, renders, cx)
+    }
+
+    /// The window's view, around a `Reader`.
+    struct Host {
+        reader: Entity<Reader>,
+        cached: bool,
+    }
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let reader = AnyView::from(self.reader.clone());
+            let reader = if self.cached {
+                reader
+                    .cached(StyleRefinement::default().w(px(24.)).h(px(24.)))
+                    .into_any_element()
+            } else {
+                reader.into_any_element()
+            };
+            div().size_full().child(reader)
+        }
+    }
+
+    #[crate::test]
+    fn a_view_that_read_an_unchanged_offset_is_drawn_around_its_notified_child(
+        cx: &mut TestAppContext,
+    ) {
+        for cached in [false, true] {
+            let (child, renders, cx) = open_reader(cx, cached, false);
+            let before = renders.get();
+            for value in 1..=3 {
+                child.update(cx, |child, cx| {
+                    child.value = 0x400 + value;
+                    cx.notify();
+                });
+                let drawn = draw(cx);
+                assert!(drawn.contains(&Some(Hsla::from(rgb(0x400 + value)))));
+                assert!(drawn.contains(&Some(Hsla::from(rgb(0x300)))));
+            }
+            assert_eq!(
+                renders.get(),
+                before,
+                "the reader is drawn from last frame around its child (cached: {cached})"
+            );
+        }
+    }
+
+    #[crate::test]
+    fn an_offset_a_child_moves_under_a_view_that_read_it_draws_the_view_again(
+        cx: &mut TestAppContext,
+    ) {
+        for cached in [false, true] {
+            let (child, _, cx) = open_reader(cx, cached, true);
+            child.update(cx, |child, cx| {
+                child.scrolls = Some(6);
+                cx.notify();
+            });
+            // The reader's render read the offset before its child moved it,
+            // as when it is built in full; the frame after shows it.
+            draw(cx);
+            let drawn = draw(cx);
+            assert!(
+                drawn.contains(&Some(Hsla::from(rgb(0x306)))),
+                "the reader shows the moved offset (cached: {cached})"
+            );
+        }
+    }
+}
