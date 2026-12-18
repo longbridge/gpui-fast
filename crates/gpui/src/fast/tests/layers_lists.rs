@@ -970,31 +970,28 @@ mod uniform {
             with_window(cx, window, |window, _| {
                 let layer = window.fast_layers.layers.values().next().unwrap();
                 let record = layer.record.as_ref().unwrap();
-                let parts: Vec<_> = record.content.part_scenes().cloned().collect();
-                (parts, record.dirty_tiles.clone(), record.tile_hashes.len())
+                assert!(record.tile_hashes.is_empty());
+                assert!(record.dirty_tiles.is_empty());
+                record.content.parts().to_vec()
             })
         };
         for step in 0..10 {
-            let (before, _, _) = parts(cx);
+            let before = parts(cx);
             rendered_rows(&log);
             wheel(cx, window, -ROW_HEIGHT);
             assert_eq!(decision(cx, window), Some(Decision::Composite));
             assert_eq!(rendered_rows(&log).len(), 1, "step {step}: one row added");
-            let (after, dirty, tiles) = parts(cx);
-            // One part per row: those of the rows kept are the ones the layer
-            // held, not copies, and only the tiles the new row reaches are
-            // hashed differently.
+            let after = parts(cx);
             assert_eq!(after.len(), before.len() + 1, "step {step}");
             let kept = after
                 .iter()
-                .filter(|part| before.iter().any(|old| std::rc::Rc::ptr_eq(old, part)))
+                .filter(|part| {
+                    before
+                        .iter()
+                        .any(|old| std::ptr::eq(old.operations(), part.operations()))
+                })
                 .count();
             assert_eq!(kept, before.len(), "step {step}");
-            assert!(
-                (1..=2).contains(&dirty.len()) && dirty.len() < tiles,
-                "step {step}: {} of {tiles} tiles dirty",
-                dirty.len()
-            );
         }
     }
 }
