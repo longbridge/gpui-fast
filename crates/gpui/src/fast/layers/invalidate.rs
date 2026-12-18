@@ -158,14 +158,16 @@ impl ScrollLog {
     /// for it, as a wheel listener notifies it.
     pub(crate) fn take_offsets_set(&mut self) {
         let sources = OFFSETS_SET.with_borrow_mut(std::mem::take);
-        for source in sources {
+        for (source, credit_notify) in sources {
             for (id, container) in &self.containers {
                 let list = container
                     .version
                     .as_ref()
                     .is_some_and(|(version, _)| ScrollSource::of_state(version) == source);
                 if container.source == source || list {
-                    *self.scroll_notifies.entry(container.view).or_default() += 1;
+                    if credit_notify {
+                        *self.scroll_notifies.entry(container.view).or_default() += 1;
+                    }
                     self.scrolled.insert(id.clone());
                 }
             }
@@ -309,16 +311,19 @@ pub(crate) fn is_list(window: &Window, id: &GlobalElementId) -> bool {
 }
 
 /// Whether the scroll container `id` scrolled since the last frame was
-/// drawn: a wheel moved it, or its shared scroll state changed, as
-/// [`crate::ScrollHandle::set_offset`] and the `scroll_to_…` methods change it.
+/// drawn: a wheel or continuous list scroll moved it, or its scroll handle's
+/// version changed, as [`crate::ScrollHandle::set_offset`] and the handle's
+/// `scroll_to_…` methods change it. A list's state version changes on content
+/// edits and jumps alike and does not count as a scroll here.
 pub(crate) fn scrolled(window: &Window, id: &GlobalElementId) -> bool {
     let scrolls = &window.fast_layers.scrolls;
     scrolls.scrolled.contains(id)
         || scrolls.containers.get(id).is_some_and(|container| {
-            container
-                .version
-                .as_ref()
-                .is_some_and(|(version, painted_at)| version.get() != *painted_at)
+            matches!(container.source, ScrollSource::Handle(_))
+                && container
+                    .version
+                    .as_ref()
+                    .is_some_and(|(version, painted_at)| version.get() != *painted_at)
         })
 }
 
@@ -359,7 +364,7 @@ thread_local! {
     static OFFSET_READS: RefCell<OffsetReadLog> = RefCell::new(OffsetReadLog::default());
     /// Where offsets that code set live, since [`ScrollLog::take_offsets_set`]
     /// last took them in. Offsets are set without a window to note them in.
-    static OFFSETS_SET: RefCell<Vec<ScrollSource>> = const { RefCell::new(Vec::new()) };
+    static OFFSETS_SET: RefCell<Vec<(ScrollSource, bool)>> = const { RefCell::new(Vec::new()) };
     /// Where the logs of what was read stood when a `list` was last built.
     /// See [`list_built`].
     static LIST_BUILT: std::cell::Cell<Option<ListBuilt>> = const { std::cell::Cell::new(None) };
@@ -423,7 +428,7 @@ pub(crate) fn list_built(start: usize, end: usize) -> Option<ListBuilt> {
 pub(crate) fn offset_set(version: &StateVersion, moved: bool) {
     crate::fast::dependencies::StateVersion::bump_if(version, moved);
     if COMPILED && moved {
-        OFFSETS_SET.with_borrow_mut(|set| set.push(ScrollSource::of_state(version)));
+        OFFSETS_SET.with_borrow_mut(|set| set.push((ScrollSource::of_state(version), true)));
     }
 }
 
@@ -434,9 +439,19 @@ pub(crate) fn offset_set(version: &StateVersion, moved: bool) {
 /// layer. Without layers it is moved, as for any change of the list.
 pub(crate) fn list_offset_set(version: &StateVersion) {
     if COMPILED {
-        OFFSETS_SET.with_borrow_mut(|set| set.push(ScrollSource::of_state(version)));
+        OFFSETS_SET.with_borrow_mut(|set| set.push((ScrollSource::of_state(version), true)));
     } else {
         version.bump();
+    }
+}
+
+/// Notes that a continuous programmatic scroll (such as `ListState::scroll_by`)
+/// moved the list whose state `version` counts changes of. Does not credit
+/// `scroll_notifies`, because the caller's notification may also carry content
+/// changes on the view holding the list.
+pub(crate) fn note_list_continuous_scroll(version: &StateVersion) {
+    if COMPILED {
+        OFFSETS_SET.with_borrow_mut(|set| set.push((ScrollSource::of_state(version), false)));
     }
 }
 
