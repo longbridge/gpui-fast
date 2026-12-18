@@ -935,6 +935,7 @@ fn repaint(
         hovers,
         dependencies: painting.dependencies.union(&paint_dependencies),
         views,
+        handing: RenderDependencies::default(),
         has_paths,
         overlay,
         view_layouts: Rc::new(mem::take(&mut painting.view_layouts)),

@@ -732,6 +732,14 @@ impl EntityAccessLog {
         self.update_generation
     }
 
+    /// Whether `entity` last changed at or before the update generation
+    /// `generation`: a recording that began then saw it as it is.
+    pub(crate) fn changed_by(&self, entity: EntityId, generation: u64) -> bool {
+        self.changed_at
+            .get(&entity)
+            .is_some_and(|at| *at <= generation)
+    }
+
     /// How many accesses the log holds.
     fn len(&self) -> usize {
         self.access_log.borrow().len()
