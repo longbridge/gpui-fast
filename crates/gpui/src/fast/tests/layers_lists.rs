@@ -3360,6 +3360,59 @@ mod list {
         assert_eq!(inner.logical_scroll_top().offset_in_item, px(5.));
         assert_eq!(plain_inner.logical_scroll_top().offset_in_item, px(5.));
     }
+
+    #[crate::test]
+    fn a_nested_list_scrolled_by_scrollbar_after_expiry_draws_its_new_rows(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let with_layers = nested_page(cx, false);
+        let without_layers = nested_page(cx, false);
+        compare_with_layers_off(
+            cx,
+            with_layers.into(),
+            without_layers.into(),
+            &[-20., -20., -10.],
+            "promote",
+        );
+        assert!(composites(cx, with_layers.into()), "the outer list's layer");
+
+        // Keep replaying row 3 for 120 frames so the nested list's
+        // registration expires.
+        for _ in 0..60 {
+            wheel(cx, with_layers.into(), -5.);
+            wheel(cx, with_layers.into(), 5.);
+        }
+
+        for window in [with_layers, without_layers] {
+            window
+                .update(cx, |page, _, _| {
+                    page.inner
+                        .set_offset_from_scrollbar(point(px(0.), px(-20.)));
+                })
+                .unwrap();
+        }
+        for window in [with_layers, without_layers] {
+            wheel(cx, window.into(), -5.);
+        }
+        assert_eq!(
+            drawn_quads(cx, with_layers.into()),
+            drawn_quads(cx, without_layers.into()),
+            "scrollbar drag on nested list after 120 frames"
+        );
+        let top = with_layers
+            .update(cx, |page, _, _| page.inner.logical_scroll_top())
+            .unwrap();
+        assert_eq!(
+            top,
+            crate::ListOffset {
+                item_ix: 1,
+                offset_in_item: px(0.),
+            }
+        );
+    }
 }
 
 /// Lists whose rows hand the frame more than what they draw: hitboxes,

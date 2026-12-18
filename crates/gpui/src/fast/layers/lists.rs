@@ -1733,6 +1733,26 @@ fn list_id(window: &Window, version: &StateVersion) -> GlobalElementId {
     GlobalElementId::new(&path)
 }
 
+/// The standalone placement captured when a list's wheel listener is painted,
+/// or `None` when painted inside an enclosing scroll layer.
+pub(crate) fn wheel_placement(
+    window: &Window,
+    state: &crate::ListState,
+) -> Option<GlobalElementId> {
+    (COMPILED && !paint::inside_layer(window)).then(|| list_id(window, &state.0.borrow().version))
+}
+
+/// Notes a wheel scroll of the list whose state `version` counts changes of,
+/// using the placement captured by its wheel listener.
+pub(crate) fn note_wheel(
+    window: &mut Window,
+    version: &StateVersion,
+    wheel: &crate::fast::page_wheel::ListWheelScroll,
+    view: EntityId,
+) {
+    invalidate::note_list_scrolled(window, version, wheel.placement(), view);
+}
+
 /// What the ids of the elements and views inside the scroll container `id`
 /// start with: `id`, or for a `list`, which has no id of its own, the id of
 /// the elements around it (see [`list_id`]).
@@ -1779,10 +1799,19 @@ pub(crate) fn begin_list(
     state: &crate::StateInner,
     bounds: Bounds<Pixels>,
 ) {
-    if !COMPILED || !LIST_LAYERS || paint::inside_layer(window) || !list_layers_active(window, cx) {
+    if !COMPILED {
         return;
     }
     let version = state.version.clone();
+    if paint::inside_layer(window) {
+        let id = list_id(window, &version);
+        crate::fast::dependencies::note_state_read(cx, &version);
+        invalidate::forget_list(window, &id);
+        return;
+    }
+    if !LIST_LAYERS || !list_layers_active(window, cx) {
+        return;
+    }
     let id = list_id(window, &version);
     let viewport = window.content_mask().bounds.intersect(&bounds);
     let scroll_top = state.scroll_top(&state.logical_scroll_top());
