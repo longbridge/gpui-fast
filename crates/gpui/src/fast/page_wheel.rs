@@ -1,4 +1,6 @@
-use crate::{Overflow, Pixels, Point, ScrollDelta, Size, point, px};
+use crate::{
+    GlobalElementId, ListState, Overflow, Pixels, Point, ScrollDelta, Size, Window, point, px,
+};
 
 impl ScrollDelta {
     /// Converts this scroll delta into pixels for the target scroll viewport.
@@ -75,9 +77,21 @@ pub(crate) struct ListWheelScroll {
     delta: ScrollDelta,
     base: Option<Pixels>,
     top: Option<Pixels>,
+    placement: Option<GlobalElementId>,
 }
 
 impl ListWheelScroll {
+    pub(crate) fn new(window: &Window, state: &ListState) -> Self {
+        Self {
+            placement: crate::fast::layers::lists::wheel_placement(window, state),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn placement(&self) -> Option<&GlobalElementId> {
+        self.placement.as_ref()
+    }
+
     pub(crate) fn accumulate(&mut self, delta: ScrollDelta) {
         if matches!(delta, ScrollDelta::Pages(_)) || matches!(self.delta, ScrollDelta::Pages(_)) {
             // Page steps start from the actual, clamped offset. When another

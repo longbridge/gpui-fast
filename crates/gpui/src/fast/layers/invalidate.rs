@@ -233,26 +233,41 @@ pub(crate) fn note_scrolled(window: &mut Window, container: &ScrollContainer) {
 
 /// Notes that a wheel moved the list whose state `version` counts changes
 /// of, as its scroll listener does before it notifies `view`, the view that
-/// painted it. A list has no id; its offset is known by its state, and the
-/// list by the id [`painted_list`] remembered it under, if it was painted.
-pub(crate) fn note_list_scrolled(window: &mut Window, version: &StateVersion, view: EntityId) {
+/// painted it. Only a unique registration at a standalone `placement` can
+/// credit that notification; nested, expired, or reparented listeners
+/// invalidate state readers and leave the notification uncredited.
+pub(crate) fn note_list_scrolled(
+    window: &mut Window,
+    version: &StateVersion,
+    placement: Option<&GlobalElementId>,
+    view: EntityId,
+) {
     if !COMPILED {
         return;
     }
-    let scrolls = &mut window.fast_layers.scrolls;
-    scrolls
-        .scrolled_sources
-        .insert(ScrollSource::of_state(version));
-    let list = scrolls.containers.iter().find_map(|(id, container)| {
-        container
-            .version
-            .as_ref()
-            .is_some_and(|(painted, _)| painted.id() == version.id())
-            .then(|| id.clone())
-    });
-    if let Some(id) = list {
+    let unique_id = {
+        let scrolls = &mut window.fast_layers.scrolls;
+        scrolls
+            .scrolled_sources
+            .insert(ScrollSource::of_state(version));
+        placement.filter(|id| {
+            let mut lists = scrolls.containers.iter().filter_map(|(other, container)| {
+                container
+                    .version
+                    .as_ref()
+                    .is_some_and(|(painted, _)| painted.id() == version.id())
+                    .then_some(other)
+            });
+            lists.next() == Some(*id) && lists.next().is_none()
+        })
+    };
+    if let Some(id) = unique_id {
+        let scrolls = &mut window.fast_layers.scrolls;
         *scrolls.scroll_notifies.entry(view).or_default() += 1;
-        scrolls.scrolled.insert(id);
+        scrolls.scrolled.insert(id.clone());
+    } else {
+        version.bump();
+        super::wheel::keep_notify_uncredited(window, view);
     }
 }
 
@@ -271,6 +286,12 @@ pub(crate) fn painted_list(window: &mut Window, id: &GlobalElementId, version: &
     };
     let frame = window.fast_layers.frame;
     window.fast_layers.scrolls.remember(&container, frame);
+}
+
+/// Drops any stale container registration for a list painted into an
+/// enclosing layer, which tracks the list through its state dependency.
+pub(crate) fn forget_list(window: &mut Window, id: &GlobalElementId) {
+    window.fast_layers.scrolls.containers.remove(id);
 }
 
 /// Whether the scroll container `id` is a `list`, which has no id of its
@@ -674,8 +695,24 @@ pub(crate) fn changed(
     let dependencies = trimmed.as_ref().unwrap_or(dependencies);
     let notified = &window.retained_state.notified_entities;
     let owner = owner(window).and_then(crate::fast::splice::view_entity);
+    let scrolled = &window.fast_layers.scrolls.scrolled_sources;
+    let own_state = match source {
+        Some(ScrollSource::Container(id)) => window
+            .fast_layers
+            .scrolls
+            .containers
+            .get(id)
+            .and_then(|container| container.version.as_ref())
+            .map(|(version, _)| version.id()),
+        _ => None,
+    };
     cx.dependencies_changed(dependencies, window.inside_notified_view())
         || offset_read_changed(window, dependencies)
+        || (!scrolled.is_empty()
+            && dependencies.states.iter().any(|(version, _)| {
+                Some(version.id()) != own_state
+                    && scrolled.contains(&ScrollSource::of_state(version))
+            }))
         || (!notified.is_empty()
             && dependencies
                 .entities
