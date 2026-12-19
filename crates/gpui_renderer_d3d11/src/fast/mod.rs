@@ -33,12 +33,24 @@ pub fn release_tiles(renderer: &mut crate::D3D11Renderer) {
     // A window message can re-enter an atlas build. Leave that case to the timer.
     if let Some(mut state) = renderer.atlas.state.try_lock() {
         state.backend.fast_pool.clear();
+        let context = state.backend.device_context.clone();
+        drop(state);
+        unsafe { context.Flush() };
     }
 }
 
 /// Whether the renderer presents through DirectComposition, which popup surfaces need.
 pub fn composes(renderer: &crate::D3D11Renderer) -> bool {
     renderer.direct_composition.is_some()
+}
+
+/// The Windows platform dispatches these submissions on its foreground queue.
+#[doc(hidden)]
+pub fn set_idle_flush_hook(
+    session: &crate::D3D11Session,
+    post: impl Fn(Box<dyn FnOnce() -> bool + Send>) + Send + Sync + 'static,
+) {
+    atlas_pool::install(&session.fast_idle_flush, &session.devices.device_context, post);
 }
 
 /// The present trace `gpui_windows`' native tests install; `None` outside of them.

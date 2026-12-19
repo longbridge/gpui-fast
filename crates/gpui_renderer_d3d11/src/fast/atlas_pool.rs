@@ -2,7 +2,8 @@
 //! CPU-writable textures. The atlas mutex serializes all uploads.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use gpui::{AtlasTextureKind, Bounds, DevicePixels, Size};
@@ -168,6 +169,61 @@ struct PooledTexture {
     view: TextureView,
 }
 
+// Session clones share one registration per device. Neither a timer nor a
+// queued submission keeps a retired device alive.
+pub(crate) type IdleFlush = Arc<OnceLock<Submission>>;
+pub(crate) type FlushTask = Box<dyn FnOnce() -> bool + Send>;
+
+pub(crate) struct Submission {
+    context: ID3D11DeviceContext,
+    owner: std::thread::ThreadId,
+    pending: AtomicBool,
+    post: Box<dyn Fn(FlushTask) + Send + Sync>,
+}
+
+pub(crate) fn install(
+    registration: &IdleFlush,
+    context: &ID3D11DeviceContext,
+    post: impl Fn(FlushTask) + Send + Sync + 'static,
+) {
+    registration.get_or_init(|| Submission {
+        context: context.clone(),
+        owner: std::thread::current().id(),
+        pending: AtomicBool::new(false),
+        post: Box::new(post),
+    });
+}
+
+pub(crate) fn connect(session: &crate::D3D11Session, renderer: &crate::D3D11Renderer) {
+    renderer.atlas.state.lock().backend.fast_pool.set_wake(&session.fast_idle_flush);
+}
+
+fn request_flush(wake: Weak<OnceLock<Submission>>) {
+    let Some(registration) = wake.upgrade() else {
+        return;
+    };
+    let Some(submission) = registration.get() else {
+        return;
+    };
+    // Publish every release, including ones joining an already queued flush.
+    if submission.pending.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    (submission.post)(Box::new(move || {
+        let Some(registration) = wake.upgrade() else {
+            return false;
+        };
+        let submission = registration.get().expect("installed idle flush hook");
+        // Clear before submitting so a concurrent later release queues another turn.
+        submission.pending.swap(false, Ordering::AcqRel);
+        if std::thread::current().id() != submission.owner {
+            return false;
+        }
+        unsafe { submission.context.Flush() };
+        true
+    }));
+}
+
 #[derive(Default)]
 pub(crate) struct AtlasPool {
     cache: Arc<Mutex<Cache>>,
@@ -177,6 +233,7 @@ pub(crate) struct AtlasPool {
 // or the immediate context, and never takes the outer atlas lock.
 #[derive(Default)]
 struct Cache {
+    wake: Weak<OnceLock<Submission>>,
     deadline: Option<Instant>,
     monochrome: Vec<PooledTexture>,
     polychrome: Vec<PooledTexture>,
@@ -201,9 +258,26 @@ impl Staging {
     }
 }
 
+impl Cache {
+    fn take_resources(&mut self) -> Self {
+        let released = std::mem::take(self);
+        self.wake = released.wake.clone();
+        released
+    }
+}
+
 impl AtlasPool {
+    pub(crate) fn set_wake(&self, registration: &IdleFlush) {
+        self.cache.lock().wake = Arc::downgrade(registration);
+    }
+
     pub(crate) fn clear(&mut self) {
-        *self = Self::default();
+        // Invalidate the old timer even if it already upgraded its weak reference.
+        let mut released = std::mem::take(&mut *self.cache.lock());
+        self.cache = Arc::new(Mutex::new(Cache {
+            wake: std::mem::take(&mut released.wake),
+            ..Cache::default()
+        }));
     }
 
     // One outstanding wake per burst. Further uploads and releases just move
@@ -253,7 +327,9 @@ impl AtlasPool {
             });
             if !self.refresh(&mut cache) {
                 // No wake is pending. Do not retain the new page indefinitely.
-                *cache = Cache::default();
+                let released = cache.take_resources();
+                drop(cache);
+                drop(released);
             }
             return;
         }
@@ -322,13 +398,21 @@ unsafe extern "system" fn on_idle(
     unsafe { CloseThreadpoolTimer(timer) };
     if let Some(cache) = weak.upgrade() {
         let mut entries = cache.lock();
-        if let Some(deadline) = entries.deadline
-            && let Some(delay) = remaining(deadline, Instant::now())
+        let Some(deadline) = entries.deadline else {
+            return;
+        };
+        if let Some(delay) = remaining(deadline, Instant::now())
             && schedule(&cache, delay)
         {
             return;
         }
-        *entries = Cache::default();
+        let mut released = entries.take_resources();
+        drop(entries);
+        let wake = std::mem::take(&mut released.wake);
+        drop(released);
+        // Destruction can be deferred until the next submission, even when
+        // there will be no more frames. Only wake the owner after Release.
+        request_flush(wake);
     }
 }
 
@@ -399,9 +483,10 @@ pub(crate) fn validate_upload(
 fn acquire_staging_strip(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
-    staging: &mut Staging,
+    cache: &mut MutexGuard<'_, Cache>,
     side: u32,
 ) -> Option<(ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE)> {
+    let staging = &mut cache.staging;
     let fits = staging.bytes() + 4 * side.pow(2) as usize <= STAGING_BUDGET;
     let (queue, limit) = if side == SMALL_SIDE {
         (&mut staging.small, SMALL_LIMIT)
@@ -438,13 +523,17 @@ fn acquire_staging_strip(
         // Wait for the oldest strip. If the budget prevents growth and this
         // tier is empty, return None so the caller uses UpdateSubresource.
         let oldest = queue.pop_front()?;
-        unsafe {
-            context.Flush();
-            context.Map(&oldest, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
-        }
-        .ok()?;
-        record_strip_wait();
-        return Some((oldest, mapped));
+        // The outer atlas lock serializes uploads. Let the idle timer drain
+        // the other strips even if the driver stalls on this one.
+        return MutexGuard::unlocked(cache, || {
+            unsafe {
+                context.Flush();
+                context.Map(&oldest, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+            }
+            .ok()?;
+            record_strip_wait();
+            Some((oldest, mapped))
+        });
     }
 
     let desc = D3D11_TEXTURE2D_DESC {
@@ -466,7 +555,10 @@ fn acquire_staging_strip(
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.ok()?;
     let tex = tex?;
     // A newly created strip has no pending GPU work.
-    unsafe { context.Map(&tex, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped)) }.ok()?;
+    if unsafe { context.Map(&tex, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped)) }.is_err() {
+        MutexGuard::unlocked(cache, || drop(tex));
+        return None;
+    }
     Some((tex, mapped))
 }
 
@@ -511,7 +603,6 @@ pub(crate) fn upload(
     let Some(mut cache) = textures.fast_pool.for_upload(texture.id.kind) else {
         return texture.upload(&textures.device_context, bounds, bytes);
     };
-    let staging = &mut cache.staging;
     let dst = &texture.texture;
     let bpp = texture.bytes_per_pixel;
     let tile_w = bounds.size.width.0 as u32;
@@ -534,7 +625,7 @@ pub(crate) fn upload(
             let Some((strip, mapped)) = acquire_staging_strip(
                 &textures.device,
                 &textures.device_context,
-                staging,
+                &mut cache,
                 side,
             ) else {
                 if x == 0 {
@@ -611,14 +702,46 @@ pub(crate) fn upload(
                     }),
                 );
             }
-            if side == SMALL_SIDE {
-                staging.small.push_back(strip);
+            // A long blocking Map can outlive the previous deadline.
+            if cache.deadline.is_none() && !textures.fast_pool.refresh(&mut cache) {
+                MutexGuard::unlocked(&mut cache, || drop(strip));
+            } else if side == SMALL_SIDE {
+                cache.staging.small.push_back(strip);
             } else {
-                staging.large.push_back(strip);
+                cache.staging.large.push_back(strip);
             }
             x += strip_w;
         }
         y += strip_h;
+    }
+}
+
+/// Headless tests have no window loop. Keep the registration alive and run
+/// exactly the submission posted by the real timer on the creating thread.
+#[cfg(test)]
+pub(crate) struct IdlePump {
+    registration: IdleFlush,
+    tasks: std::sync::mpsc::Receiver<FlushTask>,
+}
+
+#[cfg(test)]
+impl IdlePump {
+    pub(crate) fn new(atlas: &crate::directx_atlas::DirectXAtlas) -> Self {
+        let registration = IdleFlush::default();
+        let (sender, tasks) = std::sync::mpsc::channel();
+        let state = atlas.state.lock();
+        install(&registration, &state.backend.device_context, move |task| {
+            let _ = sender.send(task);
+        });
+        state.backend.fast_pool.set_wake(&registration);
+        Self { registration, tasks }
+    }
+
+    pub(crate) fn flush_one(&self, timeout: Duration) {
+        let task = self.tasks.recv_timeout(timeout).expect("missing idle submission");
+        assert!(task(), "idle flush did not run on the context owner");
+        assert!(self.tasks.try_recv().is_err(), "duplicate idle submission");
+        assert!(!self.registration.get().unwrap().pending.load(Ordering::Acquire));
     }
 }
 
@@ -634,8 +757,12 @@ mod tests {
     };
     use windows::Win32::Graphics::{
         Direct3D::D3D_DRIVER_TYPE_WARP,
-        Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
+        Direct3D11::{
+            D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+            ID3D11Asynchronous, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        },
     };
+    use windows::core::Interface;
 
     use super::{
         MAX_MONOCHROME_POOL, MAX_POLYCHROME_POOL, MAX_POOLED_TEXTURE_BYTES, MAX_SUBPIXEL_POOL,
@@ -867,6 +994,7 @@ mod tests {
 
         let (new_device, new_context) = warp();
         atlas.handle_device_lost(&new_device, &new_context);
+        assert_eq!(atlas.state.lock().backend.device_context, new_context);
         {
             let lock = atlas.state.lock();
             assert!(lock.backend.fast_pool.cache.lock().monochrome.is_empty());
@@ -881,6 +1009,42 @@ mod tests {
         let after_loss = insert_polychrome(&atlas, 100, 600, 600);
         assert_ne!(d3d_texture(&atlas, &after_loss), first_tex);
         assert!(!atlas.state.lock().backend.fast_pool.cache.lock().staging.large.is_empty());
+    }
+
+    // Smoke check only. WARP may submit before Flush, and this event cannot
+    // prove that the driver has reclaimed memory. Poll without submitting.
+    fn mark_uploads(context: &ID3D11DeviceContext) -> Result<ID3D11Asynchronous> {
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        let mut query = None;
+        unsafe { context.GetDevice()?.CreateQuery(&desc, Some(&mut query))? };
+        let query = query.expect("event query");
+        unsafe { context.End(&query) };
+        Ok(query.cast()?)
+    }
+
+    fn assert_submitted(context: &ID3D11DeviceContext, marker: &ID3D11Asynchronous) -> Result<()> {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            // As in headless.rs, preserve S_FALSE. Null data asks only for status.
+            let status = unsafe {
+                (Interface::vtable(context).GetData)(
+                    context.as_raw(),
+                    marker.as_raw(),
+                    std::ptr::null_mut(),
+                    0,
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                )
+            };
+            status.ok()?;
+            if status == windows::Win32::Foundation::S_OK {
+                return Ok(());
+            }
+            assert!(Instant::now() < limit, "atlas uploads were not submitted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn fill_cache(atlas: &DirectXAtlas) -> Result<()> {
@@ -902,6 +1066,16 @@ mod tests {
             (600 * 600 * 9 + 1024 * 1024 * 4, (256 * 256 + 640 * 640) * 4)
         );
         Ok(())
+    }
+
+    fn wait_for_idle(atlas: &DirectXAtlas) {
+        let limit = Instant::now() + super::IDLE_TIMEOUT + Duration::from_secs(5);
+        while atlas.state.lock().backend.fast_pool.retained_bytes() != (0, 0)
+            && Instant::now() < limit
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_released(atlas);
     }
 
     fn assert_released(atlas: &DirectXAtlas) {
@@ -932,13 +1106,11 @@ mod tests {
         let atlas = DirectXAtlas::new(&device, &context);
         fill_cache(&atlas)?;
         let old = atlas.state.lock().backend.fast_pool.cache.lock().polychrome[0].texture.clone();
-        let limit = Instant::now() + super::IDLE_TIMEOUT + Duration::from_secs(5);
-        while atlas.state.lock().backend.fast_pool.retained_bytes() != (0, 0)
-            && Instant::now() < limit
-        {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert_released(&atlas);
+        let pump = super::IdlePump::new(&atlas);
+        let marker = mark_uploads(&context)?;
+        wait_for_idle(&atlas);
+        pump.flush_one(Duration::from_secs(5));
+        assert_submitted(&context, &marker)?;
 
         let bytes = make_pattern_bytes(600, 600, 17);
         let tile = atlas.state.lock().backend.insert(
@@ -949,6 +1121,40 @@ mod tests {
         )?;
         assert_ne!(d3d_texture(&atlas, &tile), old);
         assert_tile_pixels_match(&device, &context, &atlas, &tile, 600, 600, &bytes)
+    }
+
+    #[test]
+    fn idle_release_without_a_hook_needs_no_context() -> Result<()> {
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+        fill_cache(&atlas)?;
+        assert!(atlas.state.lock().backend.fast_pool.cache.lock().wake.upgrade().is_none());
+        wait_for_idle(&atlas);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_submissions_coalesce_per_device_and_expire_with_it() {
+        use std::sync::Arc;
+
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+        let pump = super::IdlePump::new(&atlas);
+        let wake = Arc::downgrade(&pump.registration);
+        super::request_flush(wake.clone());
+        super::request_flush(wake.clone());
+        pump.flush_one(Duration::ZERO);
+
+        super::request_flush(wake.clone());
+        let task = pump.tasks.try_recv().expect("later release must rearm");
+        assert!(!std::thread::spawn(task).join().unwrap());
+
+        super::request_flush(wake.clone());
+        let stale = pump.tasks.try_recv().expect("queued before device loss");
+        drop(pump.registration);
+        assert!(!stale());
+        super::request_flush(wake);
+        assert!(pump.tasks.try_recv().is_err());
     }
 
     #[test]
@@ -994,7 +1200,6 @@ mod tests {
     #[test]
     fn minimize_releases_cache_but_preserves_live_tiles() -> Result<()> {
         use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-        use windows::core::Interface as _;
 
         let (device, device_context) = warp();
         let adapter = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()? };
@@ -1011,8 +1216,10 @@ mod tests {
         fill_cache(&renderer.atlas)?;
         let tile = insert_polychrome(&renderer.atlas, 0, 1100, 600);
         let live = d3d_texture(&renderer.atlas, &tile);
+        let marker = mark_uploads(&devices.device_context)?;
         crate::fast::release_tiles(&mut renderer);
         assert_released(&renderer.atlas);
+        assert_submitted(&devices.device_context, &marker)?;
         assert_eq!(d3d_texture(&renderer.atlas, &tile), live);
         Ok(())
     }
@@ -1237,6 +1444,14 @@ mod tests {
             assert_eq!(lock.backend.fast_pool.cache.lock().staging.bytes(), 0);
         }
         assert_eq!(renderer.take_atlas_upload_stats_for_test(), (0, 0, 0, 0, 0));
+
+        atlas.remove(&image_key(1));
+        assert_eq!(atlas.state.lock().backend.fast_pool.retained_bytes(), (600 * 600 * 4, 0));
+        let pump = super::IdlePump::new(&atlas);
+        let marker = mark_uploads(&context).expect("mark unstaged upload");
+        wait_for_idle(&atlas);
+        pump.flush_one(Duration::from_secs(5));
+        assert_submitted(&context, &marker).expect("submit unstaged upload");
 
         assert!(renderer.set_polychrome_staging_for_test(true));
         renderer.reset_atlas_upload_stats_for_test();
