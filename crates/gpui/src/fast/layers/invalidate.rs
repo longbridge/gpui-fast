@@ -664,14 +664,14 @@ fn without_scroll_state(
     if !dependencies
         .states
         .iter()
-        .any(|(version, _)| version.id() == *id)
+        .any(|read| read.version.id() == *id)
     {
         return None;
     }
     let states: Vec<_> = dependencies
         .states
         .iter()
-        .filter(|(version, _)| version.id() != *id)
+        .filter(|read| read.version.id() != *id)
         .cloned()
         .collect();
     Some(RenderDependencies {
@@ -714,9 +714,9 @@ pub(crate) fn changed(
     cx.dependencies_changed(dependencies, window.inside_notified_view())
         || offset_read_changed(window, dependencies)
         || (!scrolled.is_empty()
-            && dependencies.states.iter().any(|(version, _)| {
-                Some(version.id()) != own_state
-                    && scrolled.contains(&ScrollSource::of_state(version))
+            && dependencies.states.iter().any(|read| {
+                Some(read.version.id()) != own_state
+                    && scrolled.contains(&ScrollSource::of_state(&read.version))
             }))
         || (!notified.is_empty()
             && dependencies

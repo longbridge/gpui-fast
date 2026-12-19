@@ -20,7 +20,7 @@
 //! the view around it: [`RebuildHandle`] holds it as an [`AnyView`] when it
 //! was placed as an entity or an `AnyView`, and [`Rebuild`] what it inherited.
 
-use crate::fast::dependencies::RenderDependencies;
+use crate::fast::dependencies::{RenderDependencies, StateRead, StateReadSpan};
 use crate::fast::layers::invalidate::{offset_read_changed, read_an_offset};
 use crate::fast::retained::{EnclosingRetained, OpenPaint};
 use crate::fast::retained::{
@@ -212,6 +212,8 @@ enum GapLayout {
 pub(crate) struct Splice {
     previous: usize,
     entity_updates: u64,
+    kept_states: Rc<[StateRead]>,
+    reads: Option<StateReadSpan>,
     gaps: Vec<Gap>,
     offset_readers: SmallVec<[usize; 4]>,
     /// This frame's layout claims, with each rebuilt gap replacing its old
@@ -389,6 +391,10 @@ impl Window {
             return None;
         }
 
+        let kept_states = cx.states_outside_gaps(
+            &record.dependencies.states,
+            gaps.iter().map(|&gap| &records[gap].dependencies),
+        )?;
         let offset_readers = self.copied_offset_readers(previous, gaps.iter().copied());
         let mut kept = kept_keys(
             &layout.keys,
@@ -425,8 +431,12 @@ impl Window {
         let mut built = Vec::with_capacity(gaps.len());
         let mut unchanged = true;
         let mut rebuild_ancestor = false;
+        let start = cx.state_read_position();
         for &gap in &gaps {
-            let (gap, gap_layout) = self.lay_out_gap(gap, cx)?;
+            let Some((gap, gap_layout)) = self.lay_out_gap(gap, cx) else {
+                rebuild_ancestor = true;
+                break;
+            };
             built.push(gap);
             // Stop before running any later writer. An intervening reader
             // in the ordinary layout walk must see only the first write.
@@ -448,13 +458,17 @@ impl Window {
             // far are taken over by their elements there, not built twice.
             self.layout_engine.as_mut().unwrap().release_kept(&kept);
             self.stash_gaps(built);
+            cx.discard_state_reads(cx.state_reads_since(start));
             return None;
         }
 
         self.next_frame
             .accessed_element_states
             .extend(element_states.iter().cloned());
-        cx.replay_dependencies(&self.rendered_frame.retained.records[previous].dependencies);
+        cx.replay_with_states(
+            &self.rendered_frame.retained.records[previous].dependencies,
+            &kept_states,
+        );
         let held = if unchanged {
             Vec::new()
         } else {
@@ -486,6 +500,8 @@ impl Window {
         Some(Splice {
             previous,
             entity_updates,
+            kept_states,
+            reads: cx.state_reads_since(start),
             gaps: built,
             offset_readers,
             layout,
@@ -561,18 +577,26 @@ impl Window {
         }
 
         let entity_updates = cx.entities.access_log.update_generation();
+        let kept_states = cx.states_outside_gaps(
+            &record.dependencies.states,
+            gaps.iter().map(|&gap| &records[gap].dependencies),
+        )?;
         let offset_readers = self.copied_offset_readers(previous, gaps.iter().copied());
         let gaps = gaps
             .into_iter()
             .map(|gap| self.cached_gap(gap, cx))
             .collect::<Option<Vec<_>>>()?;
-        // As in `splice_layout`: keep the reused parts' reads in the window's
-        // entity subscriptions and in any enclosing dependency recording.
-        cx.replay_dependencies(&self.rendered_frame.retained.records[previous].dependencies);
+        let start = cx.state_read_position();
+        cx.replay_with_states(
+            &self.rendered_frame.retained.records[previous].dependencies,
+            &kept_states,
+        );
         let writes_now = cx.entities.write_generation();
         Some(Splice {
             previous,
             entity_updates,
+            kept_states,
+            reads: cx.state_reads_since(start),
             gaps,
             offset_readers,
             layout,
@@ -874,7 +898,8 @@ impl Window {
 
     /// Hands the views [`Window::splice_layout`] built over to their elements,
     /// for a view that has to be built after all.
-    pub(crate) fn abandon_splice(&mut self, splice: Splice) {
+    pub(crate) fn abandon_splice(&mut self, splice: Splice, cx: &App) {
+        cx.discard_state_reads(splice.reads);
         self.stash_gaps(splice.gaps);
     }
 
@@ -918,13 +943,14 @@ impl Window {
     pub(crate) fn splice_prepaint(
         &mut self,
         id: &GlobalElementId,
-        splice: Splice,
+        mut splice: Splice,
         cx: &mut App,
     ) -> Option<ViewPrepaint> {
         if splice.offset_readers.is_empty() {
             return self.try_splice_prepaint(id, splice, cx).ok();
         }
         if self.copied_offset_changed(splice.previous, &splice.offset_readers) {
+            cx.discard_state_reads(splice.reads);
             self.stash_unpainted_layout_gaps(splice.gaps);
             return None;
         }
@@ -944,6 +970,8 @@ impl Window {
         // Cached gaps first execute view code during prepaint. If it
         // invalidates a copied offset, retry via the ordinary ancestor walk.
         let layer_start = self.retained_state.splice_layer_undo.len();
+        let layout_reads = splice.reads.take();
+        let prepaint_start = cx.state_read_position();
         let retryable = mem::replace(&mut self.retained_state.retryable_splice, true);
         let result = self.transact(|window| window.try_splice_prepaint(id, splice, cx));
         self.retained_state.retryable_splice = retryable;
@@ -956,6 +984,8 @@ impl Window {
                 Some(prepaint)
             }
             Err(gaps) => {
+                cx.discard_state_reads(layout_reads);
+                cx.discard_state_reads(cx.state_reads_since(prepaint_start));
                 let carries = self.retained_state.splice_layer_undo.drain(layer_start..);
                 for (id, restore) in carries.rev() {
                     if let Some(layer) = self.fast_layers.layers.get_mut(&id) {
@@ -1000,6 +1030,7 @@ impl Window {
     ) -> Result<ViewPrepaint, Vec<Gap>> {
         let Splice {
             previous,
+            kept_states,
             mut gaps,
             offset_readers,
             layout,
@@ -1153,6 +1184,7 @@ impl Window {
         let mut dependencies = self.rendered_frame.retained.records[previous]
             .dependencies
             .written_up_to(writes_now);
+        dependencies.states = kept_states;
         // Advance only the aggregate; each view keeps its own read checkpoint.
         dependencies.updates = entity_updates;
         for gap in &gaps {
@@ -1163,7 +1195,7 @@ impl Window {
                 dependencies = dependencies.union(&gap_record.dependencies);
             }
         }
-        // The union only grows: a view that is spliced frame after frame would
+        // The entity union only grows: a view spliced frame after frame would
         // keep every entity the views in it ever read, and replay them all on
         // every frame. Those that were released cannot change, so they go.
         let previous_dependencies = &self.rendered_frame.retained.records[previous].dependencies;

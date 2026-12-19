@@ -234,6 +234,7 @@ mod uniform {
         decision, draw, expanded_quads, extended_frames, fractional_deltas, held_rows, open_at,
         row_color, wheel, wheel_deltas, with_window,
     };
+    use crate::fast::dependencies::{StateVersion, note_state_read};
     use crate::{
         AnyWindowHandle, Context, IntoElement, ParentElement as _, Render, Styled as _,
         TestAppContext, Window, WindowHandle, div, px, rgb,
@@ -247,6 +248,7 @@ mod uniform {
         pub(super) count: usize,
         pub(super) row_height: f32,
         tint: bool,
+        row_state: Option<StateVersion>,
         background: crate::Hsla,
         pub(super) rendered: Rc<RefCell<Vec<Range<usize>>>>,
     }
@@ -260,7 +262,12 @@ mod uniform {
                 crate::uniform_list(
                     "list",
                     self.count,
-                    cx.processor(move |_, range: Range<usize>, _, _| {
+                    cx.processor(move |page, range: Range<usize>, _, cx| {
+                        if range.contains(&5)
+                            && let Some(state) = &page.row_state
+                        {
+                            note_state_read(cx, state);
+                        }
                         rendered.borrow_mut().push(range.clone());
                         range
                             .map(|row| {
@@ -298,6 +305,7 @@ mod uniform {
             count,
             row_height,
             tint: false,
+            row_state: None,
             background: rgb(0xffffff).into(),
             rendered: log,
         });
@@ -321,6 +329,39 @@ mod uniform {
         assert_eq!(decision(cx, window), Some(Decision::Bypass));
         wheel(cx, window, -ROW_HEIGHT);
         assert_eq!(decision(cx, window), Some(Decision::Repaint));
+    }
+
+    #[crate::test]
+    fn extending_a_list_counts_a_held_rows_state_once(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (handle, log) = page(cx, 1000);
+        let window = handle.into();
+        let state = StateVersion::default();
+        handle
+            .update(cx, |page, _, _| page.row_state = Some(state.clone()))
+            .unwrap();
+        promote(cx, window);
+        let reads = |cx: &mut TestAppContext| {
+            with_window(cx, window, |window, _| {
+                let layer = window.fast_layers.layers.values().next().unwrap();
+                let record = layer.record.as_ref().unwrap();
+                record.dependencies.state_read_count(&state)
+            })
+        };
+        assert_eq!(reads(cx), 1);
+        rendered_rows(&log);
+        let before = extended_frames();
+        for _ in 0..3 {
+            wheel(cx, window, -ROW_HEIGHT);
+            assert_eq!(decision(cx, window), Some(Decision::Composite));
+            let added = rendered_rows(&log);
+            assert!(!added.is_empty());
+            assert!(added.iter().all(|range| !range.contains(&5)));
+        }
+        assert_eq!(extended_frames() - before, 3);
+        assert_eq!(reads(cx), 1, "extending counted a held row again");
     }
 
     /// A uniform list whose row 1 hosts a native surface, as a web view in a

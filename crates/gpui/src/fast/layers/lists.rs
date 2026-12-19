@@ -2968,9 +2968,11 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
     let old = layer.record.take();
     let generation = layer.next_generation();
     let dependencies = match (&old, frame.mode) {
+        // keep_reads replayed the old states before any new rows read theirs.
+        // Keep the earlier checkpoints without adding those reads twice.
         (Some(old), Mode::Extend) => old
             .dependencies
-            .union(&frame.dependencies)
+            .union_with_states(&frame.dependencies, frame.dependencies.states.clone())
             .union(&paint_dependencies),
         _ => frame.dependencies.union(&paint_dependencies),
     };

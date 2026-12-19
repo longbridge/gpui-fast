@@ -253,6 +253,7 @@ mod ancestor_reuse {
 /// The views a view drawn from last frame copies beside the views built
 /// again in it come out as they would if it were built again.
 mod copied_beside_gaps {
+    use crate::fast::dependencies::{StateVersion, note_state_read};
     use crate::{
         AnyView, App, AppContext as _, Context, Entity, Hsla, IntoElement, ParentElement as _,
         Render, ScrollHandle, StyleRefinement, Styled as _, TestAppContext, VisualTestContext,
@@ -534,6 +535,77 @@ mod copied_beside_gaps {
         assert_eq!(drawn, redraw(cx));
     }
 
+    struct VersionedSwatch(StateVersion);
+
+    impl Render for VersionedSwatch {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            note_state_read(cx, &self.0);
+            div().size(px(24.)).bg(rgb(0x100 + self.0.get() as u32))
+        }
+    }
+
+    #[crate::test]
+    fn moving_a_child_counts_its_state_once(cx: &mut TestAppContext) {
+        let state = StateVersion::default();
+        let sibling = StateVersion::default();
+        let child = cx.new(|_| VersionedSwatch(state.clone()));
+        let spacer = cx.new(|_| Swatch { value: 0x200 });
+        let last = cx.new(|_| VersionedSwatch(sibling.clone()));
+        let (root, cx) = cx.add_window_view(|_, _| Row {
+            views: vec![
+                (child.into(), false),
+                (spacer.into(), false),
+                (last.into(), false),
+            ],
+        });
+        draw(cx);
+        draw(cx);
+        cx.update(|window, cx| {
+            root.update(cx, |row, cx| {
+                row.views.swap(0, 1);
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            let records = &window.rendered_frame.retained.records;
+            let parent = records
+                .iter()
+                .find(|r| crate::fast::splice::view_entity(&r.id) == Some(root.entity_id()))
+                .unwrap();
+            assert_eq!(parent.dependencies.state_read_count(&sibling), 1);
+            assert_eq!(
+                parent.dependencies.state_read_count(&state),
+                1,
+                "the moved child left a layout read"
+            );
+        });
+    }
+
+    #[crate::test]
+    fn a_cached_row_keeps_the_state_read_by_its_rebuilt_child(cx: &mut TestAppContext) {
+        let version = StateVersion::default();
+        let child = cx.new(|_| VersionedSwatch(version.clone()));
+        let renders = Rc::new(Cell::new(0));
+        let row = cx.new(|_| CountedRow {
+            row: Row {
+                views: vec![(child.into(), true)],
+            },
+            renders: renders.clone(),
+        });
+        let (root, cx) = cx.add_window_view(|_, _| CachedRow { row });
+        draw(cx);
+        assert!(painted(&draw(cx), 0x100));
+        let before = renders.get();
+
+        version.bump();
+        assert!(painted(&draw(cx), 0x101));
+        assert_eq!(renders.get(), before, "the row spliced around its child");
+
+        // Make the window visit the clean cached row again.
+        let drawn = draw_after(cx, |_, cx| root.update(cx, |_, cx| cx.notify()));
+        assert!(painted(&drawn, 0x101));
+        assert_eq!(renders.get() - before, 0, "the clean row rendered again");
+    }
+
     fn check_offset_splice(cx: &mut TestAppContext, offset: u32) {
         for cached in [false, true] {
             let scroll = ScrollHandle::new();
@@ -588,6 +660,55 @@ mod copied_beside_gaps {
     #[crate::test]
     fn a_gap_changing_a_copied_offset_rebuilds_the_ancestor(cx: &mut TestAppContext) {
         check_offset_splice(cx, 7);
+    }
+
+    #[crate::test]
+    fn an_abandoned_splice_counts_only_the_retry(cx: &mut TestAppContext) {
+        for cached in [false, true] {
+            let state = StateVersion::default();
+            let swatch = cx.new(|_| VersionedSwatch(state.clone()));
+            let scroll = ScrollHandle::new();
+            let setter = cx.new(|_| Setter {
+                scroll: scroll.clone(),
+                value: 0,
+            });
+            let reader = cx.new(|_| Reader { scroll });
+            let row = cx.new(|_| Row {
+                views: vec![
+                    (swatch.clone().into(), cached),
+                    (setter.clone().into(), cached),
+                    (reader.into(), cached),
+                ],
+            });
+            let (root, cx) = cx.add_window_view(|_, _| Row {
+                views: vec![(row.into(), cached)],
+            });
+            draw(cx);
+            draw(cx);
+            cx.update(|window, cx| {
+                root.update(cx, |_, cx| cx.notify());
+                // Layout takes over a prebuilt gap. A cached splice instead
+                // replays the clean swatch before the setter forces a retry.
+                if !cached {
+                    swatch.update(cx, |_, cx| cx.notify());
+                }
+                setter.update(cx, |setter, cx| {
+                    setter.value = 7;
+                    cx.notify();
+                });
+                window.draw(cx).clear(cx);
+                let records = &window.rendered_frame.retained.records;
+                let parent = records
+                    .iter()
+                    .find(|r| crate::fast::splice::view_entity(&r.id) == Some(root.entity_id()))
+                    .unwrap();
+                assert_eq!(
+                    parent.dependencies.state_read_count(&state),
+                    1,
+                    "the abandoned splice left a state read (cached: {cached})"
+                );
+            });
+        }
     }
 
     crate::actions!(splice_test, [ActivateRow]);
@@ -1044,6 +1165,7 @@ mod copied_beside_gaps {
 /// nested in it made, unless a view one of them holds has to be built again
 /// too.
 mod deferred_beside_gaps {
+    use crate::fast::dependencies::{StateVersion, note_state_read};
     use crate::{
         AnyView, AppContext as _, Context, Entity, Hsla, IntoElement, ParentElement as _, Render,
         StyleRefinement, Styled as _, TestAppContext, VisualTestContext, Window, canvas, deferred,
@@ -1054,9 +1176,13 @@ mod deferred_beside_gaps {
     /// A square of the colour `value`.
     struct Swatch {
         value: u32,
+        state: Option<StateVersion>,
     }
     impl Render for Swatch {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if let Some(state) = &self.state {
+                note_state_read(cx, state);
+            }
             div().size(px(24.)).bg(rgb(self.value))
         }
     }
@@ -1170,7 +1296,10 @@ mod deferred_beside_gaps {
     /// row too, if `cached`, and draws it twice.
     fn open(cx: &mut TestAppContext, cached: bool) -> (Views, &mut VisualTestContext) {
         let renders = Rc::new(Cell::new(0));
-        let gap = cx.new(|_| Swatch { value: 0x100 });
+        let gap = cx.new(|_| Swatch {
+            value: 0x100,
+            state: None,
+        });
         let model = cx.new(|_| 0x200u32);
         let held = cx.new(|_| ModelSwatch {
             model: model.clone(),
@@ -1270,6 +1399,59 @@ mod deferred_beside_gaps {
             }
             assert_eq!(drawn, redraw(cx), "cached: {cached}");
         }
+    }
+
+    #[crate::test]
+    fn a_cached_row_keeps_a_deferred_read_after_its_gap_stops_reading(cx: &mut TestAppContext) {
+        let state = StateVersion::default();
+        let swatch = |value| Swatch {
+            value,
+            state: Some(state.clone()),
+        };
+        let gap = cx.new(|_| swatch(0x100));
+        let held = cx.new(|_| swatch(0x200));
+        let renders = Rc::new(Cell::new(0));
+        let row = cx.new(|cx| Row {
+            gap: gap.clone(),
+            held: vec![held.into()],
+            popup: cx.new(|_| Popup { value: 0x300 }),
+            cached: true,
+            renders: renders.clone(),
+        });
+        let id = row.entity_id();
+        let (_, cx) = cx.add_window_view(|_, _| CachedRow { row });
+        draw(cx);
+        assert!(painted(&draw(cx), 0x200));
+        let before = renders.get();
+
+        gap.update(cx, |gap, cx| {
+            gap.state = None;
+            gap.value = 0x101;
+            cx.notify();
+        });
+        let drawn = draw(cx);
+        assert!(painted(&drawn, 0x101));
+        assert!(painted(&drawn, 0x200));
+        assert_eq!(renders.get(), before, "the row spliced around its gap");
+
+        // The deferred view has its own invalidation check. Check the row's
+        // aggregate directly, before that view can cause another rebuild.
+        cx.update(|window, _| {
+            let row = window
+                .rendered_frame
+                .retained
+                .records
+                .iter()
+                .find(|record| crate::fast::splice::view_entity(&record.id) == Some(id))
+                .unwrap();
+            let reads = row
+                .dependencies
+                .states
+                .iter()
+                .filter(|read| read.version.id() == state.id() && read.at == 0)
+                .count();
+            assert_eq!(reads, 1, "the row lost its deferred state read");
+        });
     }
 
     /// A view held by a deferred draw that the row made itself, notified
