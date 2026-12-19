@@ -1453,7 +1453,7 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
-        if crate::fast::frame::record_frame(self, scene, frame_view, size, clear_color)?.is_some() {
+        if crate::fast::frame::record_frame(self, scene, frame_view, size, clear_color)? {
             return Ok(());
         }
         let mut instance_offset = 0;
