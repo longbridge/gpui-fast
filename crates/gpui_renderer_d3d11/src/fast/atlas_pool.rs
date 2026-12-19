@@ -212,17 +212,22 @@ impl AtlasPool {
     // If the timer cannot be created, bypass pooling and staging.
     fn active(&self, retain: bool) -> Option<MutexGuard<'_, Cache>> {
         let mut cache = self.cache.lock();
-        if cache.deadline.is_none() && (!retain || !schedule(&self.cache, IDLE_TIMEOUT)) {
+        if !retain && cache.deadline.is_none() {
             return None;
         }
+        (self.refresh(&mut cache) && retain).then_some(cache)
+    }
+
+    fn refresh(&self, cache: &mut Cache) -> bool {
+        if cache.deadline.is_none() && !schedule(&self.cache, IDLE_TIMEOUT) {
+            return false;
+        }
         cache.deadline = Some(Instant::now() + IDLE_TIMEOUT);
-        retain.then_some(cache)
+        true
     }
 
     pub(crate) fn recycle(&mut self, texture: DirectXAtlasTexture) {
-        let Some(mut cache) = self.active(true) else {
-            return;
-        };
+        let mut cache = self.cache.lock();
         let (pool, max_pool) = match texture.id.kind {
             AtlasTextureKind::Monochrome => (&mut cache.monochrome, MAX_MONOCHROME_POOL),
             AtlasTextureKind::Polychrome => (&mut cache.polychrome, MAX_POLYCHROME_POOL),
@@ -241,6 +246,10 @@ impl AtlasPool {
                 texture: texture.texture,
                 view: texture.view,
             });
+            if !self.refresh(&mut cache) {
+                // No wake is pending. Do not retain the new page indefinitely.
+                *cache = Cache::default();
+            }
             return;
         }
         #[cfg(test)]
@@ -294,6 +303,10 @@ fn schedule(cache: &Arc<Mutex<Cache>>, delay: Duration) -> bool {
     true
 }
 
+fn remaining(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline.checked_duration_since(now).filter(|delay| !delay.is_zero())
+}
+
 unsafe extern "system" fn on_idle(
     _: PTP_CALLBACK_INSTANCE,
     context: *mut std::ffi::c_void,
@@ -305,7 +318,7 @@ unsafe extern "system" fn on_idle(
     if let Some(cache) = weak.upgrade() {
         let mut entries = cache.lock();
         if let Some(deadline) = entries.deadline
-            && let Some(delay) = deadline.checked_duration_since(Instant::now())
+            && let Some(delay) = remaining(deadline, Instant::now())
             && schedule(&cache, delay)
         {
             return;
@@ -753,10 +766,13 @@ mod tests {
 
         assert_eq!(4096 * 2048 * 4, MAX_POOLED_TEXTURE_BYTES);
         let _over_limit = insert_polychrome(&atlas, 2, 4096, 2049);
+        // Isolate recycling from the timer created by the staged upload.
+        atlas.state.lock().backend.fast_pool.clear();
         atlas.remove(&image_key(2));
         {
             let mut lock = atlas.state.lock();
             assert!(lock.backend.fast_pool.cache.lock().polychrome.is_empty());
+            assert!(lock.backend.fast_pool.cache.lock().deadline.is_none());
             assert_eq!(lock.backend.fast_pool.take_freed_bytes(), 4096 * 2049 * 4);
         }
 
@@ -895,6 +911,15 @@ mod tests {
         assert!(cache.staging.small.is_empty());
         assert!(cache.staging.large.is_empty());
         assert!(cache.deadline.is_none());
+    }
+
+    #[test]
+    fn only_future_deadlines_rearm_the_timer() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(1);
+        assert_eq!(super::remaining(later, now), Some(Duration::from_millis(1)));
+        assert_eq!(super::remaining(now, now), None);
+        assert_eq!(super::remaining(now, later), None);
     }
 
     #[test]
