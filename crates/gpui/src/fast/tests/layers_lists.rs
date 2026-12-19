@@ -2671,6 +2671,236 @@ mod list {
         }
     }
 
+    #[crate::test]
+    fn stationary_edits_do_not_promote_a_list(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let state = ListState::new(30, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, _) = page(cx, state);
+        let window: AnyWindowHandle = handle.into();
+        assert!(!composites(cx, window));
+
+        for step in 0..3 {
+            change_and_draw(cx, handle, |page| page.state.splice(2..2, 1));
+            assert!(!composites(cx, window), "splice step {step}");
+            with_window(cx, window, |window, _| {
+                assert!(window.fast_layers.layers.is_empty(), "splice step {step}");
+            });
+        }
+
+        for step in 0..3 {
+            change_and_draw(cx, handle, |page| page.state.remeasure_items(1..2));
+            assert!(!composites(cx, window), "remeasure step {step}");
+            with_window(cx, window, |window, _| {
+                assert!(
+                    window.fast_layers.layers.is_empty(),
+                    "remeasure step {step}"
+                );
+            });
+        }
+    }
+
+    #[crate::test]
+    fn wheel_and_scrollbar_drag_promote_on_frame_two(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (handle, _) = page(
+            cx,
+            ListState::new(30, ListAlignment::Top, px(0.)).measure_all(),
+        );
+        let window: AnyWindowHandle = handle.into();
+        wheel(cx, window, -20.);
+        assert_eq!(decision(cx, window), Some(Decision::Bypass));
+        wheel(cx, window, -20.);
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        wheel(cx, window, -20.);
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+
+        let (handle, _) = page(
+            cx,
+            ListState::new(30, ListAlignment::Top, px(0.)).measure_all(),
+        );
+        let window: AnyWindowHandle = handle.into();
+        drag_scrollbar(cx, handle, 20.);
+        assert_eq!(decision(cx, window), Some(Decision::Bypass));
+        drag_scrollbar(cx, handle, 40.);
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        drag_scrollbar(cx, handle, 60.);
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+    }
+
+    #[crate::test]
+    fn scroll_by_promotes_on_consecutive_frames(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let state = ListState::new(30, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, _) = page(cx, state.clone());
+        let window: AnyWindowHandle = handle.into();
+        state.scroll_by(px(12.));
+        draw(cx, window);
+        assert_eq!(decision(cx, window), Some(Decision::Bypass));
+        state.scroll_by(px(12.));
+        draw(cx, window);
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        state.scroll_by(px(12.));
+        draw(cx, window);
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+
+        let (handle, _) = page(
+            cx,
+            ListState::new(30, ListAlignment::Top, px(0.)).measure_all(),
+        );
+        let window: AnyWindowHandle = handle.into();
+        change_and_draw(cx, handle, |page| page.state.scroll_by(px(12.)));
+        assert_eq!(decision(cx, window), Some(Decision::Bypass));
+        change_and_draw(cx, handle, |page| page.state.scroll_by(px(12.)));
+        assert_eq!(decision(cx, window), Some(Decision::Repaint));
+        change_and_draw(cx, handle, |page| page.state.scroll_by(px(12.)));
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+    }
+
+    #[crate::test]
+    fn scroll_by_clamped_at_end_does_not_promote(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let state = ListState::new(30, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, _) = page(cx, state.clone());
+        let window: AnyWindowHandle = handle.into();
+        state.scroll_to_end();
+        draw(cx, window);
+        let end_top = state.logical_scroll_top();
+        assert_eq!(state.is_scrolled_to_end(), Some(true));
+        assert!(!composites(cx, window));
+
+        for step in 0..2 {
+            state.scroll_by(px(20.));
+            draw(cx, window);
+            assert_eq!(state.logical_scroll_top(), end_top, "end step {step}");
+            assert!(!composites(cx, window), "end step {step}");
+            with_window(cx, window, |window, _| {
+                assert!(window.fast_layers.layers.is_empty(), "end step {step}");
+            });
+        }
+
+        let state = ListState::new(30, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, _) = page(cx, state.clone());
+        let window: AnyWindowHandle = handle.into();
+        // Row 26 starts at 770 px; 790 px is 10 px before the 800 px end.
+        state.scroll_to(crate::ListOffset {
+            item_ix: 26,
+            offset_in_item: px(20.),
+        });
+        draw(cx, window);
+        assert!(!composites(cx, window));
+
+        state.scroll_by(px(30.));
+        draw(cx, window);
+        assert_eq!(state.logical_scroll_top(), end_top);
+        assert_eq!(decision(cx, window), Some(Decision::Bypass));
+
+        state.scroll_by(px(30.));
+        draw(cx, window);
+        assert_eq!(state.logical_scroll_top(), end_top);
+        assert!(!composites(cx, window));
+        assert_eq!(decision(cx, window), Some(Decision::Bypass));
+
+        let state = ListState::new(30, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, _) = page(cx, state.clone());
+        let window: AnyWindowHandle = handle.into();
+        for step in 0..2 {
+            state.scroll_by(px(-20.));
+            draw(cx, window);
+            assert_eq!(
+                state.logical_scroll_top(),
+                crate::ListOffset::default(),
+                "top step {step}"
+            );
+            assert!(!composites(cx, window), "top step {step}");
+            with_window(cx, window, |window, _| {
+                assert!(window.fast_layers.layers.is_empty(), "top step {step}");
+            });
+        }
+    }
+
+    #[crate::test]
+    fn one_shot_scroll_jumps_do_not_promote_a_list(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let state = ListState::new(30, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, _) = page(cx, state.clone());
+        let window: AnyWindowHandle = handle.into();
+        for ix in 1..=3 {
+            state.scroll_to(crate::ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+            draw(cx, window);
+            assert_eq!(state.logical_scroll_top().item_ix, ix);
+            assert!(!composites(cx, window), "scroll_to {ix}");
+            with_window(cx, window, |window, _| {
+                assert!(window.fast_layers.layers.is_empty(), "scroll_to {ix}");
+            });
+        }
+
+        let state = ListState::new(30, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, _) = page(cx, state.clone());
+        let window: AnyWindowHandle = handle.into();
+        for ix in 4..=6 {
+            state.scroll_to_reveal_item(ix);
+            draw(cx, window);
+            assert!(!composites(cx, window), "reveal {ix}");
+            with_window(cx, window, |window, _| {
+                assert!(window.fast_layers.layers.is_empty(), "reveal {ix}");
+            });
+        }
+        assert!(state.logical_scroll_top().item_ix > 0);
+
+        let state = ListState::new(30, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, _) = page(cx, state.clone());
+        let window: AnyWindowHandle = handle.into();
+        state.scroll_to_end();
+        draw(cx, window);
+        assert!(!composites(cx, window));
+        for step in 0..3 {
+            let count = state.item_count();
+            change_and_draw(cx, handle, |page| {
+                page.state.splice(count..count, 1);
+                page.state.scroll_to_end();
+            });
+            assert_eq!(state.is_scrolled_to_end(), Some(true), "end step {step}");
+            assert!(!composites(cx, window), "end step {step}");
+            with_window(cx, window, |window, _| {
+                assert!(window.fast_layers.layers.is_empty(), "end step {step}");
+            });
+        }
+
+        let state = ListState::new(30, ListAlignment::Top, px(0.)).measure_all();
+        let (handle, _) = page(cx, state.clone());
+        let window: AnyWindowHandle = handle.into();
+        change_and_draw(cx, handle, |page| {
+            page.state.set_follow_mode(crate::FollowMode::Tail);
+        });
+        assert!(state.is_following_tail());
+        assert!(!composites(cx, window));
+        for step in 0..3 {
+            let count = state.item_count();
+            change_and_draw(cx, handle, |page| {
+                page.state.splice(count..count, 1);
+            });
+            assert!(state.is_following_tail(), "tail step {step}");
+            assert_eq!(state.is_scrolled_to_end(), Some(true), "tail step {step}");
+            assert!(!composites(cx, window), "tail step {step}");
+            with_window(cx, window, |window, _| {
+                assert!(window.fast_layers.layers.is_empty(), "tail step {step}");
+            });
+        }
+    }
+
     /// A cache a row of a [`DrawCachePage`] fills as it is prepainted and
     /// painted, as a chart's path cache is.
     struct DrawCache {

@@ -1860,6 +1860,53 @@ pub(crate) fn begin_list(
     }
 }
 
+/// Whether a change of a list's scroll anchor comes from a continuous scroll
+/// (which counts toward promoting the list to a scroll layer) or a one-off
+/// jump or layout adjustment (which does not).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scroll {
+    Continuous,
+    Jump,
+}
+
+/// Notes a list scroll anchor update before `state.scroll_anchor` is replaced.
+/// Continuous scrolls clamp the old and new positions against known item
+/// heights, as the wheel listener does, and report a scroll when the clamped
+/// position moves; jumps do not count toward scroll layer promotion.
+pub(crate) fn note_scroll_anchor(
+    state: &crate::StateInner,
+    position: Option<crate::ListOffset>,
+    kind: Scroll,
+) {
+    if kind != Scroll::Continuous {
+        return;
+    }
+    let old_y = state.scroll_top(&state.logical_scroll_top());
+    let new_offset = position.unwrap_or_else(|| match state.alignment {
+        crate::ListAlignment::Top => crate::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        },
+        crate::ListAlignment::Bottom => crate::ListOffset {
+            item_ix: state.items.summary().count,
+            offset_in_item: px(0.),
+        },
+    });
+    let new_y = state.scroll_top(&new_offset);
+    let clamp = |y: Pixels| match state.last_layout_bounds {
+        Some(bounds) => {
+            let padding = state.last_padding.unwrap_or_default();
+            let content_height = state.items.summary().height + padding.top + padding.bottom;
+            let scroll_max = (content_height - bounds.size.height).max(px(0.));
+            y.clamp(px(0.), scroll_max)
+        }
+        None => y.max(px(0.)),
+    };
+    if clamp(old_y) != clamp(new_y) {
+        invalidate::note_list_continuous_scroll(&state.version);
+    }
+}
+
 /// Notes that whether the `list` of `state` is scrolled to its end was read,
 /// as [`crate::ListState::is_scrolled_to_end`] reads it, and what it was (see
 /// [`invalidate::note_at_end_read`]).
