@@ -3410,6 +3410,110 @@ mod list {
             }
         );
     }
+
+    #[crate::test]
+    fn a_scrolled_plain_list_with_layers_inactive_does_not_repaint_cached_parent(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        struct Sibling;
+
+        impl Render for Sibling {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(10.)).h(px(10.))
+            }
+        }
+
+        struct CachedParent {
+            list: Entity<ListPage>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for CachedParent {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let style = crate::StyleRefinement::default().size_full();
+                div().size_full().child(self.list.clone().cached(style))
+            }
+        }
+
+        struct Root {
+            parent: Entity<CachedParent>,
+            sibling: Entity<Sibling>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let parent_style = crate::StyleRefinement::default()
+                    .w(px(VIEWPORT_WIDTH))
+                    .h(px(VIEWPORT_HEIGHT));
+                let sibling_style = crate::StyleRefinement::default().w(px(10.)).h(px(10.));
+                div()
+                    .flex()
+                    .size_full()
+                    .child(self.parent.clone().cached(parent_style))
+                    .child(self.sibling.clone().cached(sibling_style))
+            }
+        }
+
+        for mode in ["layers_off", "a11y_active"] {
+            let state = ListState::new(100, ListAlignment::Top, px(0.)).measure_all();
+            let parent_renders = Rc::new(Cell::new(0));
+            let sibling = cx.new(|_| Sibling);
+            let list = cx.new(|_| ListPage {
+                state: state.clone(),
+                rendered: Rc::new(RefCell::new(Vec::new())),
+            });
+            let parent = cx.new(|_| CachedParent {
+                list,
+                renders: parent_renders.clone(),
+            });
+            let root_sibling = sibling.clone();
+            let window = cx.add_window(move |window, _| {
+                if mode == "layers_off" {
+                    window.set_scroll_layers(false);
+                } else {
+                    window.set_a11y_active_for_tests(true);
+                }
+                Root {
+                    parent,
+                    sibling: root_sibling,
+                }
+            });
+            let window: AnyWindowHandle = window.into();
+            open_at(cx, window, 1.);
+            parent_renders.set(0);
+
+            for _ in 0..3 {
+                wheel(cx, window, -20.);
+            }
+            assert!(
+                state.logical_scroll_top().item_ix > 0,
+                "mode {mode}: list should have scrolled"
+            );
+            with_window(cx, window, |window, _| {
+                assert!(
+                    window.fast_layers.layers.is_empty(),
+                    "mode {mode}: list layers should be inactive"
+                );
+            });
+            assert_eq!(
+                parent_renders.get(),
+                0,
+                "mode {mode}: cached parent should splice around scrolled list"
+            );
+
+            sibling.update(cx, |_, cx| cx.notify());
+            draw(cx, window);
+            assert_eq!(
+                parent_renders.get(),
+                0,
+                "mode {mode}: cached parent rendered when sibling notified after list wheel"
+            );
+        }
+    }
 }
 
 /// Lists whose rows hand the frame more than what they draw: hitboxes,

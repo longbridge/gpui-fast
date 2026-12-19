@@ -1783,7 +1783,7 @@ impl Element for List {
         let fast_viewport = bounds.size;
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
-        let mut fast_wheel = crate::fast::page_wheel::ListWheelScroll::new(window, &self.state);
+        let mut fast_wheel = crate::fast::page_wheel::ListWheelScroll::new(window);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 crate::fast::page_wheel::ListWheelScroll::accumulate(&mut fast_wheel, event.delta);

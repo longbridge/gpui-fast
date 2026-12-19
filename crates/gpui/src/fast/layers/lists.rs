@@ -39,8 +39,8 @@
 
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, ElementId, EntityId, GlobalElementId,
-    Hitbox, HitboxId, PaintIndex, Pixels, Point, PrepaintStateIndex, Rgba, ScaledPixels, Scene,
-    Size, TextStyle, Window,
+    Hitbox, HitboxId, PaintIndex, PathHash, Pixels, Point, PrepaintStateIndex, Rgba, ScaledPixels,
+    Scene, Size, TextStyle, Window,
     fast::{
         dependencies::{DependencyRecording, RenderDependencies, StateVersion},
         layers::{
@@ -1698,24 +1698,22 @@ fn frame_mut<'a>(window: &'a mut Window, id: &GlobalElementId) -> Option<&'a mut
         .and_then(|layer| layer.rows.frame.as_mut())
 }
 
+fn list_id_tail(version: &StateVersion) -> ElementId {
+    ElementId::NamedInteger(LIST_ID_NAME.into(), version.id() as u64)
+}
+
 /// The id a `list` whose state `version` counts changes of has: the id of
 /// the elements around it, and its state.
 fn list_id(window: &Window, version: &StateVersion) -> GlobalElementId {
     let mut path: Vec<ElementId> = window.element_id_stack.to_vec();
-    path.push(ElementId::NamedInteger(
-        LIST_ID_NAME.into(),
-        version.id() as u64,
-    ));
+    path.push(list_id_tail(version));
     GlobalElementId::new(&path)
 }
 
-/// The standalone placement captured when a list's wheel listener is painted,
-/// or `None` when painted inside an enclosing scroll layer.
-pub(crate) fn wheel_placement(
-    window: &Window,
-    state: &crate::ListState,
-) -> Option<GlobalElementId> {
-    (COMPILED && !paint::inside_layer(window)).then(|| list_id(window, &state.0.borrow().version))
+/// The standalone placement hash captured when a list's wheel listener is
+/// painted, or `None` when painted inside an enclosing scroll layer.
+pub(crate) fn wheel_placement(window: &Window) -> Option<PathHash> {
+    (COMPILED && !paint::inside_layer(window)).then(|| window.element_id_stack.hash())
 }
 
 /// Notes a wheel scroll of the list whose state `version` counts changes of,
@@ -1726,7 +1724,9 @@ pub(crate) fn note_wheel(
     wheel: &crate::fast::page_wheel::ListWheelScroll,
     view: EntityId,
 ) {
-    invalidate::note_list_scrolled(window, version, wheel.placement(), view);
+    let parent = wheel.placement();
+    let placement = parent.map(|parent| parent.extend(&list_id_tail(version)));
+    invalidate::note_list_scrolled(window, version, placement, view);
 }
 
 /// What the ids of the elements and views inside the scroll container `id`

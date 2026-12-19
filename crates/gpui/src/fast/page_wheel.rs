@@ -1,6 +1,4 @@
-use crate::{
-    GlobalElementId, ListState, Overflow, Pixels, Point, ScrollDelta, Size, Window, point, px,
-};
+use crate::{Overflow, PathHash, Pixels, Point, ScrollDelta, Size, Window, point, px};
 
 impl ScrollDelta {
     /// Converts this scroll delta into pixels for the target scroll viewport.
@@ -77,19 +75,19 @@ pub(crate) struct ListWheelScroll {
     delta: ScrollDelta,
     base: Option<Pixels>,
     top: Option<Pixels>,
-    placement: Option<GlobalElementId>,
+    placement: Option<PathHash>,
 }
 
 impl ListWheelScroll {
-    pub(crate) fn new(window: &Window, state: &ListState) -> Self {
+    pub(crate) fn new(window: &Window) -> Self {
         Self {
-            placement: crate::fast::layers::lists::wheel_placement(window, state),
+            placement: crate::fast::layers::lists::wheel_placement(window),
             ..Self::default()
         }
     }
 
-    pub(crate) fn placement(&self) -> Option<&GlobalElementId> {
-        self.placement.as_ref()
+    pub(crate) fn placement(&self) -> Option<PathHash> {
+        self.placement
     }
 
     pub(crate) fn accumulate(&mut self, delta: ScrollDelta) {
