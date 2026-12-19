@@ -903,7 +903,12 @@ mod tests {
         let atlas = DirectXAtlas::new(&device, &context);
         fill_cache(&atlas)?;
         let old = atlas.state.lock().backend.fast_pool.cache.lock().polychrome[0].texture.clone();
-        std::thread::sleep(super::IDLE_TIMEOUT + Duration::from_secs(1));
+        let limit = Instant::now() + super::IDLE_TIMEOUT + Duration::from_secs(5);
+        while atlas.state.lock().backend.fast_pool.retained_bytes() != (0, 0)
+            && Instant::now() < limit
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert_released(&atlas);
 
         let bytes = make_pattern_bytes(600, 600, 17);
