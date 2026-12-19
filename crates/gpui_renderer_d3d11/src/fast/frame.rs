@@ -69,6 +69,8 @@ impl FrameState {
         let cull = crate::fast::occlusion::wanted(adapter);
         self.skip_occlusion = !cull;
         atlas.track_opaque_tiles(cull);
+        // The clip textures belong to the lost device.
+        self.rounded_masks = Default::default();
     }
 }
 
