@@ -27,9 +27,13 @@ pub fn device(session: &crate::D3D11Session) -> windows::Win32::Graphics::Direct
     session.devices.device.clone()
 }
 
-/// Releases the renderer's cached layer tiles, e.g. when the window's scale factor changes.
+/// Releases cached layer tiles and unused atlas resources on minimize or scale change.
 pub fn release_tiles(renderer: &mut crate::D3D11Renderer) {
     layers::release_tiles(renderer);
+    // A window message can re-enter an atlas build. Leave that case to the timer.
+    if let Some(mut state) = renderer.atlas.state.try_lock() {
+        state.backend.fast_pool.clear();
+    }
 }
 
 /// Whether the renderer presents through DirectComposition, which popup surfaces need.
