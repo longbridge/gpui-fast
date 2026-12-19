@@ -92,7 +92,11 @@ built again: it is drawn from the last frame stretch by stretch, with the
 nested views that changed built again in the gaps where they were, at their
 own layout nodes and with what they inherited there. If a nested view asks for
 another layout, the view around it is built after all, taking over the nested
-view already built rather than building it twice. A view whose own reads
+view already built rather than building it twice. What the view deferred
+outside those gaps — a popup, a canvas drawn above the rest — is drawn from
+the last frame with it, unless a view it holds is dirty: deferred draws are
+prepainted after the view's record is closed, so a view they hold is never a
+gap, and the view is built after all. A view whose own reads
 changed — an entity updated without being notified, a global written, a
 scroll or list state moved — is marked dirty as if notified, so the views
 around it are drawn from the last frame around it rather than built again

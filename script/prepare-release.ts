@@ -49,6 +49,7 @@ export function dependency(key: string, input: any, workspace: Manifest, config:
   }
   if ("git" in value) {
     if (key === "wgpu") value.version = compatible(config.wgpu_version);
+    if (key === "xim") value.version = compatible(config.xim_version);
     if (!value.version) {
       if (key !== "proptest") throw new Error(`${key}: Git dependency has no registry version`);
       value.version = "1";

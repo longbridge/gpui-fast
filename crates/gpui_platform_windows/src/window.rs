@@ -681,6 +681,7 @@ impl Drop for WindowsWindow {
         self.inner.state.callbacks.active_status_change.take();
         self.inner.state.callbacks.visibility_change.take();
         self.inner.state.callbacks.request_frame.take();
+        crate::fast::teardown::clear_bounds_callbacks(&self.inner.state.callbacks);
         self.inner.dialog_owner.close();
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
         // clone this `Rc` to prevent early release of the pointer

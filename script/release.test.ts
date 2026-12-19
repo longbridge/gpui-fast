@@ -93,6 +93,18 @@ test("release dependencies require wgpu as a caret requirement, like official GP
     .toEqual({ version: "30.0.1" });
 });
 
+test("release dependencies replace zed-xim's Git revision with official GPUI's registry release", () => {
+  // The registry's zed-xim 0.4.0-zed is not the pinned revision: it duplicates IME text.
+  const xim = {
+    git: "https://github.com/zed-industries/xim-rs.git", rev: "16f35a2c881b815a2b6cdfd6687988e84f8447d8",
+    features: ["x11rb-xcb", "x11rb-client"], package: "zed-xim", version: "0.4.0-zed", optional: true,
+  };
+  expect(dependency("xim", xim, {}, config, "0.1.5")).toEqual({
+    features: ["x11rb-xcb", "x11rb-client"], package: "zed-xim", version: config.xim_version, optional: true,
+  });
+  expect(config.xim_version).not.toStartWith("=");
+});
+
 test("gpui_wgpu is adapted to the registry wgpu, and unknown queue setup is refused", () => {
   const descriptor = "wgpu::DeviceDescriptor {\n    label: None,\n    default_queue: wgpu::QueueDescriptor::default(),\n}\n";
   expect(adaptToReleasedWgpu(descriptor)).toBe("wgpu::DeviceDescriptor {\n    label: None,\n}\n");

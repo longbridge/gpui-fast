@@ -489,6 +489,15 @@ fn fast_clip_texel(index: u32) -> vec4<f32> {
     let width = textureDimensions(fast_clip_texture).x;
     return bitcast<vec4<f32>>(textureLoad(fast_clip_texture, vec2<i32>(i32(index % width), i32(index / width)), 0));
 }
+fn fast_clip_corner(inward: vec2<f32>, radius: vec2<f32>, distance: f32) -> f32 {
+    if (radius.x > 0.0 && radius.y > 0.0 && inward.x < radius.x && inward.y < radius.y) {
+        let q = (inward - radius) / radius;
+        let length_q = length(q);
+        let gradient = length(q / radius) / max(length_q, 0.000001);
+        return max(distance, (length_q - 1.0) / max(gradient, 0.000001));
+    }
+    return distance;
+}
 fn fast_clip_shape(position: vec2<f32>, index: u32) -> f32 {
     let bounds = fast_clip_texel(index * 3u);
     let horizontal = fast_clip_texel(index * 3u + 1u);
@@ -497,19 +506,10 @@ fn fast_clip_shape(position: vec2<f32>, index: u32) -> f32 {
     if (extent.x <= 0.0 || extent.y <= 0.0) { return 0.0; }
     let local = position - bounds.xy;
     var distance = max(max(-local.x, -local.y), max(local.x - extent.x, local.y - extent.y));
-    for (var corner = 0u; corner < 4u; corner++) {
-        let radius = vec2<f32>(horizontal[corner], vertical[corner]);
-        if (radius.x <= 0.0 || radius.y <= 0.0) { continue; }
-        let right = corner == 1u || corner == 2u;
-        let bottom = corner >= 2u;
-        let inward = vec2<f32>(select(local.x, extent.x - local.x, right), select(local.y, extent.y - local.y, bottom));
-        if (inward.x < radius.x && inward.y < radius.y) {
-            let q = (inward - radius) / radius;
-            let length_q = length(q);
-            let gradient = length(q / radius) / max(length_q, 0.000001);
-            distance = max(distance, (length_q - 1.0) / max(gradient, 0.000001));
-        }
-    }
+    distance = fast_clip_corner(vec2<f32>(local.x, local.y), vec2<f32>(horizontal.x, vertical.x), distance);
+    distance = fast_clip_corner(vec2<f32>(extent.x - local.x, local.y), vec2<f32>(horizontal.y, vertical.y), distance);
+    distance = fast_clip_corner(vec2<f32>(extent.x - local.x, extent.y - local.y), vec2<f32>(horizontal.z, vertical.z), distance);
+    distance = fast_clip_corner(vec2<f32>(local.x, extent.y - local.y), vec2<f32>(horizontal.w, vertical.w), distance);
     return clamp(0.5 - distance, 0.0, 1.0);
 }
 fn fast_clip_coverage(position: vec2<f32>) -> f32 {
@@ -662,6 +662,43 @@ mod tests {
         validate(
             &shader(&source),
             naga::valid::Capabilities::DUAL_SOURCE_BLENDING,
+        );
+    }
+
+    #[test]
+    fn webgl_rounded_clip_shader_has_no_dynamic_vector_indexing() {
+        let source = format!(
+            "{}\n{}",
+            include_str!("../shaders.wgsl"),
+            include_str!("../shaders_webgl.wgsl")
+        );
+        let extended = shader(&source);
+        let module = naga::front::wgsl::parse_str(&extended).expect("webgl shader parses");
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("webgl shader validates");
+
+        let mut dynamic_vector_accesses = Vec::new();
+        for (handle, function) in module.functions.iter() {
+            let fn_info = &info[handle];
+            for (_, expr) in function.expressions.iter() {
+                if let naga::Expression::Access { base, .. } = expr {
+                    let is_vector = matches!(
+                        fn_info[*base].ty.inner_with(&module.types),
+                        naga::TypeInner::Vector { .. }
+                    );
+                    if is_vector {
+                        dynamic_vector_accesses.push(function.name.clone().unwrap_or_default());
+                    }
+                }
+            }
+        }
+        assert!(
+            dynamic_vector_accesses.is_empty(),
+            "dynamic vector indexing in functions: {dynamic_vector_accesses:?}"
         );
     }
 }

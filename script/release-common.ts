@@ -10,6 +10,7 @@ export interface ReleaseConfig {
   repository: string;
   windows_capture_version: string;
   wgpu_version: string;
+  xim_version: string;
   crates: string[];
 }
 
