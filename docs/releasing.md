@@ -71,6 +71,11 @@ fix (gfx-rs/wgpu#10230). Release manifests use the registry version in
 are adapted to it; preparation fails if upstream's wgpu usage changes in a way
 the adaptation does not cover. Published crates lack that fix until a wgpu
 release ships it.
+Upstream also pins `zed-xim` to a Git revision. The registry has a
+`zed-xim 0.4.0-zed` with the same version but older code, whose `xim-ctext`
+duplicates IME text such as Japanese preedit. Release manifests use
+`xim_version` from `release.toml`, the `zed-xim` release that official GPUI
+publishes with.
 The core's Windows screen-capture feature constrains `windows-capture` to
 the registry version in `release.toml`; version 1.5 changed the constructor
 used by `zed-scap` and cannot compile that backend.

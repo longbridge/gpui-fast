@@ -39,8 +39,8 @@
 
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, ElementId, EntityId, GlobalElementId,
-    Hitbox, HitboxId, PaintIndex, Pixels, Point, PrepaintStateIndex, Rgba, ScaledPixels, Scene,
-    Size, TextStyle, Window,
+    Hitbox, HitboxId, PaintIndex, PathHash, Pixels, Point, PrepaintStateIndex, Rgba, ScaledPixels,
+    Scene, Size, TextStyle, Window,
     fast::{
         dependencies::{DependencyRecording, RenderDependencies, StateVersion},
         layers::{
@@ -1698,24 +1698,22 @@ fn frame_mut<'a>(window: &'a mut Window, id: &GlobalElementId) -> Option<&'a mut
         .and_then(|layer| layer.rows.frame.as_mut())
 }
 
+fn list_id_tail(version: &StateVersion) -> ElementId {
+    ElementId::NamedInteger(LIST_ID_NAME.into(), version.id() as u64)
+}
+
 /// The id a `list` whose state `version` counts changes of has: the id of
 /// the elements around it, and its state.
 fn list_id(window: &Window, version: &StateVersion) -> GlobalElementId {
     let mut path: Vec<ElementId> = window.element_id_stack.to_vec();
-    path.push(ElementId::NamedInteger(
-        LIST_ID_NAME.into(),
-        version.id() as u64,
-    ));
+    path.push(list_id_tail(version));
     GlobalElementId::new(&path)
 }
 
-/// The standalone placement captured when a list's wheel listener is painted,
-/// or `None` when painted inside an enclosing scroll layer.
-pub(crate) fn wheel_placement(
-    window: &Window,
-    state: &crate::ListState,
-) -> Option<GlobalElementId> {
-    (COMPILED && !paint::inside_layer(window)).then(|| list_id(window, &state.0.borrow().version))
+/// The standalone placement hash captured when a list's wheel listener is
+/// painted, or `None` when painted inside an enclosing scroll layer.
+pub(crate) fn wheel_placement(window: &Window) -> Option<PathHash> {
+    (COMPILED && !paint::inside_layer(window)).then(|| window.element_id_stack.hash())
 }
 
 /// Notes a wheel scroll of the list whose state `version` counts changes of,
@@ -1726,7 +1724,9 @@ pub(crate) fn note_wheel(
     wheel: &crate::fast::page_wheel::ListWheelScroll,
     view: EntityId,
 ) {
-    invalidate::note_list_scrolled(window, version, wheel.placement(), view);
+    let parent = wheel.placement();
+    let placement = parent.map(|parent| parent.extend(&list_id_tail(version)));
+    invalidate::note_list_scrolled(window, version, placement, view);
 }
 
 /// What the ids of the elements and views inside the scroll container `id`
@@ -1857,6 +1857,53 @@ pub(crate) fn begin_list(
     layer.rows.frame = Some(RowsFrame { changed, ..frame });
     if mode == Mode::Extend {
         keep_reads(window, cx, &id);
+    }
+}
+
+/// Whether a change of a list's scroll anchor comes from a continuous scroll
+/// (which counts toward promoting the list to a scroll layer) or a one-off
+/// jump or layout adjustment (which does not).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scroll {
+    Continuous,
+    Jump,
+}
+
+/// Notes a list scroll anchor update before `state.scroll_anchor` is replaced.
+/// Continuous scrolls clamp the old and new positions against known item
+/// heights, as the wheel listener does, and report a scroll when the clamped
+/// position moves; jumps do not count toward scroll layer promotion.
+pub(crate) fn note_scroll_anchor(
+    state: &crate::StateInner,
+    position: Option<crate::ListOffset>,
+    kind: Scroll,
+) {
+    if kind != Scroll::Continuous {
+        return;
+    }
+    let old_y = state.scroll_top(&state.logical_scroll_top());
+    let new_offset = position.unwrap_or_else(|| match state.alignment {
+        crate::ListAlignment::Top => crate::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        },
+        crate::ListAlignment::Bottom => crate::ListOffset {
+            item_ix: state.items.summary().count,
+            offset_in_item: px(0.),
+        },
+    });
+    let new_y = state.scroll_top(&new_offset);
+    let clamp = |y: Pixels| match state.last_layout_bounds {
+        Some(bounds) => {
+            let padding = state.last_padding.unwrap_or_default();
+            let content_height = state.items.summary().height + padding.top + padding.bottom;
+            let scroll_max = (content_height - bounds.size.height).max(px(0.));
+            y.clamp(px(0.), scroll_max)
+        }
+        None => y.max(px(0.)),
+    };
+    if clamp(old_y) != clamp(new_y) {
+        invalidate::note_list_continuous_scroll(&state.version);
     }
 }
 
@@ -2968,9 +3015,11 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
     let old = layer.record.take();
     let generation = layer.next_generation();
     let dependencies = match (&old, frame.mode) {
+        // keep_reads replayed the old states before any new rows read theirs.
+        // Keep the earlier checkpoints without adding those reads twice.
         (Some(old), Mode::Extend) => old
             .dependencies
-            .union(&frame.dependencies)
+            .union_with_states(&frame.dependencies, frame.dependencies.states.clone())
             .union(&paint_dependencies),
         _ => frame.dependencies.union(&paint_dependencies),
     };

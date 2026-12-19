@@ -21,7 +21,7 @@ use gpui_util::collections::{FxHashMap, FxHashSet};
 use crate::fast::dependencies::{RenderDependencies, StateVersion};
 use crate::fast::layers::COMPILED;
 use crate::fast::layers::record::LayerRecord;
-use crate::{App, EntityId, GlobalElementId, Interactivity, PrepaintStateIndex, Window};
+use crate::{App, EntityId, GlobalElementId, Interactivity, PathHash, PrepaintStateIndex, Window};
 
 /// Where a scroll container's offset lives, which scrolls and reads of it are
 /// noted under.
@@ -158,14 +158,16 @@ impl ScrollLog {
     /// for it, as a wheel listener notifies it.
     pub(crate) fn take_offsets_set(&mut self) {
         let sources = OFFSETS_SET.with_borrow_mut(std::mem::take);
-        for source in sources {
+        for (source, credit_notify) in sources {
             for (id, container) in &self.containers {
                 let list = container
                     .version
                     .as_ref()
                     .is_some_and(|(version, _)| ScrollSource::of_state(version) == source);
                 if container.source == source || list {
-                    *self.scroll_notifies.entry(container.view).or_default() += 1;
+                    if credit_notify {
+                        *self.scroll_notifies.entry(container.view).or_default() += 1;
+                    }
                     self.scrolled.insert(id.clone());
                 }
             }
@@ -234,12 +236,12 @@ pub(crate) fn note_scrolled(window: &mut Window, container: &ScrollContainer) {
 /// Notes that a wheel moved the list whose state `version` counts changes
 /// of, as its scroll listener does before it notifies `view`, the view that
 /// painted it. Only a unique registration at a standalone `placement` can
-/// credit that notification; nested, expired, or reparented listeners
-/// invalidate state readers and leave the notification uncredited.
+/// credit that notification; nested listeners invalidate state readers, and
+/// uncredited scrolls leave the notification uncredited.
 pub(crate) fn note_list_scrolled(
     window: &mut Window,
     version: &StateVersion,
-    placement: Option<&GlobalElementId>,
+    placement: Option<PathHash>,
     view: EntityId,
 ) {
     if !COMPILED {
@@ -250,7 +252,7 @@ pub(crate) fn note_list_scrolled(
         scrolls
             .scrolled_sources
             .insert(ScrollSource::of_state(version));
-        placement.filter(|id| {
+        placement.and_then(|hash| {
             let mut lists = scrolls.containers.iter().filter_map(|(other, container)| {
                 container
                     .version
@@ -258,15 +260,20 @@ pub(crate) fn note_list_scrolled(
                     .is_some_and(|(painted, _)| painted.id() == version.id())
                     .then_some(other)
             });
-            lists.next() == Some(*id) && lists.next().is_none()
+            let first = lists.next()?;
+            // Same PathHash as GlobalElementId, already narrowed to this
+            // ListState's StateVersion and a single registered container.
+            (first.hash == hash && lists.next().is_none()).then(|| first.clone())
         })
     };
     if let Some(id) = unique_id {
         let scrolls = &mut window.fast_layers.scrolls;
         *scrolls.scroll_notifies.entry(view).or_default() += 1;
-        scrolls.scrolled.insert(id.clone());
+        scrolls.scrolled.insert(id);
     } else {
-        version.bump();
+        if placement.is_none() {
+            version.bump();
+        }
         super::wheel::keep_notify_uncredited(window, view);
     }
 }
@@ -309,16 +316,19 @@ pub(crate) fn is_list(window: &Window, id: &GlobalElementId) -> bool {
 }
 
 /// Whether the scroll container `id` scrolled since the last frame was
-/// drawn: a wheel moved it, or its shared scroll state changed, as
-/// [`crate::ScrollHandle::set_offset`] and the `scroll_to_…` methods change it.
+/// drawn: a wheel or continuous list scroll moved it, or its scroll handle's
+/// version changed, as [`crate::ScrollHandle::set_offset`] and the handle's
+/// `scroll_to_…` methods change it. A list's state version changes on content
+/// edits and jumps alike and does not count as a scroll here.
 pub(crate) fn scrolled(window: &Window, id: &GlobalElementId) -> bool {
     let scrolls = &window.fast_layers.scrolls;
     scrolls.scrolled.contains(id)
         || scrolls.containers.get(id).is_some_and(|container| {
-            container
-                .version
-                .as_ref()
-                .is_some_and(|(version, painted_at)| version.get() != *painted_at)
+            matches!(container.source, ScrollSource::Handle(_))
+                && container
+                    .version
+                    .as_ref()
+                    .is_some_and(|(version, painted_at)| version.get() != *painted_at)
         })
 }
 
@@ -359,7 +369,7 @@ thread_local! {
     static OFFSET_READS: RefCell<OffsetReadLog> = RefCell::new(OffsetReadLog::default());
     /// Where offsets that code set live, since [`ScrollLog::take_offsets_set`]
     /// last took them in. Offsets are set without a window to note them in.
-    static OFFSETS_SET: RefCell<Vec<ScrollSource>> = const { RefCell::new(Vec::new()) };
+    static OFFSETS_SET: RefCell<Vec<(ScrollSource, bool)>> = const { RefCell::new(Vec::new()) };
     /// Where the logs of what was read stood when a `list` was last built.
     /// See [`list_built`].
     static LIST_BUILT: std::cell::Cell<Option<ListBuilt>> = const { std::cell::Cell::new(None) };
@@ -423,7 +433,7 @@ pub(crate) fn list_built(start: usize, end: usize) -> Option<ListBuilt> {
 pub(crate) fn offset_set(version: &StateVersion, moved: bool) {
     crate::fast::dependencies::StateVersion::bump_if(version, moved);
     if COMPILED && moved {
-        OFFSETS_SET.with_borrow_mut(|set| set.push(ScrollSource::of_state(version)));
+        OFFSETS_SET.with_borrow_mut(|set| set.push((ScrollSource::of_state(version), true)));
     }
 }
 
@@ -434,9 +444,19 @@ pub(crate) fn offset_set(version: &StateVersion, moved: bool) {
 /// layer. Without layers it is moved, as for any change of the list.
 pub(crate) fn list_offset_set(version: &StateVersion) {
     if COMPILED {
-        OFFSETS_SET.with_borrow_mut(|set| set.push(ScrollSource::of_state(version)));
+        OFFSETS_SET.with_borrow_mut(|set| set.push((ScrollSource::of_state(version), true)));
     } else {
         version.bump();
+    }
+}
+
+/// Notes that a continuous programmatic scroll (such as `ListState::scroll_by`)
+/// moved the list whose state `version` counts changes of. Does not credit
+/// `scroll_notifies`, because the caller's notification may also carry content
+/// changes on the view holding the list.
+pub(crate) fn note_list_continuous_scroll(version: &StateVersion) {
+    if COMPILED {
+        OFFSETS_SET.with_borrow_mut(|set| set.push((ScrollSource::of_state(version), false)));
     }
 }
 
@@ -659,14 +679,14 @@ fn without_scroll_state(
     if !dependencies
         .states
         .iter()
-        .any(|(version, _)| version.id() == *id)
+        .any(|read| read.version.id() == *id)
     {
         return None;
     }
     let states: Vec<_> = dependencies
         .states
         .iter()
-        .filter(|(version, _)| version.id() != *id)
+        .filter(|read| read.version.id() != *id)
         .cloned()
         .collect();
     Some(RenderDependencies {
@@ -709,9 +729,9 @@ pub(crate) fn changed(
     cx.dependencies_changed(dependencies, window.inside_notified_view())
         || offset_read_changed(window, dependencies)
         || (!scrolled.is_empty()
-            && dependencies.states.iter().any(|(version, _)| {
-                Some(version.id()) != own_state
-                    && scrolled.contains(&ScrollSource::of_state(version))
+            && dependencies.states.iter().any(|read| {
+                Some(read.version.id()) != own_state
+                    && scrolled.contains(&ScrollSource::of_state(&read.version))
             }))
         || (!notified.is_empty()
             && dependencies
