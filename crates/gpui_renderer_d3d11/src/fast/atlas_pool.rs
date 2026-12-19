@@ -208,14 +208,19 @@ impl AtlasPool {
 
     // One outstanding wake per burst. Further uploads and releases just move
     // the deadline under the same lock that transfers ownership of a page.
-    // Unstaged uploads extend an existing deadline without starting a timer.
+    // Only color uploads use staging. Unstaged color uploads can still
+    // reuse color pages, so extend an existing deadline without arming one.
     // If the timer cannot be created, bypass pooling and staging.
-    fn active(&self, retain: bool) -> Option<MutexGuard<'_, Cache>> {
-        let mut cache = self.cache.lock();
-        if !retain && cache.deadline.is_none() {
+    fn for_upload(&self, kind: AtlasTextureKind) -> Option<MutexGuard<'_, Cache>> {
+        if kind != AtlasTextureKind::Polychrome {
             return None;
         }
-        (self.refresh(&mut cache) && retain).then_some(cache)
+        let staged = !polychrome_staging_disabled();
+        let mut cache = self.cache.lock();
+        if !staged && cache.deadline.is_none() {
+            return None;
+        }
+        (self.refresh(&mut cache) && staged).then_some(cache)
     }
 
     fn refresh(&self, cache: &mut Cache) -> bool {
@@ -503,8 +508,7 @@ pub(crate) fn upload(
     bounds: Bounds<DevicePixels>,
     bytes: &[u8],
 ) {
-    let staged = texture.id.kind == AtlasTextureKind::Polychrome && !polychrome_staging_disabled();
-    let Some(mut cache) = textures.fast_pool.active(staged) else {
+    let Some(mut cache) = textures.fast_pool.for_upload(texture.id.kind) else {
         return texture.upload(&textures.device_context, bounds, bytes);
     };
     let staging = &mut cache.staging;
@@ -945,6 +949,27 @@ mod tests {
         )?;
         assert_ne!(d3d_texture(&atlas, &tile), old);
         assert_tile_pixels_match(&device, &context, &atlas, &tile, 600, 600, &bytes)
+    }
+
+    #[test]
+    fn glyph_uploads_do_not_extend_the_color_cache_deadline() -> Result<()> {
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+        fill_cache(&atlas)?;
+        let mut lock = atlas.state.lock();
+        let backend = &mut lock.backend;
+        let deadline = Instant::now() + super::IDLE_TIMEOUT / 2;
+        backend.fast_pool.cache.lock().deadline = Some(deadline);
+        for (kind, bpp) in [
+            (AtlasTextureKind::Monochrome, 1),
+            (AtlasTextureKind::Subpixel, 4),
+        ] {
+            backend.insert(kind, false, device_size(1, 1), &[0; 4][..bpp])?;
+            assert_eq!(backend.fast_pool.cache.lock().deadline, Some(deadline));
+        }
+        backend.insert(AtlasTextureKind::Polychrome, true, device_size(1, 1), &[0; 4])?;
+        assert!(backend.fast_pool.cache.lock().deadline.unwrap() > deadline);
+        Ok(())
     }
 
     #[test]
