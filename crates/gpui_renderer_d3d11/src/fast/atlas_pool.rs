@@ -1,0 +1,1001 @@
+//! Reuse released atlas pages and stage polychrome uploads through bounded
+//! CPU-writable textures. The atlas mutex serializes all uploads.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+
+use gpui::{AtlasTextureKind, Bounds, DevicePixels, Size};
+use windows::Win32::Graphics::{
+    Direct3D11::{
+        D3D11_BOX, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_WRITE,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device,
+        ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
+    },
+    Dxgi::{
+        Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+        DXGI_ERROR_WAS_STILL_DRAWING,
+    },
+};
+
+use crate::directx_atlas::{DirectXAtlasTexture, DirectXAtlasTextures};
+
+const MAX_MONOCHROME_POOL: usize = 4;
+const MAX_POLYCHROME_POOL: usize = 8;
+const MAX_SUBPIXEL_POOL: usize = 2;
+const MAX_POOLED_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
+const SMALL_SIDE: u32 = 256;
+const LARGE_SIDE: u32 = 640;
+const SMALL_LIMIT: usize = 48;
+const LARGE_LIMIT: usize = 12;
+const STAGING_BUDGET: usize = 20 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static POLYCHROME_STAGING_DISABLED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(test))]
+#[inline]
+fn polychrome_staging_disabled() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn polychrome_staging_disabled() -> bool {
+    POLYCHROME_STAGING_DISABLED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AtlasUploadStats {
+    pub strip_hits: u64,
+    pub strip_waits: u64,
+    pub strips_busy: u64,
+    pub fallback_calls: u64,
+    pub fallback_bytes: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static UPLOAD_STATS: std::cell::Cell<AtlasUploadStats> = const {
+        std::cell::Cell::new(AtlasUploadStats {
+            strip_hits: 0,
+            strip_waits: 0,
+            strips_busy: 0,
+            fallback_calls: 0,
+            fallback_bytes: 0,
+        })
+    };
+}
+
+#[cfg(test)]
+fn reset_atlas_upload_stats() {
+    UPLOAD_STATS.with(|stats| stats.set(AtlasUploadStats::default()));
+}
+
+#[cfg(test)]
+fn take_atlas_upload_stats() -> AtlasUploadStats {
+    UPLOAD_STATS.with(|stats| stats.replace(AtlasUploadStats::default()))
+}
+
+#[cfg(test)]
+fn update_upload_stats(f: impl FnOnce(&mut AtlasUploadStats)) {
+    UPLOAD_STATS.with(|cell| {
+        let mut stats = cell.get();
+        f(&mut stats);
+        cell.set(stats);
+    });
+}
+
+#[cfg(test)]
+fn record_strip_hit() {
+    update_upload_stats(|stats| stats.strip_hits = stats.strip_hits.saturating_add(1));
+}
+
+#[cfg(test)]
+fn record_strip_wait() {
+    update_upload_stats(|stats| stats.strip_waits = stats.strip_waits.saturating_add(1));
+}
+
+#[cfg(test)]
+fn record_strip_busy() {
+    update_upload_stats(|stats| stats.strips_busy = stats.strips_busy.saturating_add(1));
+}
+
+#[cfg(test)]
+fn record_fallback(bytes: u64) {
+    update_upload_stats(|stats| {
+        stats.fallback_calls = stats.fallback_calls.saturating_add(1);
+        stats.fallback_bytes = stats.fallback_bytes.saturating_add(bytes);
+    });
+}
+
+#[cfg(not(test))]
+#[inline]
+fn record_strip_hit() {}
+
+#[cfg(not(test))]
+#[inline]
+fn record_strip_wait() {}
+
+#[cfg(not(test))]
+#[inline]
+fn record_strip_busy() {}
+
+#[cfg(not(test))]
+#[inline]
+fn record_fallback(_bytes: u64) {}
+
+#[cfg(test)]
+impl crate::D3D11HeadlessRenderer {
+    pub(crate) fn set_polychrome_staging_for_test(&self, enabled: bool) -> bool {
+        POLYCHROME_STAGING_DISABLED.with(|flag| flag.set(!enabled));
+        true
+    }
+
+    pub(crate) fn reset_atlas_upload_stats_for_test(&self) {
+        reset_atlas_upload_stats();
+    }
+
+    pub(crate) fn take_atlas_upload_stats_for_test(&self) -> (u64, u64, u64, u64, u64) {
+        let stats = take_atlas_upload_stats();
+        (
+            stats.strip_hits,
+            stats.strip_waits,
+            stats.strips_busy,
+            stats.fallback_calls,
+            stats.fallback_bytes,
+        )
+    }
+}
+
+type TextureView = [Option<ID3D11ShaderResourceView>; 1];
+
+struct PooledTexture {
+    size: Size<DevicePixels>,
+    byte_size: usize,
+    texture: ID3D11Texture2D,
+    view: TextureView,
+}
+
+#[derive(Default)]
+pub(crate) struct AtlasPool {
+    monochrome: Vec<PooledTexture>,
+    polychrome: Vec<PooledTexture>,
+    subpixel: Vec<PooledTexture>,
+    staging: RefCell<Staging>,
+    #[cfg(test)]
+    freed_bytes: usize,
+}
+
+#[derive(Default)]
+struct Staging {
+    small: VecDeque<ID3D11Texture2D>,
+    large: VecDeque<ID3D11Texture2D>,
+    #[cfg(test)]
+    force_busy: bool,
+}
+
+impl Staging {
+    fn bytes(&self) -> usize {
+        4 * (self.small.len() * SMALL_SIDE.pow(2) as usize
+            + self.large.len() * LARGE_SIDE.pow(2) as usize)
+    }
+}
+
+impl AtlasPool {
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn recycle(&mut self, texture: DirectXAtlasTexture) {
+        let (pool, max_pool) = match texture.id.kind {
+            AtlasTextureKind::Monochrome => (&mut self.monochrome, MAX_MONOCHROME_POOL),
+            AtlasTextureKind::Polychrome => (&mut self.polychrome, MAX_POLYCHROME_POOL),
+            AtlasTextureKind::Subpixel => (&mut self.subpixel, MAX_SUBPIXEL_POOL),
+        };
+        let retained: usize = pool.iter().map(|entry| entry.byte_size).sum();
+        if pool.len() < max_pool && texture.byte_size <= MAX_POOLED_TEXTURE_BYTES - retained {
+            let sz = texture.allocator.size();
+            let size = Size {
+                width: DevicePixels(sz.width),
+                height: DevicePixels(sz.height),
+            };
+            pool.push(PooledTexture {
+                size,
+                byte_size: texture.byte_size,
+                texture: texture.texture,
+                view: texture.view,
+            });
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.freed_bytes = self.freed_bytes.saturating_add(texture.byte_size);
+        }
+    }
+
+    #[cfg(test)]
+    fn take_freed_bytes(&mut self) -> usize {
+        std::mem::take(&mut self.freed_bytes)
+    }
+}
+
+// Use the backing size for the allocator and accounting even when a smaller
+// request reuses a larger texture. The atlas assigns the slot in both cases.
+pub(crate) fn acquire_texture(
+    textures: &mut DirectXAtlasTextures,
+    kind: AtlasTextureKind,
+    size: Size<DevicePixels>,
+    desc: &D3D11_TEXTURE2D_DESC,
+) -> Option<(Size<DevicePixels>, ID3D11Texture2D, TextureView)> {
+    let pool = match kind {
+        AtlasTextureKind::Monochrome => &mut textures.fast_pool.monochrome,
+        AtlasTextureKind::Polychrome => &mut textures.fast_pool.polychrome,
+        AtlasTextureKind::Subpixel => &mut textures.fast_pool.subpixel,
+    };
+    if let Some((ix, _)) = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.size.width >= size.width && entry.size.height >= size.height)
+        .min_by_key(|(_, entry)| entry.byte_size)
+    {
+        let entry = pool.swap_remove(ix);
+        return Some((entry.size, entry.texture, entry.view));
+    }
+    let mut texture = None;
+    unsafe { textures.device.CreateTexture2D(desc, None, Some(&mut texture)) }.ok()?;
+    let texture = texture?;
+    let mut view = None;
+    unsafe {
+        textures
+            .device
+            .CreateShaderResourceView(&texture, None, Some(&mut view))
+    }
+    .ok()?;
+    Some((size, texture, [view]))
+}
+
+// This also runs before the atlas checks its dimension limits.
+pub(crate) fn check_length(size: Size<DevicePixels>, bpp: u32, bytes: &[u8]) -> Result<(), usize> {
+    let expected = (size.width.0.max(0) as usize)
+        .saturating_mul(size.height.0.max(0) as usize)
+        .saturating_mul(bpp as usize);
+    if bytes.len() < expected {
+        return Err(expected);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_upload(
+    kind: AtlasTextureKind,
+    size: Size<DevicePixels>,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    let bpp = match kind {
+        AtlasTextureKind::Monochrome => 1,
+        AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+    };
+    check_length(size, bpp, bytes).map_err(|expected| {
+        anyhow::anyhow!("atlas upload requires {expected} bytes, got {}", bytes.len())
+    })
+}
+
+// Each queue is in copy submission order, including after growth or
+// out-of-order reuse. Its front is the oldest strip of the requested size.
+fn acquire_staging_strip(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    staging: &mut Staging,
+    side: u32,
+) -> Option<(ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE)> {
+    let fits = staging.bytes() + 4 * side.pow(2) as usize <= STAGING_BUDGET;
+    let (queue, limit) = if side == SMALL_SIDE {
+        (&mut staging.small, SMALL_LIMIT)
+    } else {
+        (&mut staging.large, LARGE_LIMIT)
+    };
+    let grow = fits && queue.len() < limit;
+    let flags = D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32;
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // While growing, probe only the oldest. Scanning the entire busy queue
+    // on every insert would cost a quadratic number of Map calls per burst.
+    let probes = if grow {
+        queue.len().min(1)
+    } else {
+        queue.len()
+    };
+    let mut try_map = |strip: &ID3D11Texture2D| {
+        #[cfg(test)]
+        if staging.force_busy {
+            return Err(DXGI_ERROR_WAS_STILL_DRAWING);
+        }
+        unsafe { context.Map(strip, 0, D3D11_MAP_WRITE, flags, Some(&mut mapped)) }
+            .map_err(|err| err.code())
+    };
+    for index in 0..probes {
+        match try_map(&queue[index]) {
+            Ok(()) => return Some((queue.remove(index)?, mapped)),
+            Err(code) if code == DXGI_ERROR_WAS_STILL_DRAWING => record_strip_busy(),
+            Err(_) => return None,
+        }
+    }
+
+    if !grow {
+        // Neither tier alone can use up the other tier's first strip.
+        let oldest = queue.pop_front()?;
+        unsafe {
+            context.Flush();
+            context.Map(&oldest, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+        }
+        .ok()?;
+        record_strip_wait();
+        return Some((oldest, mapped));
+    }
+
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: side,
+        Height: side,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut tex: Option<ID3D11Texture2D> = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.ok()?;
+    let tex = tex?;
+    // A newly created strip has no pending GPU work.
+    unsafe { context.Map(&tex, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped)) }.ok()?;
+    Some((tex, mapped))
+}
+
+fn upload_subrect(
+    device_context: &ID3D11DeviceContext,
+    dst: &ID3D11Texture2D,
+    dst_origin: (u32, u32),
+    rect: (u32, u32, u32, u32),
+    row_bytes: usize,
+    bpp: usize,
+    bytes: &[u8],
+) {
+    let (dst_left, dst_top) = dst_origin;
+    let (x, y, width, height) = rect;
+    record_fallback((width as u64) * (height as u64) * (bpp as u64));
+    let src_offset = (y as usize) * row_bytes + (x as usize) * bpp;
+    unsafe {
+        device_context.UpdateSubresource(
+            dst,
+            0,
+            Some(&D3D11_BOX {
+                left: dst_left + x,
+                top: dst_top + y,
+                front: 0,
+                right: dst_left + x + width,
+                bottom: dst_top + y + height,
+                back: 1,
+            }),
+            bytes.as_ptr().add(src_offset) as _,
+            row_bytes as u32,
+            0,
+        );
+    }
+}
+
+pub(crate) fn upload(
+    textures: &DirectXAtlasTextures,
+    texture: &DirectXAtlasTexture,
+    bounds: Bounds<DevicePixels>,
+    bytes: &[u8],
+) {
+    if texture.id.kind != AtlasTextureKind::Polychrome || polychrome_staging_disabled() {
+        return texture.upload(&textures.device_context, bounds, bytes);
+    }
+    let mut staging = textures.fast_pool.staging.borrow_mut();
+    let dst = &texture.texture;
+    let bpp = texture.bytes_per_pixel;
+    let tile_w = bounds.size.width.0 as u32;
+    let tile_h = bounds.size.height.0 as u32;
+    let row_bytes = bounds.size.width.to_bytes(bpp as u8) as usize;
+    let dst_left = bounds.left().0 as u32;
+    let dst_top = bounds.top().0 as u32;
+    let bpp_usize = bpp as usize;
+    let side = if tile_w.max(tile_h) <= SMALL_SIDE {
+        SMALL_SIDE
+    } else {
+        LARGE_SIDE
+    };
+    let mut y = 0u32;
+    while y < tile_h {
+        let strip_h = (tile_h - y).min(side);
+        let mut x = 0u32;
+        while x < tile_w {
+            let strip_w = (tile_w - x).min(side);
+            let Some((strip, mapped)) = acquire_staging_strip(
+                &textures.device,
+                &textures.device_context,
+                &mut staging,
+                side,
+            ) else {
+                if x == 0 {
+                    upload_subrect(
+                        &textures.device_context,
+                        dst,
+                        (dst_left, dst_top),
+                        (0, y, tile_w, tile_h - y),
+                        row_bytes,
+                        bpp_usize,
+                        bytes,
+                    );
+                } else {
+                    upload_subrect(
+                        &textures.device_context,
+                        dst,
+                        (dst_left, dst_top),
+                        (x, y, tile_w - x, strip_h),
+                        row_bytes,
+                        bpp_usize,
+                        bytes,
+                    );
+                    let next_y = y + strip_h;
+                    if next_y < tile_h {
+                        upload_subrect(
+                            &textures.device_context,
+                            dst,
+                            (dst_left, dst_top),
+                            (0, next_y, tile_w, tile_h - next_y),
+                            row_bytes,
+                            bpp_usize,
+                            bytes,
+                        );
+                    }
+                }
+                return;
+            };
+
+            let copy_bytes = (strip_w as usize) * bpp_usize;
+            record_strip_hit();
+            unsafe {
+                let dst_pitch = mapped.RowPitch as usize;
+                let dst_base = mapped.pData as *mut u8;
+                // A full-width, tightly packed strip needs only one copy.
+                // Otherwise keep the original row pitch across horizontal tiles.
+                let source = bytes.as_ptr().add(y as usize * row_bytes + x as usize * bpp_usize);
+                if copy_bytes == row_bytes && copy_bytes == dst_pitch {
+                    std::ptr::copy_nonoverlapping(source, dst_base, copy_bytes * strip_h as usize);
+                } else {
+                    for row in 0..strip_h as usize {
+                        std::ptr::copy_nonoverlapping(
+                            source.add(row * row_bytes),
+                            dst_base.add(row * dst_pitch),
+                            copy_bytes,
+                        );
+                    }
+                }
+                textures.device_context.Unmap(&strip, 0);
+                textures.device_context.CopySubresourceRegion(
+                    dst,
+                    0,
+                    dst_left + x,
+                    dst_top + y,
+                    0,
+                    &strip,
+                    0,
+                    Some(&D3D11_BOX {
+                        left: 0,
+                        top: 0,
+                        front: 0,
+                        right: strip_w,
+                        bottom: strip_h,
+                        back: 1,
+                    }),
+                );
+            }
+            if side == SMALL_SIDE {
+                staging.small.push_back(strip);
+            } else {
+                staging.large.push_back(strip);
+            }
+            x += strip_w;
+        }
+        y += strip_h;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use anyhow::Result;
+    use gpui::{
+        AtlasBackend as _, AtlasKey, AtlasTextureKind, AtlasTile, DevicePixels, ImageId,
+        PlatformAtlas as _, RenderImageParams, Size,
+    };
+    use windows::Win32::Graphics::{
+        Direct3D::D3D_DRIVER_TYPE_WARP,
+        Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
+    };
+
+    use super::{
+        MAX_MONOCHROME_POOL, MAX_POLYCHROME_POOL, MAX_POOLED_TEXTURE_BYTES, MAX_SUBPIXEL_POOL,
+        LARGE_LIMIT, LARGE_SIDE, SMALL_LIMIT, STAGING_BUDGET, reset_atlas_upload_stats,
+        take_atlas_upload_stats,
+    };
+    use crate::directx_atlas::DirectXAtlas;
+    use crate::fast::layers::tests::{create_device, read_back_bgra};
+
+    fn warp() -> (ID3D11Device, ID3D11DeviceContext) {
+        create_device(D3D_DRIVER_TYPE_WARP).expect("atlas tests require a D3D11 WARP device")
+    }
+
+    fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
+        Size {
+            width: DevicePixels(width),
+            height: DevicePixels(height),
+        }
+    }
+
+    fn image_key(id: usize) -> AtlasKey {
+        AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(id),
+            frame_index: 0,
+        })
+    }
+
+    fn insert_polychrome(atlas: &DirectXAtlas, id: usize, width: i32, height: i32) -> AtlasTile {
+        let size = device_size(width, height);
+        let bytes = vec![0u8; (width as usize) * (height as usize) * 4];
+        atlas
+            .get_or_insert_with(image_key(id), &mut || {
+                Ok(Some((size, Cow::Borrowed(&bytes))))
+            })
+            .expect("allocation should succeed")
+            .expect("callback returns Some")
+    }
+
+    fn d3d_texture(atlas: &DirectXAtlas, tile: &AtlasTile) -> ID3D11Texture2D {
+        let lock = atlas.state.lock();
+        lock.backend
+            .texture(tile.texture_id)
+            .expect("tile texture exists")
+            .texture
+            .clone()
+    }
+
+    #[test]
+    fn pool_selects_smallest_fit_and_reuses_d3d_texture() {
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+
+        let tile_1200x600 = insert_polychrome(&atlas, 1, 1200, 600);
+        let tile_700x700 = insert_polychrome(&atlas, 2, 700, 700);
+        let tile_900x900 = insert_polychrome(&atlas, 3, 900, 900);
+
+        let tex_1200x600 = d3d_texture(&atlas, &tile_1200x600);
+        let tex_700x700 = d3d_texture(&atlas, &tile_700x700);
+        let tex_900x900 = d3d_texture(&atlas, &tile_900x900);
+        assert_ne!(tex_1200x600, tex_700x700);
+        assert_ne!(tex_700x700, tex_900x900);
+        assert_ne!(tex_1200x600, tex_900x900);
+
+        atlas.remove(&image_key(1));
+        atlas.remove(&image_key(2));
+        atlas.remove(&image_key(3));
+        {
+            let lock = atlas.state.lock();
+            assert_eq!(lock.backend.fast_pool.polychrome.len(), 3);
+            assert_eq!(lock.backend.fast_pool.freed_bytes, 0);
+        }
+
+        // Smallest fit by byte_size for 600x600 is 700x700 (before 1200x600 and 900x900).
+        let reused_small = insert_polychrome(&atlas, 4, 600, 600);
+        assert_eq!(d3d_texture(&atlas, &reused_small), tex_700x700);
+
+        // 1200x600 is too short for 800x800, so 900x900 must be selected.
+        let reused_square = insert_polychrome(&atlas, 5, 800, 800);
+        assert_eq!(d3d_texture(&atlas, &reused_square), tex_900x900);
+
+        // Only 1200x600 remains pooled and cannot fit 800x800, so a new texture is created.
+        let fresh_square = insert_polychrome(&atlas, 6, 800, 800);
+        let tex_fresh = d3d_texture(&atlas, &fresh_square);
+        assert_ne!(tex_fresh, tex_1200x600);
+        assert_ne!(tex_fresh, tex_700x700);
+        assert_ne!(tex_fresh, tex_900x900);
+        assert_eq!(atlas.state.lock().backend.fast_pool.polychrome.len(), 1);
+    }
+
+    #[test]
+    fn pool_enforces_per_kind_caps_and_tracks_overflow_bytes() -> Result<()> {
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+        let size = device_size(600, 600);
+
+        let mut lock = atlas.state.lock();
+        let backend = &mut lock.backend;
+
+        assert_eq!(MAX_MONOCHROME_POOL, 4);
+        assert_eq!(MAX_POLYCHROME_POOL, 8);
+        assert_eq!(MAX_SUBPIXEL_POOL, 2);
+        for (kind, cap, bpp) in [
+            (AtlasTextureKind::Monochrome, MAX_MONOCHROME_POOL, 1usize),
+            (AtlasTextureKind::Polychrome, MAX_POLYCHROME_POOL, 4usize),
+            (AtlasTextureKind::Subpixel, MAX_SUBPIXEL_POOL, 4usize),
+        ] {
+            let overflow = 2usize;
+            let count = cap + overflow;
+            let bytes = vec![0u8; 600 * 600 * bpp];
+            let mut tiles = Vec::with_capacity(count);
+            for _ in 0..count {
+                tiles.push(backend.insert(kind, false, size, &bytes)?);
+            }
+            for tile in tiles {
+                backend.remove(tile);
+            }
+            let expected_overflow_bytes = overflow * 600 * 600 * bpp;
+            assert_eq!(backend.fast_pool.take_freed_bytes(), expected_overflow_bytes);
+            assert_eq!(backend.fast_pool.take_freed_bytes(), 0);
+        }
+
+        assert_eq!(backend.fast_pool.monochrome.len(), MAX_MONOCHROME_POOL);
+        assert_eq!(backend.fast_pool.polychrome.len(), MAX_POLYCHROME_POOL);
+        assert_eq!(backend.fast_pool.subpixel.len(), MAX_SUBPIXEL_POOL);
+        Ok(())
+    }
+
+    #[test]
+    fn pool_skips_textures_over_size_limit() {
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+
+        assert_eq!(4096 * 2048 * 4, MAX_POOLED_TEXTURE_BYTES);
+        let _over_limit = insert_polychrome(&atlas, 2, 4096, 2049);
+        atlas.remove(&image_key(2));
+        {
+            let mut lock = atlas.state.lock();
+            assert!(lock.backend.fast_pool.polychrome.is_empty());
+            assert_eq!(lock.backend.fast_pool.take_freed_bytes(), 4096 * 2049 * 4);
+        }
+
+        let _within_limit = insert_polychrome(&atlas, 1, 4096, 2048);
+        atlas.remove(&image_key(1));
+        {
+            let mut lock = atlas.state.lock();
+            assert_eq!(lock.backend.fast_pool.polychrome.len(), 1);
+            assert_eq!(lock.backend.fast_pool.take_freed_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn pool_bounds_total_bytes_across_large_pages() {
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+        for id in 0..3 {
+            insert_polychrome(&atlas, id, 2048, 2048);
+        }
+        for id in 0..3 {
+            atlas.remove(&image_key(id));
+        }
+        let mut lock = atlas.state.lock();
+        let pool = &mut lock.backend.fast_pool;
+        assert_eq!(pool.polychrome.len(), 2);
+        assert_eq!(pool.take_freed_bytes(), 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn short_upload_leaves_key_and_page_available() -> Result<()> {
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+        let size = device_size(600, 600);
+        let bytes = make_pattern_bytes(600, 600, 23);
+        let short = &bytes[..bytes.len() - 1];
+        let reject = || {
+            assert!(atlas
+                .get_or_insert_with(image_key(2), &mut || Ok(Some((size, Cow::Borrowed(short)))))
+                .is_err());
+        };
+        reject();
+        {
+            let lock = atlas.state.lock();
+            assert!(lock.backend.polychrome_textures.textures.is_empty());
+        }
+        let first = insert_polychrome(&atlas, 1, 600, 600);
+        let page = d3d_texture(&atlas, &first);
+        atlas.remove(&image_key(1));
+        reject();
+        {
+            let lock = atlas.state.lock();
+            let pages = &lock.backend.polychrome_textures;
+            assert_eq!(pages.free_list, [first.texture_id.index as usize]);
+            assert_eq!(pages.textures.len(), 1);
+            assert!(pages.textures[0].is_none());
+            assert_eq!(lock.backend.fast_pool.polychrome.len(), 1);
+        }
+        let tile = atlas
+            .get_or_insert_with(image_key(2), &mut || Ok(Some((size, Cow::Borrowed(&bytes)))))?
+            .expect("retry inserts the image");
+        assert_eq!(d3d_texture(&atlas, &tile), page);
+        assert_tile_pixels_match(&device, &context, &atlas, &tile, 600, 600, &bytes)
+    }
+
+    #[test]
+    fn pool_and_staging_are_cleared_on_device_loss() {
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+
+        let count = MAX_POLYCHROME_POOL + 1;
+        let first_tile = insert_polychrome(&atlas, 0, 600, 600);
+        let first_tex = d3d_texture(&atlas, &first_tile);
+        for id in 1..count {
+            let _ = insert_polychrome(&atlas, id, 600, 600);
+        }
+        for id in 0..count {
+            atlas.remove(&image_key(id));
+        }
+        {
+            let lock = atlas.state.lock();
+            assert_eq!(lock.backend.fast_pool.polychrome.len(), MAX_POLYCHROME_POOL);
+            assert!(!lock.backend.fast_pool.staging.borrow().large.is_empty());
+            assert!(lock.backend.fast_pool.staging.borrow().large.len() <= LARGE_LIMIT);
+            assert_eq!(lock.backend.fast_pool.freed_bytes, 600 * 600 * 4);
+        }
+        let _small = insert_polychrome(&atlas, count, 256, 256);
+        assert!(!atlas.state.lock().backend.fast_pool.staging.borrow().small.is_empty());
+
+        let (new_device, new_context) = warp();
+        atlas.handle_device_lost(&new_device, &new_context);
+        {
+            let lock = atlas.state.lock();
+            assert!(lock.backend.fast_pool.monochrome.is_empty());
+            assert!(lock.backend.fast_pool.polychrome.is_empty());
+            assert!(lock.backend.fast_pool.subpixel.is_empty());
+            assert!(lock.backend.fast_pool.staging.borrow().large.is_empty());
+            assert!(lock.backend.fast_pool.staging.borrow().small.is_empty());
+            assert_eq!(lock.backend.fast_pool.staging.borrow().bytes(), 0);
+            assert_eq!(lock.backend.fast_pool.freed_bytes, 0);
+        }
+
+        let after_loss = insert_polychrome(&atlas, 100, 600, 600);
+        assert_ne!(d3d_texture(&atlas, &after_loss), first_tex);
+        assert!(!atlas.state.lock().backend.fast_pool.staging.borrow().large.is_empty());
+    }
+
+    fn make_pattern_bytes(width: i32, height: i32, seed: i32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for y in 0..height {
+            for x in 0..width {
+                bytes.push(((x + seed) & 0xff) as u8);
+                bytes.push(((y + seed * 3) & 0xff) as u8);
+                bytes.push(((x >> 8) ^ (y >> 8) ^ seed) as u8);
+                bytes.push(((x + y + seed) | 1) as u8);
+            }
+        }
+        bytes
+    }
+
+    fn assert_tile_pixels_match(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        atlas: &DirectXAtlas,
+        tile: &AtlasTile,
+        width: i32,
+        height: i32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let texture = d3d_texture(atlas, tile);
+
+        let (tex_w, readback) = read_back_bgra(device, context, &texture)?;
+
+        let ox = tile.bounds.origin.x.0 as usize;
+        let oy = tile.bounds.origin.y.0 as usize;
+        for y in 0..(height as usize) {
+            let src_start = y * (width as usize) * 4;
+            let dst_start = ((oy + y) * tex_w + ox) * 4;
+            assert_eq!(
+                &readback[dst_start..dst_start + (width as usize) * 4],
+                &bytes[src_start..src_start + (width as usize) * 4],
+                "mismatch at row {y}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_upload_writes_exact_pixels_across_multiple_strips() -> Result<()> {
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+        let width = (LARGE_SIDE as i32) + 76;
+        let height = (LARGE_SIDE as i32) + 44;
+        let bytes = make_pattern_bytes(width, height, 0);
+
+        let tile = {
+            let mut lock = atlas.state.lock();
+            lock.backend
+                .insert(AtlasTextureKind::Polychrome, true, device_size(width, height), &bytes)?
+        };
+        {
+            let lock = atlas.state.lock();
+            let ring_len = lock.backend.fast_pool.staging.borrow().large.len();
+            assert!((1..=LARGE_LIMIT).contains(&ring_len));
+        }
+        assert_tile_pixels_match(&device, &context, &atlas, &tile, width, height, &bytes)
+    }
+
+    #[test]
+    fn staging_ring_overflow_waits_in_submission_order_with_exact_pixels() -> Result<()> {
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+        // Submit A, B, reuse A after readback, then grow. B must be
+        // waited on first, followed by A, not the first newly added strip.
+        let first = insert_polychrome(&atlas, 1, 600, 600);
+        let a = {
+            let mut lock = atlas.state.lock();
+            let staging = lock.backend.fast_pool.staging.get_mut();
+            staging.force_busy = true;
+            staging.large[0].clone()
+        };
+        insert_polychrome(&atlas, 2, 600, 600);
+        read_back_bgra(&device, &context, &d3d_texture(&atlas, &first))?;
+        let b = {
+            let mut lock = atlas.state.lock();
+            let staging = lock.backend.fast_pool.staging.get_mut();
+            staging.force_busy = false;
+            staging.large[1].clone()
+        };
+        insert_polychrome(&atlas, 3, 600, 600);
+        {
+            let mut lock = atlas.state.lock();
+            let staging = lock.backend.fast_pool.staging.get_mut();
+            assert_eq!(staging.large.len(), 2);
+            assert_eq!(staging.large[0], b);
+            assert_eq!(staging.large[1], a);
+            staging.force_busy = true;
+        }
+        reset_atlas_upload_stats();
+
+        let large_w = (LARGE_SIDE as i32) * 2 + 52;
+        let large_h = (LARGE_SIDE as i32) * 2 + 88;
+        let large_bytes = make_pattern_bytes(large_w, large_h, 7);
+        let tile_large = {
+            let mut lock = atlas.state.lock();
+            lock.backend.insert(
+                AtlasTextureKind::Polychrome,
+                true,
+                device_size(large_w, large_h),
+                &large_bytes,
+            )?
+        };
+
+        // Nine tiles above plus one full image fill all twelve strips.
+        insert_polychrome(&atlas, 4, 600, 600);
+        let waited_bytes = make_pattern_bytes(600, 600, 11);
+        let waited = atlas.state.lock().backend.insert(
+            AtlasTextureKind::Polychrome,
+            true,
+            device_size(600, 600),
+            &waited_bytes,
+        )?;
+        {
+            let lock = atlas.state.lock();
+            let staging = lock.backend.fast_pool.staging.borrow();
+            assert_eq!(staging.large.len(), 12);
+            assert_eq!(staging.large.back(), Some(&b));
+            assert_eq!(staging.large.front(), Some(&a));
+        }
+        let small_w = 600;
+        let small_h = 600;
+        let small_bytes = make_pattern_bytes(small_w, small_h, 19);
+        let tile_small = {
+            let mut lock = atlas.state.lock();
+            lock.backend.insert(
+                AtlasTextureKind::Polychrome,
+                true,
+                device_size(small_w, small_h),
+                &small_bytes,
+            )?
+        };
+
+        {
+            let lock = atlas.state.lock();
+            let ring_len = lock.backend.fast_pool.staging.borrow().large.len();
+            assert!((1..=LARGE_LIMIT).contains(&ring_len));
+        }
+        {
+            let lock = atlas.state.lock();
+            let staging = lock.backend.fast_pool.staging.borrow();
+            assert_eq!(staging.large.back(), Some(&a));
+            assert_eq!(staging.bytes(), 12 * 640 * 640 * 4);
+        }
+        let stats = take_atlas_upload_stats();
+        assert_eq!(stats.strip_waits, 2);
+        assert_eq!(stats.strips_busy, 10 + 2 * 12);
+        assert_eq!(stats.strip_hits, 12);
+        assert_eq!(stats.fallback_calls, 0);
+        assert_eq!(stats.fallback_bytes, 0);
+        assert!(stats.strips_busy >= stats.strip_waits * (LARGE_LIMIT as u64));
+
+        assert_tile_pixels_match(&device, &context, &atlas, &waited, 600, 600, &waited_bytes)?;
+        assert_tile_pixels_match(
+            &device,
+            &context,
+            &atlas,
+            &tile_large,
+            large_w,
+            large_h,
+            &large_bytes,
+        )?;
+        assert_tile_pixels_match(
+            &device,
+            &context,
+            &atlas,
+            &tile_small,
+            small_w,
+            small_h,
+            &small_bytes,
+        )
+    }
+
+    #[test]
+    fn staging_tiers_share_one_byte_budget() {
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+        atlas.state.lock().backend.fast_pool.staging.get_mut().force_busy = true;
+        reset_atlas_upload_stats();
+        for id in 0..48 {
+            insert_polychrome(&atlas, id, 256, 256);
+        }
+        let stats = take_atlas_upload_stats();
+        assert_eq!((stats.strip_hits, stats.strip_waits, stats.fallback_calls), (48, 0, 0));
+        for id in 48..54 {
+            insert_polychrome(&atlas, id, 600, 600);
+        }
+        let lock = atlas.state.lock();
+        let staging = lock.backend.fast_pool.staging.borrow();
+        assert_eq!(staging.small.len(), SMALL_LIMIT);
+        assert_eq!(staging.large.len(), 5);
+        assert!(staging.bytes() <= STAGING_BUDGET);
+        let stats = take_atlas_upload_stats();
+        assert_eq!((stats.strip_hits, stats.strip_waits, stats.fallback_calls), (6, 1, 0));
+    }
+
+    #[test]
+    fn test_staging_switch_bypasses_staging_ring() {
+        let renderer = crate::D3D11HeadlessRenderer::new().expect("headless renderer");
+        struct StagingReset<'a>(&'a crate::D3D11HeadlessRenderer);
+        impl Drop for StagingReset<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.set_polychrome_staging_for_test(true);
+            }
+        }
+        let _reset = StagingReset(&renderer);
+
+        let (device, context) = warp();
+        let atlas = DirectXAtlas::new(&device, &context);
+        assert!(renderer.set_polychrome_staging_for_test(false));
+        renderer.reset_atlas_upload_stats_for_test();
+        let _tile_unstaged = insert_polychrome(&atlas, 1, 600, 600);
+        {
+            let lock = atlas.state.lock();
+            assert!(lock.backend.fast_pool.staging.borrow().large.is_empty());
+            assert_eq!(lock.backend.fast_pool.staging.borrow().bytes(), 0);
+        }
+        assert_eq!(renderer.take_atlas_upload_stats_for_test(), (0, 0, 0, 0, 0));
+
+        assert!(renderer.set_polychrome_staging_for_test(true));
+        renderer.reset_atlas_upload_stats_for_test();
+        let _tile_staged = insert_polychrome(&atlas, 2, 600, 600);
+        assert_eq!(super::UPLOAD_STATS.with(|stats| stats.get().strip_hits), 1);
+        insert_polychrome(&atlas, 3, 600, 600);
+        insert_polychrome(&atlas, 4, 600, 600);
+        assert!(!atlas.state.lock().backend.fast_pool.staging.borrow().large.is_empty());
+        let (hits, waits, _busy, fallbacks, fallback_bytes) =
+            renderer.take_atlas_upload_stats_for_test();
+        assert_eq!((hits, waits, fallbacks, fallback_bytes), (3, 0, 0, 0));
+    }
+}

@@ -6,6 +6,7 @@
 //! window-side half stays in `gpui_windows::fast` and reaches this one through
 //! the `pub` items re-exported from [`crate::fast`].
 
+pub(crate) mod atlas_pool;
 pub mod composition;
 pub(crate) mod composition_scene;
 pub mod device_recovery;

@@ -978,7 +978,9 @@ impl Harness {
     }
 }
 
-fn create_device(driver_type: D3D_DRIVER_TYPE) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+pub(crate) fn create_device(
+    driver_type: D3D_DRIVER_TYPE,
+) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device = None;
     let mut context = None;
     unsafe {
@@ -1057,6 +1059,18 @@ fn read_back(
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
 ) -> Result<Vec<u8>> {
+    let (_, mut pixels) = read_back_bgra(device, context, texture)?;
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Ok(pixels)
+}
+
+pub(crate) fn read_back_bgra(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+) -> Result<(usize, Vec<u8>)> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
     let (width, height) = (desc.Width as usize, desc.Height as usize);
@@ -1087,10 +1101,7 @@ fn read_back(
         }
         context.Unmap(&staging, 0);
     }
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    Ok(pixels)
+    Ok((width, pixels))
 }
 
 // Core test-support comes from the target dev-dependency. This test does not

@@ -82,6 +82,10 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test -p gpui_perf --lib verify_compares_scroll_scenarios_with_scroll_layers_on_and_off
 
+      - name: Test atlas pool on Direct3D WARP
+        if: runner.os == 'Windows'
+        run: cargo test -p gpui_renderer_d3d11 --features test-support fast::atlas_pool -- --nocapture
+
       - name: Check gpui_perf
         run: cargo check -p gpui_perf --all-targets
 
