@@ -21,7 +21,7 @@ use gpui_util::collections::{FxHashMap, FxHashSet};
 use crate::fast::dependencies::{RenderDependencies, StateVersion};
 use crate::fast::layers::COMPILED;
 use crate::fast::layers::record::LayerRecord;
-use crate::{App, EntityId, GlobalElementId, Interactivity, PrepaintStateIndex, Window};
+use crate::{App, EntityId, GlobalElementId, Interactivity, PathHash, PrepaintStateIndex, Window};
 
 /// Where a scroll container's offset lives, which scrolls and reads of it are
 /// noted under.
@@ -236,12 +236,12 @@ pub(crate) fn note_scrolled(window: &mut Window, container: &ScrollContainer) {
 /// Notes that a wheel moved the list whose state `version` counts changes
 /// of, as its scroll listener does before it notifies `view`, the view that
 /// painted it. Only a unique registration at a standalone `placement` can
-/// credit that notification; nested, expired, or reparented listeners
-/// invalidate state readers and leave the notification uncredited.
+/// credit that notification; nested listeners invalidate state readers, and
+/// uncredited scrolls leave the notification uncredited.
 pub(crate) fn note_list_scrolled(
     window: &mut Window,
     version: &StateVersion,
-    placement: Option<&GlobalElementId>,
+    placement: Option<PathHash>,
     view: EntityId,
 ) {
     if !COMPILED {
@@ -252,7 +252,7 @@ pub(crate) fn note_list_scrolled(
         scrolls
             .scrolled_sources
             .insert(ScrollSource::of_state(version));
-        placement.filter(|id| {
+        placement.and_then(|hash| {
             let mut lists = scrolls.containers.iter().filter_map(|(other, container)| {
                 container
                     .version
@@ -260,15 +260,20 @@ pub(crate) fn note_list_scrolled(
                     .is_some_and(|(painted, _)| painted.id() == version.id())
                     .then_some(other)
             });
-            lists.next() == Some(*id) && lists.next().is_none()
+            let first = lists.next()?;
+            // Same PathHash as GlobalElementId, already narrowed to this
+            // ListState's StateVersion and a single registered container.
+            (first.hash == hash && lists.next().is_none()).then(|| first.clone())
         })
     };
     if let Some(id) = unique_id {
         let scrolls = &mut window.fast_layers.scrolls;
         *scrolls.scroll_notifies.entry(view).or_default() += 1;
-        scrolls.scrolled.insert(id.clone());
+        scrolls.scrolled.insert(id);
     } else {
-        version.bump();
+        if placement.is_none() {
+            version.bump();
+        }
         super::wheel::keep_notify_uncredited(window, view);
     }
 }
@@ -674,14 +679,14 @@ fn without_scroll_state(
     if !dependencies
         .states
         .iter()
-        .any(|(version, _)| version.id() == *id)
+        .any(|read| read.version.id() == *id)
     {
         return None;
     }
     let states: Vec<_> = dependencies
         .states
         .iter()
-        .filter(|(version, _)| version.id() != *id)
+        .filter(|read| read.version.id() != *id)
         .cloned()
         .collect();
     Some(RenderDependencies {
@@ -724,9 +729,9 @@ pub(crate) fn changed(
     cx.dependencies_changed(dependencies, window.inside_notified_view())
         || offset_read_changed(window, dependencies)
         || (!scrolled.is_empty()
-            && dependencies.states.iter().any(|(version, _)| {
-                Some(version.id()) != own_state
-                    && scrolled.contains(&ScrollSource::of_state(version))
+            && dependencies.states.iter().any(|read| {
+                Some(read.version.id()) != own_state
+                    && scrolled.contains(&ScrollSource::of_state(&read.version))
             }))
         || (!notified.is_empty()
             && dependencies

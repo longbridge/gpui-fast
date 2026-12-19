@@ -234,6 +234,7 @@ mod uniform {
         decision, draw, expanded_quads, extended_frames, fractional_deltas, held_rows, open_at,
         row_color, wheel, wheel_deltas, with_window,
     };
+    use crate::fast::dependencies::{StateVersion, note_state_read};
     use crate::{
         AnyWindowHandle, Context, IntoElement, ParentElement as _, Render, Styled as _,
         TestAppContext, Window, WindowHandle, div, px, rgb,
@@ -247,6 +248,7 @@ mod uniform {
         pub(super) count: usize,
         pub(super) row_height: f32,
         tint: bool,
+        row_state: Option<StateVersion>,
         background: crate::Hsla,
         pub(super) rendered: Rc<RefCell<Vec<Range<usize>>>>,
     }
@@ -260,7 +262,12 @@ mod uniform {
                 crate::uniform_list(
                     "list",
                     self.count,
-                    cx.processor(move |_, range: Range<usize>, _, _| {
+                    cx.processor(move |page, range: Range<usize>, _, cx| {
+                        if range.contains(&5)
+                            && let Some(state) = &page.row_state
+                        {
+                            note_state_read(cx, state);
+                        }
                         rendered.borrow_mut().push(range.clone());
                         range
                             .map(|row| {
@@ -298,6 +305,7 @@ mod uniform {
             count,
             row_height,
             tint: false,
+            row_state: None,
             background: rgb(0xffffff).into(),
             rendered: log,
         });
@@ -321,6 +329,39 @@ mod uniform {
         assert_eq!(decision(cx, window), Some(Decision::Bypass));
         wheel(cx, window, -ROW_HEIGHT);
         assert_eq!(decision(cx, window), Some(Decision::Repaint));
+    }
+
+    #[crate::test]
+    fn extending_a_list_counts_a_held_rows_state_once(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (handle, log) = page(cx, 1000);
+        let window = handle.into();
+        let state = StateVersion::default();
+        handle
+            .update(cx, |page, _, _| page.row_state = Some(state.clone()))
+            .unwrap();
+        promote(cx, window);
+        let reads = |cx: &mut TestAppContext| {
+            with_window(cx, window, |window, _| {
+                let layer = window.fast_layers.layers.values().next().unwrap();
+                let record = layer.record.as_ref().unwrap();
+                record.dependencies.state_read_count(&state)
+            })
+        };
+        assert_eq!(reads(cx), 1);
+        rendered_rows(&log);
+        let before = extended_frames();
+        for _ in 0..3 {
+            wheel(cx, window, -ROW_HEIGHT);
+            assert_eq!(decision(cx, window), Some(Decision::Composite));
+            let added = rendered_rows(&log);
+            assert!(!added.is_empty());
+            assert!(added.iter().all(|range| !range.contains(&5)));
+        }
+        assert_eq!(extended_frames() - before, 3);
+        assert_eq!(reads(cx), 1, "extending counted a held row again");
     }
 
     /// A uniform list whose row 1 hosts a native surface, as a web view in a
@@ -3639,6 +3680,110 @@ mod list {
                 offset_in_item: px(0.),
             }
         );
+    }
+
+    #[crate::test]
+    fn a_scrolled_plain_list_with_layers_inactive_does_not_repaint_cached_parent(
+        cx: &mut TestAppContext,
+    ) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        struct Sibling;
+
+        impl Render for Sibling {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(10.)).h(px(10.))
+            }
+        }
+
+        struct CachedParent {
+            list: Entity<ListPage>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for CachedParent {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let style = crate::StyleRefinement::default().size_full();
+                div().size_full().child(self.list.clone().cached(style))
+            }
+        }
+
+        struct Root {
+            parent: Entity<CachedParent>,
+            sibling: Entity<Sibling>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let parent_style = crate::StyleRefinement::default()
+                    .w(px(VIEWPORT_WIDTH))
+                    .h(px(VIEWPORT_HEIGHT));
+                let sibling_style = crate::StyleRefinement::default().w(px(10.)).h(px(10.));
+                div()
+                    .flex()
+                    .size_full()
+                    .child(self.parent.clone().cached(parent_style))
+                    .child(self.sibling.clone().cached(sibling_style))
+            }
+        }
+
+        for mode in ["layers_off", "a11y_active"] {
+            let state = ListState::new(100, ListAlignment::Top, px(0.)).measure_all();
+            let parent_renders = Rc::new(Cell::new(0));
+            let sibling = cx.new(|_| Sibling);
+            let list = cx.new(|_| ListPage {
+                state: state.clone(),
+                rendered: Rc::new(RefCell::new(Vec::new())),
+            });
+            let parent = cx.new(|_| CachedParent {
+                list,
+                renders: parent_renders.clone(),
+            });
+            let root_sibling = sibling.clone();
+            let window = cx.add_window(move |window, _| {
+                if mode == "layers_off" {
+                    window.set_scroll_layers(false);
+                } else {
+                    window.set_a11y_active_for_tests(true);
+                }
+                Root {
+                    parent,
+                    sibling: root_sibling,
+                }
+            });
+            let window: AnyWindowHandle = window.into();
+            open_at(cx, window, 1.);
+            parent_renders.set(0);
+
+            for _ in 0..3 {
+                wheel(cx, window, -20.);
+            }
+            assert!(
+                state.logical_scroll_top().item_ix > 0,
+                "mode {mode}: list should have scrolled"
+            );
+            with_window(cx, window, |window, _| {
+                assert!(
+                    window.fast_layers.layers.is_empty(),
+                    "mode {mode}: list layers should be inactive"
+                );
+            });
+            assert_eq!(
+                parent_renders.get(),
+                0,
+                "mode {mode}: cached parent should splice around scrolled list"
+            );
+
+            sibling.update(cx, |_, cx| cx.notify());
+            draw(cx, window);
+            assert_eq!(
+                parent_renders.get(),
+                0,
+                "mode {mode}: cached parent rendered when sibling notified after list wheel"
+            );
+        }
     }
 }
 
