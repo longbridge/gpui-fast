@@ -805,6 +805,10 @@ impl Harness {
         let (device, context) = [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP]
             .into_iter()
             .find_map(create_device)?;
+        Self::with_device(device, context)
+    }
+
+    fn with_device(device: ID3D11Device, context: ID3D11DeviceContext) -> Option<Harness> {
         let pipelines = DirectXRenderPipelines::new(&device)
             .inspect_err(|error| eprintln!("no pipelines: {error:#}"))
             .ok()?;
@@ -1362,6 +1366,30 @@ fn image_cover(tile: AtlasTile, bounds: Bounds<ScaledPixels>, opacity: f32) -> P
         content_mask: no_mask(),
         corner_radii: Corners::default(),
         tile,
+    }
+}
+
+#[test]
+fn drawing_the_last_sprite_releases_both_atlas_bindings() {
+    use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
+    use windows::core::Interface;
+
+    let (device, context) = create_device(D3D_DRIVER_TYPE_WARP).expect("WARP device");
+    let mut harness = Harness::with_device(device, context).expect("WARP renderer");
+    let mut scene = Scene::default();
+    let tile = image_cover_tile(&harness, 1, true);
+    scene.insert_primitive(image_cover(tile, sp(0., 0., 20., 20.), 1.0));
+    scene.finish();
+    let pixels = harness.render(&scene, device_size(20, 20), rgba(0x00000000));
+    assert_eq!(pixel(&pixels, 20, 10, 10)[3], 255);
+
+    let context = &harness.context;
+    let methods = Interface::vtable(context);
+    for get_views in [methods.VSGetShaderResources, methods.PSGetShaderResources] {
+        let mut view: Option<ID3D11ShaderResourceView> = None;
+        // SAFETY: each getter writes one owned view or null into slot zero.
+        unsafe { get_views(context.as_raw(), 0, 1, (&raw mut view).cast()) };
+        assert!(view.is_none());
     }
 }
 
