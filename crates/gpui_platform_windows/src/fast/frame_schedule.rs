@@ -25,6 +25,32 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible},
 };
 
+/// Use the same hidden window, wake coalescing and app-borrow deferral as
+/// other foreground tasks. No visible window or frame request is needed.
+#[cfg(feature = "d3d11")]
+pub(crate) fn watch_idle(
+    graphics: &crate::graphics::GraphicsSession,
+    executor: &gpui::ForegroundExecutor,
+) {
+    let foreground = executor.to_send();
+    gpui_renderer_d3d11::fast::set_idle_flush_hook(graphics, move |flush| {
+        foreground
+            .spawn(async move {
+                let _submitted = flush();
+                #[cfg(test)]
+                if _submitted {
+                    IDLE_FLUSHES.with(|count| count.set(count.get() + 1));
+                }
+            })
+            .detach();
+    });
+}
+
+#[cfg(all(test, feature = "d3d11"))]
+thread_local! {
+    static IDLE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How long a touchpad contact keeps Direct Manipulation updating before its gesture starts.
 const CONTACT_POLL: Duration = Duration::from_secs(1);
 
@@ -870,6 +896,43 @@ mod tests {
                 Some(Err(message)) => panic!("{message}"),
                 None => panic!("frame_schedule e2e test exited without producing a result"),
             }
+        }
+
+        #[test]
+        fn idle_atlas_flush_runs_once_on_the_window_thread() {
+            use gpui::{AtlasKey, DevicePixels, ImageId, RenderImageParams};
+            use std::borrow::Cow;
+
+            run_window_test(|hwnd, _, _, cx| {
+                Box::pin(async move {
+                    let before = super::super::IDLE_FLUSHES.get();
+                    let inner = crate::window_from_hwnd(hwnd)
+                        .ok_or_else(|| "missing test window".to_string())?;
+                    let atlas = inner.state.renderer.borrow().sprite_atlas();
+                    let key = AtlasKey::Image(RenderImageParams {
+                        image_id: ImageId(1),
+                        frame_index: 0,
+                    });
+                    let pixels = vec![0; 600 * 600 * 4];
+                    let extent = size(DevicePixels(600), DevicePixels(600));
+                    atlas
+                        .get_or_insert_with(key.clone(), &mut || {
+                            Ok(Some((extent, Cow::Borrowed(&pixels))))
+                        })
+                        .map_err(|error| format!("upload failed: {error:#}"))?
+                        .ok_or_else(|| "missing atlas tile".to_string())?;
+                    atlas.remove(&key);
+                    let limit = Instant::now() + Duration::from_secs(10);
+                    while super::super::IDLE_FLUSHES.get() == before && Instant::now() < limit {
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                    }
+                    let count = super::super::IDLE_FLUSHES.get() - before;
+                    if count != 1 {
+                        return Err(format!("expected one foreground idle flush, got {count}"));
+                    }
+                    Ok(())
+                })
+            });
         }
 
         #[test]
