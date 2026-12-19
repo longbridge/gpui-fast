@@ -7,6 +7,11 @@ repository = "https://github.com/longbridge/gpui-fast"
 windows_capture_version = "=1.4.2"
 # Upstream depends on registry wgpu; releases use the same version.
 wgpu_version = "31.0.1"
+# Upstream pins zed-xim to a Git revision. The registry's zed-xim 0.4.0-zed
+# has the same version but older code: its xim-ctext restarts decoding from
+# the first byte when the output buffer grows, so IME text such as Japanese
+# preedit is duplicated. Official GPUI 0.3.0 publishes with zed-xim 0.3.0.
+xim_version = "0.3.0"
 
 # Dependencies come before their consumers.
 crates = [
