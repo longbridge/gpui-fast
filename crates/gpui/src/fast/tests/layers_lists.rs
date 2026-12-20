@@ -5904,3 +5904,331 @@ mod layout_states {
         }
     }
 }
+
+/// Uniform lists whose rows are each a cached view of their own, kept by the
+/// view holding the list, which renders again for what it shows beside them.
+mod row_views {
+    use super::{
+        Decision, ROW_HEIGHT, VIEWPORT_HEIGHT, VIEWPORT_WIDTH, compare_with_layers_off, decision,
+        draw, open_at, row_color, wheel, with_window,
+    };
+    use crate::{
+        AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, IntoElement,
+        ParentElement as _, Render, StyleRefinement, Styled as _, TestAppContext, Window,
+        WindowHandle, div, px, rgb,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        ops::Range,
+        rc::Rc,
+    };
+
+    /// The rows whose views rendered, in order.
+    type Renders = Rc<RefCell<Vec<usize>>>;
+
+    /// What a row's view draws, handed to it by the view holding the list,
+    /// which notifies it when that changes, as a list keeping a view for
+    /// each of its places does.
+    struct Handed;
+
+    /// A row drawn as a view of its own, logging its renders.
+    struct RowView {
+        row: usize,
+        handed: Entity<Handed>,
+        color: Rc<Cell<usize>>,
+        renders: Renders,
+    }
+
+    impl Render for RowView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let Handed = self.handed.read(cx);
+            self.renders.borrow_mut().push(self.row);
+            div()
+                .w(px(VIEWPORT_WIDTH))
+                .h(px(ROW_HEIGHT))
+                .bg(row_color(self.color.get()))
+        }
+    }
+
+    /// A row's view, and what the view holding the list hands it.
+    struct Slot {
+        view: Entity<RowView>,
+        handed: EntityId,
+        color: Rc<Cell<usize>>,
+    }
+
+    /// What a page's rows show, which arrivals change.
+    struct Rows {
+        /// Each row's colour.
+        colors: Vec<usize>,
+        /// The view each row is drawn as, by its index among the page's.
+        views: Vec<usize>,
+    }
+
+    /// A white panel holding a uniform list of 1000 rows, each a [`RowView`]
+    /// drawn as a cached view, which the row renderer hands what [`Rows`]
+    /// says, and a count of arrivals beside it, which the panel renders
+    /// again for, as a pane counting arrivals does.
+    struct RowViewsPage {
+        slots: Vec<Slot>,
+        rows: Entity<Rows>,
+        arrived: usize,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl RowViewsPage {
+        /// The view row `row` is drawn as, handed its colour: notified if it
+        /// changed.
+        fn row(&self, row: usize, cx: &mut App) -> AnyView {
+            let rows = self.rows.read(cx);
+            let (color, slot) = (rows.colors[row], &self.slots[rows.views[row]]);
+            if slot.color.replace(color) != color {
+                cx.notify(slot.handed);
+            }
+            slot.view.clone().into()
+        }
+    }
+
+    impl Render for RowViewsPage {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div()
+                .size_full()
+                .bg(rgb(0xffffff))
+                .child(
+                    crate::uniform_list(
+                        "list",
+                        self.slots.len(),
+                        cx.processor(|page, range: Range<usize>, _, cx| {
+                            range
+                                .map(|row| {
+                                    page.row(row, cx).cached(
+                                        StyleRefinement::default()
+                                            .w(px(VIEWPORT_WIDTH))
+                                            .h(px(ROW_HEIGHT)),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .w(px(VIEWPORT_WIDTH))
+                    .h(px(VIEWPORT_HEIGHT)),
+                )
+                .child(
+                    div()
+                        .w(px(VIEWPORT_WIDTH))
+                        .h(px(ROW_HEIGHT))
+                        .bg(row_color(self.arrived)),
+                )
+        }
+    }
+
+    /// A [`RowViewsPage`], drawn twice, the rows whose views rendered, and
+    /// how often it did.
+    fn page(cx: &mut TestAppContext) -> (WindowHandle<RowViewsPage>, Renders, Rc<Cell<usize>>) {
+        let rows = Renders::default();
+        let pages = Rc::new(Cell::new(0));
+        let (row_renders, page_renders) = (rows.clone(), pages.clone());
+        let handle = cx.add_window(move |_, cx| RowViewsPage {
+            slots: (0..1000)
+                .map(|row| {
+                    let handed = cx.new(|_| Handed);
+                    let color = Rc::new(Cell::new(row));
+                    let view = cx.new(|_| RowView {
+                        row,
+                        handed: handed.clone(),
+                        color: color.clone(),
+                        renders: row_renders.clone(),
+                    });
+                    Slot {
+                        view,
+                        handed: handed.entity_id(),
+                        color,
+                    }
+                })
+                .collect(),
+            rows: cx.new(|_| Rows {
+                colors: (0..1000).collect(),
+                views: (0..1000).collect(),
+            }),
+            arrived: 0,
+            renders: page_renders,
+        });
+        open_at(cx, handle.into(), 1.);
+        (handle, rows, pages)
+    }
+
+    /// The rows whose views rendered since the last call, among `rows`.
+    fn rendered(renders: &Renders, rows: Range<usize>) -> Vec<usize> {
+        let mut rendered: Vec<usize> = renders.take();
+        rendered.retain(|row| rows.contains(row));
+        rendered
+    }
+
+    /// Counts one more arrival beside the list, which `change` changes the
+    /// rows of, and draws the frame.
+    fn arrive_changing(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<RowViewsPage>,
+        change: impl FnOnce(&mut Rows),
+    ) {
+        handle
+            .update(cx, |page, _, cx| {
+                page.arrived += 1;
+                page.rows.update(cx, |rows, cx| {
+                    change(rows);
+                    cx.notify();
+                });
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx, handle.into());
+    }
+
+    /// Counts one more arrival beside the list, recolouring the rows
+    /// `recolored`, and draws the frame.
+    fn arrive(cx: &mut TestAppContext, handle: WindowHandle<RowViewsPage>, recolored: &[usize]) {
+        arrive_changing(cx, handle, |rows| {
+            for row in recolored {
+                rows.colors[*row] += 500;
+            }
+        });
+    }
+
+    /// The view holding a list at rest renders again: the rows it shows
+    /// stayed as they were, and none renders.
+    #[crate::test]
+    fn an_arrival_beside_a_list_at_rest_renders_no_row(cx: &mut TestAppContext) {
+        let (handle, rows, _) = page(cx);
+        rows.take();
+        for step in 0..3 {
+            arrive(cx, handle, &[]);
+            assert_eq!(rendered(&rows, 0..1000), Vec::<usize>::new(), "step {step}");
+        }
+    }
+
+    /// The same, once the list was scrolled onto its layer: the rows it
+    /// shows, 6 to 10, stayed as they were, and none renders, while the
+    /// layer grows its overscan; once it has, no row renders. It draws as it
+    /// does without its layer, then and as it scrolls on.
+    #[crate::test]
+    fn an_arrival_beside_a_list_on_its_layer_renders_no_row(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (handle, rows, _) = page(cx);
+        let (without, _, _) = page(cx);
+        let window: AnyWindowHandle = handle.into();
+        compare_with_layers_off(cx, window, without.into(), &[-20.; 6], "scroll");
+        assert_eq!(decision(cx, window), Some(Decision::Composite));
+        rows.take();
+        for step in 0..8 {
+            arrive(cx, handle, &[]);
+            arrive(cx, without, &[]);
+            let rendered = rendered(&rows, 0..1000);
+            assert!(
+                rendered.iter().all(|row| !(6..11).contains(row)),
+                "step {step}: {rendered:?}"
+            );
+            if step >= 5 {
+                assert_eq!(rendered, Vec::<usize>::new(), "step {step}");
+            }
+        }
+        compare_with_layers_off(cx, window, without.into(), &[-20.; 12], "scroll on");
+    }
+
+    /// An arrival that changes what one row the list shows draws, on its
+    /// layer, renders that row alone, which shows its change.
+    #[crate::test]
+    fn an_arrival_changing_a_row_on_its_layer_renders_that_row_alone(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (handle, rows, _) = page(cx);
+        let (without, _, _) = page(cx);
+        let window: AnyWindowHandle = handle.into();
+        compare_with_layers_off(cx, window, without.into(), &[-20.; 6], "scroll");
+        rows.take();
+        // Rows 6 to 10 show.
+        for (step, row) in [7, 9, 7].into_iter().enumerate() {
+            arrive(cx, handle, &[row]);
+            arrive(cx, without, &[row]);
+            assert_eq!(rendered(&rows, 6..11), [row], "step {step}");
+            compare_with_layers_off(cx, window, without.into(), &[0.], "after");
+        }
+    }
+
+    /// An arrival that draws a row the layer holds but the list does not
+    /// show as another view, on a frame that keeps every row it shows: the
+    /// row is rendered again as it comes to show, and shows the other view.
+    #[crate::test]
+    fn a_row_handed_as_another_view_off_screen_shows_it(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (handle, rows, _) = page(cx);
+        let (without, _, _) = page(cx);
+        let window: AnyWindowHandle = handle.into();
+        compare_with_layers_off(cx, window, without.into(), &[-20.; 6], "scroll");
+        for _ in 0..6 {
+            arrive(cx, handle, &[]);
+            arrive(cx, without, &[]);
+        }
+        // Rows 11 to 15 show, and are found as they were, then 6 to 10 again.
+        compare_with_layers_off(cx, window, without.into(), &[-20.; 5], "down");
+        compare_with_layers_off(cx, window, without.into(), &[20.; 5], "back");
+        rows.take();
+        // Row 14 is held, below the rows shown.
+        for page in [handle, without] {
+            arrive_changing(cx, page, |rows| {
+                rows.views[14] = 500;
+                rows.colors[14] += 500;
+            });
+        }
+        assert_eq!(rendered(&rows, 0..1000), Vec::<usize>::new());
+        compare_with_layers_off(cx, window, without.into(), &[-20.; 8], "scroll to it");
+    }
+
+    /// A list whose view renders again on frame after frame keeps its layer
+    /// while the rows it shows stay as they were:
+    /// rendered again as the same views, they are not a change of its
+    /// content.
+    #[crate::test]
+    fn a_list_whose_view_renders_again_and_again_keeps_its_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (handle, rows, _) = page(cx);
+        let window: AnyWindowHandle = handle.into();
+        for _ in 0..2 {
+            wheel(cx, window, -10.);
+        }
+        rows.take();
+        let frame =
+            |cx: &mut TestAppContext| with_window(cx, window, |window, _| window.fast_layers.frame);
+        for step in 0..30 {
+            let before = frame(cx);
+            handle
+                .update(cx, |page, _, cx| {
+                    page.arrived += 1;
+                    page.rows.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                })
+                .unwrap();
+            if frame(cx) == before {
+                draw(cx, window);
+            }
+            assert_eq!(frame(cx), before + 1, "step {step}");
+            assert_eq!(
+                decision(cx, window),
+                Some(Decision::Composite),
+                "step {step}"
+            );
+        }
+        assert_eq!(rendered(&rows, 0..1000), Vec::<usize>::new());
+        assert_eq!(
+            with_window(cx, window, |window, _| window.layout_stats().layers_demoted),
+            0
+        );
+    }
+}
