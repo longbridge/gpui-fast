@@ -3101,6 +3101,7 @@ extern "C" fn handle_key_event(
                 && !key_down_event.keystroke.modifiers.control
                 && !key_down_event.keystroke.modifiers.function
                 && !key_down_event.keystroke.modifiers.platform
+                && crate::fast::ime_key::ime_sees_key_first(&key_down_event.keystroke)
                 && main_thread_marker().is_some_and(is_ime_input_source_active)
                 && with_input_handler(this, |input_handler| {
                     input_handler.query_prefers_ime_for_printable_keys()
