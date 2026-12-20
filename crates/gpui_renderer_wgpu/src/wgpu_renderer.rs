@@ -234,7 +234,7 @@ pub(crate) struct WgpuRendererCore {
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
 /// device that owns `core`, so it cannot outlive it: there is no surface-only state.
-enum RendererState {
+pub(crate) enum RendererState {
     /// Frames can be drawn.
     Ready {
         surface: wgpu::Surface<'static>,
@@ -255,7 +255,7 @@ pub struct WgpuRenderer {
     /// Compositor GPU hint for adapter selection (unused on WASM).
     #[allow(dead_code)]
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
-    state: RendererState,
+    pub(crate) state: RendererState,
     pub(crate) surface_config: wgpu::SurfaceConfiguration,
     pub(crate) atlas: Arc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
@@ -557,7 +557,7 @@ impl WgpuRenderer {
         // Adapter selection configures the surface with this same configuration when it
         // creates the context, so only configure it here when that did not happen.
         if !surface_configured {
-            surface.configure(&context.device, &surface_config);
+            crate::fast::surface_config::configure(&surface, &context.device, &surface_config)?;
         }
 
         let surface_format = SurfaceFormats::of(&surface_config).view;
@@ -2235,10 +2235,7 @@ impl WgpuRenderer {
         if alpha_mode_changed {
             core.rebuild_pipelines(SurfaceFormats::of(&self.surface_config).view, alpha_mode);
         }
-        surface.configure(&core.resources.device, &self.surface_config);
-        self.state = RendererState::Ready { surface, core };
-
-        Ok(())
+        crate::fast::surface_config::configure_moved(self, surface, core)
     }
 
     pub fn destroy(&mut self) {

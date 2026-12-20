@@ -56,6 +56,9 @@ struct Host {
     screens: Option<Option<Screens>>,
     scale: f32,
     root: xproto::Window,
+    /// A popup window could not get a renderer (the driver rejected its
+    /// surface), so the window has no room for popups and they stay in it.
+    no_popup_windows: bool,
 }
 
 struct Popup {
@@ -125,6 +128,9 @@ impl PlatformPopupHost for X11Window {
         let scale = self.scale_factor();
         let cached = HOSTS.with_borrow_mut(|hosts| {
             let host = hosts.entry(x_window).or_default();
+            if host.no_popup_windows {
+                return Some(None);
+            }
             host.root = visual.root;
             if host.scale != scale {
                 host.scale = scale;
@@ -222,7 +228,7 @@ fn present(window: &X11Window, popup: &PopupFrame, scene: &Scene) -> anyhow::Res
                 return Ok(());
             }
             let spare = spare.filter(|spare| !spare.device_lost());
-            let created = OverlayWindow::new(
+            let created = match OverlayWindow::new(
                 xcb,
                 renderer,
                 spare,
@@ -232,7 +238,18 @@ fn present(window: &X11Window, popup: &PopupFrame, scene: &Scene) -> anyhow::Res
                 visual.depth,
                 visual.visual_id,
                 bounds.size,
-            )?;
+            ) {
+                Ok(created) => created,
+                Err(error) => {
+                    // Popups stay in the window from now on; `present_popups`
+                    // asks for the room again after this and draws the frame
+                    // again with the popup inside.
+                    HOSTS.with_borrow_mut(|hosts| {
+                        hosts.entry(ptr.x_window).or_default().no_popup_windows = true;
+                    });
+                    return Err(error.context("popups stay in the window"));
+                }
+            };
             Popup {
                 window: created,
                 bounds: Bounds::default(),
