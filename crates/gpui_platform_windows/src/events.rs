@@ -66,6 +66,7 @@ impl DrawCoordinator {
             None
         } else {
             self.drawing.set(true);
+            crate::fast::frame_schedule::begin_draw(self);
             Some(DrawWindowGuard { coordinator: self })
         }
     }
@@ -78,6 +79,7 @@ struct DrawWindowGuard<'a> {
 impl Drop for DrawWindowGuard<'_> {
     fn drop(&mut self) {
         self.coordinator.drawing.set(false);
+        crate::fast::frame_schedule::end_draw(self.coordinator);
     }
 }
 
