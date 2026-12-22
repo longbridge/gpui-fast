@@ -2452,6 +2452,10 @@ impl App {
                         self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
                             .unwrap();
                     }
+                    crate::fast::misc::test_draw::release_dropped(self, |cx| {
+                        cx.release_dropped_entities();
+                        cx.release_dropped_focus_handles();
+                    });
                 }
 
                 if self.pending_effects.is_empty() {
