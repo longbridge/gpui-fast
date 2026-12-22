@@ -46,3 +46,16 @@ pub(crate) fn record_entities_accessed(
     tracked_entities.extend(entities.iter().copied());
     cx.tracked_entities.insert(window_id, tracked_entities);
 }
+
+/// Releases what a test-mode draw dropped, before `flush_effects` decides
+/// the effects are flushed.
+///
+/// A draw clears last frame, which can drop the last handle to an entity or
+/// a focus handle, such as the state of an element that is gone. Upstream
+/// exits the flush loop right after that draw when no effect is pending, so
+/// those stay alive until the next update; releasing a focused handle is
+/// what blurs its window, so the window kept a focus that no longer exists.
+pub(crate) fn release_after_test_draw(cx: &mut App) {
+    cx.release_dropped_entities();
+    cx.release_dropped_focus_handles();
+}

@@ -2452,13 +2452,7 @@ impl App {
                         self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
                             .unwrap();
                     }
-                    // A draw clears last frame, which can drop the last
-                    // handle to an entity or a focus handle, such as the
-                    // state of an element that is gone. Release them before
-                    // deciding the effects are flushed: releasing a focused
-                    // handle blurs its window.
-                    self.release_dropped_entities();
-                    self.release_dropped_focus_handles();
+                    crate::fast::tracked_entities::release_after_test_draw(self);
                 }
 
                 if self.pending_effects.is_empty() {
@@ -2482,7 +2476,7 @@ impl App {
     /// Repeatedly called during `flush_effects` to release any entities whose
     /// reference count has become zero. We invoke any release observers before dropping
     /// each entity.
-    fn release_dropped_entities(&mut self) {
+    pub(crate) fn release_dropped_entities(&mut self) {
         loop {
             let dropped = self.entities.take_dropped();
             if dropped.is_empty() {
@@ -2502,7 +2496,7 @@ impl App {
     }
 
     /// Repeatedly called during `flush_effects` to handle a focused handle being dropped.
-    fn release_dropped_focus_handles(&mut self) {
+    pub(crate) fn release_dropped_focus_handles(&mut self) {
         let focus_handles = self.focus_handles.clone();
         let mut focus_handles = focus_handles.write();
         let FocusMap {
