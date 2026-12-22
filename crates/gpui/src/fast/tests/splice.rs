@@ -1865,3 +1865,75 @@ mod around_cached_parts {
         }
     }
 }
+
+/// A focused element that goes away in a frame drawn from last frame around
+/// the view it was in gives up focus once the change is taken in, however
+/// few frames that takes.
+mod focused_element_removed {
+    use crate::{
+        AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+        Render, StyleRefinement, Styled as _, TestAppContext, Window, deferred, div, px,
+    };
+
+    /// A square that keeps its focus handle in its element state, as a
+    /// button does, shown while `show` is set.
+    struct Controls {
+        show: bool,
+    }
+    impl Render for Controls {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let focus = self.show.then(|| {
+                window
+                    .use_keyed_state("control", cx, |_, cx| cx.focus_handle().tab_stop(true))
+                    .read(cx)
+                    .clone()
+            });
+            div()
+                .size(px(48.))
+                .children(focus.map(|focus| div().size(px(24.)).track_focus(&focus)))
+        }
+    }
+
+    /// `controls` beside a deferred layer, as a root with a notification
+    /// layer is.
+    struct Root {
+        controls: Entity<Controls>,
+    }
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(
+                    self.controls
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(48.))),
+                )
+                .child(deferred(div().size(px(24.))))
+        }
+    }
+
+    #[crate::test]
+    fn removing_the_focused_element_blurs_the_window(cx: &mut TestAppContext) {
+        let controls = cx.new(|_| Controls { show: true });
+        let (_, cx) = cx.add_window_view({
+            let controls = controls.clone();
+            move |_, _| Root { controls }
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus_next(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.focused(cx).is_some(), "the control takes focus");
+        });
+        controls.update(cx, |controls, cx| {
+            controls.show = false;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            assert!(
+                window.focused(cx).is_none(),
+                "the window gives up the focus of the control that went away"
+            );
+        });
+    }
+}

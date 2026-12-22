@@ -2452,6 +2452,13 @@ impl App {
                         self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
                             .unwrap();
                     }
+                    // A draw clears last frame, which can drop the last
+                    // handle to an entity or a focus handle, such as the
+                    // state of an element that is gone. Release them before
+                    // deciding the effects are flushed: releasing a focused
+                    // handle blurs its window.
+                    self.release_dropped_entities();
+                    self.release_dropped_focus_handles();
                 }
 
                 if self.pending_effects.is_empty() {
