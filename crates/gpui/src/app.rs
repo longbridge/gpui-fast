@@ -3996,9 +3996,9 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, Empty, FallbackFontClass, InteractiveElement as _, IntoElement,
-        MissingGlyph, ParentElement as _, Render, SystemWindowTab, SystemWindowTabController,
-        TestAppContext, Window, WindowId, WindowOptions,
+        AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
+        SystemWindowTab, SystemWindowTabController, TestAppContext, Window, WindowId,
+        WindowOptions,
     };
 
     #[gpui::test]
