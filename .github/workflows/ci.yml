@@ -78,6 +78,18 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test -p gpui_renderer_d3d11 --features test-support fast::layers -- --nocapture
 
+      - name: Test DirectWrite text shaping
+        if: runner.os == 'Windows'
+        run: cargo test -p gpui_platform_windows direct_write::tests -- --nocapture
+
+      - name: Test the DirectWrite text format cache
+        if: runner.os == 'Windows'
+        run: cargo test -p gpui_platform_windows fast::text_format_cache::tests -- --nocapture
+
+      - name: Test the Windows text system
+        if: runner.os == 'Windows'
+        run: cargo test -p gpui_platform --test text_system -- --nocapture
+
       - name: Verify scroll layers during scrolling and dragging
         if: runner.os == 'Linux'
         run: cargo test -p gpui_perf --lib verify_compares_scroll_scenarios_with_scroll_layers_on_and_off
