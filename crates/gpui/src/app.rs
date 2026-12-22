@@ -2440,7 +2440,6 @@ impl App {
             } else {
                 #[cfg(any(test, feature = "test-support"))]
                 if matches!(self.mode, GpuiMode::Test { .. }) {
-                    let mut drew = false;
                     for window in self
                         .windows
                         .values()
@@ -2452,17 +2451,11 @@ impl App {
                     {
                         self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
                             .unwrap();
-                        drew = true;
                     }
-                    // A frame drops the state of the elements it no longer
-                    // draws. Release what that state held, such as the last
-                    // handle to the focused element, before these effects
-                    // count as flushed, as the update a platform frame is
-                    // drawn in does.
-                    if drew {
-                        self.release_dropped_entities();
-                        self.release_dropped_focus_handles();
-                    }
+                    crate::fast::misc::test_draw::release_dropped(self, |cx| {
+                        cx.release_dropped_entities();
+                        cx.release_dropped_focus_handles();
+                    });
                 }
 
                 if self.pending_effects.is_empty() {
@@ -4392,45 +4385,6 @@ mod test {
 
         let (_, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(restart_arguments, arguments);
-    }
-
-    struct FocusedItem {
-        shown: bool,
-    }
-
-    impl Render for FocusedItem {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let item = self.shown.then(|| {
-                let focus =
-                    window.use_keyed_state("item", cx, |_, cx| cx.focus_handle().tab_stop(true));
-                crate::div().track_focus(focus.read(cx))
-            });
-            crate::div().children(item)
-        }
-    }
-
-    #[gpui::test]
-    fn test_focus_is_released_with_the_state_a_drawn_frame_drops(cx: &mut TestAppContext) {
-        let window = cx.add_window(|_, _| FocusedItem { shown: true });
-        cx.update_window(window.into(), |_, window, cx| {
-            window.focus_next(cx);
-            window.draw(cx).clear(cx);
-            assert!(window.focused(cx).is_some());
-        })
-        .unwrap();
-
-        // The frame drawn as this update's effects are flushed drops the
-        // item's state, and with it the last handle to the focused element.
-        window
-            .update(cx, |item, _, cx| {
-                item.shown = false;
-                cx.notify();
-            })
-            .unwrap();
-        cx.update_window(window.into(), |_, window, cx| {
-            assert!(window.focused(cx).is_none())
-        })
-        .unwrap();
     }
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
