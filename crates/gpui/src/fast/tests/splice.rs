@@ -481,6 +481,45 @@ mod copied_beside_gaps {
         assert_eq!(repaired, redraw(cx));
     }
 
+    #[crate::test]
+    fn collapsing_a_child_releases_spare_layout_capacity(cx: &mut TestAppContext) {
+        use crate::InteractiveElement as _;
+        struct Rows(usize);
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(100.))
+                    .children((0..self.0).map(|i| div().id(i)))
+            }
+        }
+        let rows = cx.new(|_| Rows(256));
+        let views = vec![(rows.clone().into(), false)];
+        let (root, cx) = cx.add_window_view(|_, _| Row { views });
+        let snapshot = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let records = &window.rendered_frame.retained.records;
+                let parent = records
+                    .iter()
+                    .find(|r| crate::fast::splice::view_entity(&r.id) == Some(root.entity_id()))
+                    .unwrap();
+                parent.layout.clone().unwrap()
+            })
+        };
+        let before = snapshot(cx);
+        rows.update(cx, |rows, cx| {
+            rows.0 = 1;
+            cx.notify();
+        });
+        for _ in 0..2 {
+            let after = snapshot(cx);
+            assert_eq!(before.keys.len() - after.keys.len(), 255);
+            assert_eq!(after.element_states.len(), 1);
+            assert!(after.keys.capacity() <= 2 * after.keys.len());
+            assert!(after.element_states.capacity() <= 2 * after.element_states.len());
+        }
+    }
+
     /// A view whose hover changed, though nothing notified it, beside a
     /// view that was notified, is built again with it.
     #[crate::test]

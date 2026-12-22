@@ -487,6 +487,12 @@ impl Window {
                 {
                     previous_layout
                 } else {
+                    if kept.capacity() > 2 * kept.len() {
+                        kept.shrink_to_fit();
+                    }
+                    if element_states.capacity() > 2 * element_states.len() {
+                        element_states.shrink_to_fit();
+                    }
                     Rc::new(RetainedLayout {
                         root: previous_layout.root,
                         keys: kept,
@@ -1649,11 +1655,14 @@ pub(crate) fn kept_element_states<'a>(
     gaps: impl Iterator<Item = &'a [(GlobalElementId, std::any::TypeId)]>,
 ) -> Vec<(GlobalElementId, std::any::TypeId)> {
     let in_gaps: FxHashSet<&(GlobalElementId, std::any::TypeId)> = gaps.flatten().collect();
-    element_states
-        .iter()
-        .filter(|state| !in_gaps.contains(state))
-        .cloned()
-        .collect()
+    let mut kept = Vec::with_capacity(element_states.len());
+    kept.extend(
+        element_states
+            .iter()
+            .filter(|state| !in_gaps.contains(state))
+            .cloned(),
+    );
+    kept
 }
 
 pub(crate) fn kept_keys<'a>(
@@ -1689,11 +1698,8 @@ pub(crate) fn kept_keys<'a>(
 
     if !in_stretches {
         scratch.extend(gaps.flatten().copied());
-        let kept = keys
-            .iter()
-            .copied()
-            .filter(|key| !scratch.contains(key))
-            .collect();
+        let mut kept = Vec::with_capacity(keys.len());
+        kept.extend(keys.iter().copied().filter(|key| !scratch.contains(key)));
         scratch.clear();
         return kept;
     }
@@ -1715,11 +1721,13 @@ pub(crate) fn kept_keys<'a>(
             break;
         }
     }
-    let kept = outside
-        .iter()
-        .flat_map(|range| keys[range.clone()].iter().copied())
-        .filter(|key| scratch.contains(key))
-        .collect();
+    let mut kept = Vec::with_capacity(keys.len());
+    kept.extend(
+        outside
+            .iter()
+            .flat_map(|range| keys[range.clone()].iter().copied())
+            .filter(|key| scratch.contains(key)),
+    );
     scratch.clear();
     kept
 }
