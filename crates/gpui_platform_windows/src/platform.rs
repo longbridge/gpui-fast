@@ -490,7 +490,8 @@ impl WindowsPlatform {
                     &crate::fast::frame_schedule::WatchedDevice::device(&fast_device),
                 );
                 while crate::fast::frame_schedule::Worker::wait(&fast_worker, &stop) {
-                    let signal_source = crate::fast::frame_schedule::next(&vsync_provider);
+                    let signal_source =
+                        crate::fast::frame_schedule::next(&fast_worker, &vsync_provider);
                     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
