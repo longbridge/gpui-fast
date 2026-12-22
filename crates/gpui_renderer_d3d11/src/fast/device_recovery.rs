@@ -6,20 +6,27 @@
 //! - a resize that runs out of memory (`E_OUTOFMEMORY`) on a healthy device invalidates the
 //!   devices, and the rebuild then allocates the same size and fails the same way;
 //! - after a GPU reset (`DXGI_ERROR_DEVICE_RESET`), the renderer's retries all reuse the one set
-//!   of devices the session recreated, which a driver still recovering may lose again.
+//!   of devices the session recreated, which a driver still recovering may lose again;
+//! - after a GPU reset, `CreateSwapChainForHwnd` fails with `E_ACCESSDENIED` for as long as the
+//!   window's old flip model swap chain exists. D3D11 destroys a released swap chain when its
+//!   context is flushed or its device goes away, and a removed device no longer flushes. A failed
+//!   rebuild kept the renderer's old pipelines, globals and atlas, and with them the old device
+//!   and swap chain, so every later attempt failed the same way.
 //!
 //! So a resize is retried at the next frame unless the device is lost, a failed rebuild asks the
 //! session's device monitor for new devices a few times before giving up, and a renderer left
-//! without its devices or render target skips drawing instead of unwrapping them.
+//! without its devices or render target skips drawing instead of unwrapping them. Every window
+//! shares the lost device, so all of them let go of it before the first one is rebuilt.
 //!
 //! The window side (frame requests, the `WM_GPUI_GPU_DEVICE_LOST` handler) lives in
 //! `gpui_windows::fast::device_recovery`.
 
 use std::sync::atomic::Ordering;
 
-use anyhow::Error;
+use anyhow::{Context as _, Error, Result};
 use gpui::{DevicePixels, Size};
 
+use crate::directx_renderer::{DirectXGlobalElements, DirectXRenderPipelines};
 use crate::{D3D11Renderer, D3D11Session};
 
 /// How many times in a row a window asks for new devices before it gives up.
@@ -83,6 +90,45 @@ pub fn retry_resize(renderer: &mut D3D11Renderer) {
     }
 }
 
+/// Drops everything the renderer holds of a lost device, moving what it cannot be without to
+/// the session's new devices. Called for every window before any of them is rebuilt with
+/// [`recover`]; until then the renderer skips drawing.
+pub fn release_lost_device(session: &D3D11Session, renderer: &mut D3D11Renderer) -> Result<()> {
+    let new = &session.devices;
+    crate::fast::layers::release_tiles(renderer);
+    crate::fast::composition::release(renderer);
+    renderer.resources = None;
+    renderer.direct_composition = None;
+    crate::fast::draw_state::DrawState::forget(&mut renderer.fast_frame.state);
+    crate::fast::frame::FrameState::adapter_changed(
+        &mut renderer.fast_frame,
+        &renderer.atlas,
+        &new.adapter,
+    );
+    renderer.fast_partial = crate::fast::partial::Partial::for_adapter(&new.adapter);
+    renderer
+        .atlas
+        .handle_device_lost(&new.device, &new.device_context);
+    let moved = move_pipelines(session, renderer);
+    if let Some(lost) = renderer.devices.take() {
+        unsafe {
+            lost.device_context.OMSetRenderTargets(None, None);
+            lost.device_context.ClearState();
+            lost.device_context.Flush();
+        }
+    }
+    moved
+}
+
+fn move_pipelines(session: &D3D11Session, renderer: &mut D3D11Renderer) -> Result<()> {
+    let device = &session.devices.device;
+    renderer.globals =
+        DirectXGlobalElements::new(device).context("Creating DirectXGlobalElements")?;
+    renderer.pipelines =
+        DirectXRenderPipelines::new(device).context("Creating DirectXRenderPipelines")?;
+    Ok(())
+}
+
 /// Rebuilds the renderer on the session's new devices, and returns whether it can draw again.
 /// A failed rebuild asks the device monitor for new devices again, up to
 /// `MAX_FAILED_RECOVERIES` times in a row, and then panics.
@@ -129,7 +175,103 @@ fn is_device_lost(renderer: &D3D11Renderer) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_FAILED_RECOVERIES, RecoveryState};
+    use std::mem::ManuallyDrop;
+
+    use anyhow::Result;
+    use windows::{
+        Win32::{
+            Foundation::HWND,
+            Graphics::Direct3D11::ID3D11Device,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+            },
+        },
+        core::{Interface, w},
+    };
+
+    use super::{MAX_FAILED_RECOVERIES, RecoveryState, can_draw, release_lost_device};
+    use crate::{D3D11Renderer, D3D11Session, FontRenderingParams};
+
+    fn hidden_window() -> Result<HWND> {
+        Ok(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("device recovery"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+        }?)
+    }
+
+    /// A renderer that presents to the window itself, not through DirectComposition: only
+    /// these are refused a second swap chain.
+    fn renderer(session: &D3D11Session, hwnd: HWND) -> Result<D3D11Renderer> {
+        session.create_renderer(
+            hwnd,
+            FontRenderingParams {
+                gamma_ratios: [0.; 4],
+                grayscale_enhanced_contrast: 1.,
+                subpixel_enhanced_contrast: 0.5,
+                is_bgr: false,
+            },
+        )
+    }
+
+    /// The references held on `device`, by its children in use too.
+    fn references(device: &ID3D11Device) -> u32 {
+        let device = ManuallyDrop::new(device.clone());
+        unsafe { (Interface::vtable(&*device).base__.Release)(device.as_raw()) }
+    }
+
+    #[test]
+    fn windows_let_go_of_a_lost_device_before_any_is_rebuilt() -> Result<()> {
+        let lost = D3D11Session::new(true)?;
+        let unused = references(&lost.devices.device);
+        let windows = [hidden_window()?, hidden_window()?];
+        let mut renderers = [renderer(&lost, windows[0])?, renderer(&lost, windows[1])?];
+        assert!(references(&lost.devices.device) > unused);
+
+        let recovered = D3D11Session::new(true)?;
+        for renderer in &mut renderers {
+            release_lost_device(&recovered, renderer)?;
+            assert!(!can_draw(renderer));
+        }
+        assert_eq!(references(&lost.devices.device), unused);
+
+        for renderer in &mut renderers {
+            recovered.recover_renderer(renderer)?;
+            assert!(can_draw(renderer));
+        }
+        drop(renderers);
+        for hwnd in windows {
+            unsafe { DestroyWindow(hwnd) }?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_rebuild_keeps_nothing_of_the_lost_device() -> Result<()> {
+        let lost = D3D11Session::new(true)?;
+        let unused = references(&lost.devices.device);
+        let hwnd = hidden_window()?;
+        let mut renderer = renderer(&lost, hwnd)?;
+        // No swap chain can be created for a window that is gone.
+        unsafe { DestroyWindow(hwnd) }?;
+
+        let recovered = D3D11Session::new(true)?;
+        release_lost_device(&recovered, &mut renderer)?;
+        assert!(recovered.recover_renderer(&mut renderer).is_err());
+        assert_eq!(references(&lost.devices.device), unused);
+        Ok(())
+    }
 
     #[test]
     fn a_window_gives_up_after_its_failed_recoveries() {
