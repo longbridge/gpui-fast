@@ -102,6 +102,10 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test -p gpui_renderer_d3d11 --features test-support fast::rounded_clip -- --nocapture
 
+      - name: Test device recovery on Direct3D
+        if: runner.os == 'Windows'
+        run: cargo test -p gpui_renderer_d3d11 --features test-support fast::device_recovery -- --nocapture
+
       - name: Check gpui_perf
         run: cargo check -p gpui_perf --all-targets
 
