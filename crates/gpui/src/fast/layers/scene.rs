@@ -236,6 +236,19 @@ impl LayerContent {
         self.parts.iter().flat_map(|part| part.operations().iter())
     }
 
+    /// The content's primitives, the last drawn first.
+    #[doc(hidden)]
+    pub fn primitives_from_top(&self) -> impl Iterator<Item = &Primitive> {
+        self.parts
+            .iter()
+            .rev()
+            .flat_map(|part| part.operations().iter().rev())
+            .filter_map(|operation| match operation {
+                PaintOperation::Primitive(primitive) => Some(primitive),
+                _ => None,
+            })
+    }
+
     /// The paint operations of the parts that can draw over `bounds`, in
     /// drawing order. Leaving out a part that draws nothing there changes
     /// no pixel there: a layer it pushed only raises the draw orders of what

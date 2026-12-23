@@ -21,7 +21,6 @@ pub(crate) mod partial;
 pub mod popup_surface;
 pub(crate) mod rounded_clip;
 
-use gpui_util::ResultExt;
 use windows::Win32::Graphics::Dxgi::DXGI_RGBA;
 
 /// The D3D11 device of a session, for the window side's device-removal wake
@@ -47,8 +46,9 @@ pub fn composes(renderer: &crate::D3D11Renderer) -> bool {
     renderer.direct_composition.is_some()
 }
 
-/// Sets what a window's swap chain shows where the window is larger than its last frame. Only for windows drawn without DirectComposition, whose swap chain is not
-/// stretched. Set with every frame, since recovering a lost device replaces the swap chain.
+/// Sets what a window's swap chain shows where the window is larger than its last frame. Only for
+/// windows drawn without DirectComposition, whose swap chain is not stretched. Set with every
+/// frame, since recovering a lost device replaces the swap chain; a failure is logged once.
 #[doc(hidden)]
 pub fn set_swap_chain_background(renderer: &crate::D3D11Renderer, color: gpui::Rgba) {
     let Some(swap_chain) = renderer
@@ -64,7 +64,10 @@ pub fn set_swap_chain_background(renderer: &crate::D3D11Renderer, color: gpui::R
         b: color.b,
         a: 1.,
     };
-    unsafe { swap_chain.SetBackgroundColor(&color) }.log_err();
+    if let Err(error) = unsafe { swap_chain.SetBackgroundColor(&color) } {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| log::error!("Setting the swap chain's background: {error:?}"));
+    }
 }
 
 /// The Windows platform dispatches these submissions on its foreground queue.
