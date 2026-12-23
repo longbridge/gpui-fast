@@ -6,7 +6,7 @@ use crate::{DrawCoordinator, SafeHwnd, WindowsWindow, WindowsWindowInner};
 use gpui::{DispatchEventResult, PlatformInput, WindowVisibility};
 use gpui_util::ResultExt;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
         Arc,
@@ -282,24 +282,34 @@ impl FrameRequest {
 /// that lets it sleep without polling for device loss.
 pub(crate) struct Worker {
     wake: Arc<FrameWake>,
-    device_wake: Option<DeviceWake>,
+    device_wake: RefCell<Option<DeviceWake>>,
 }
 
 impl Worker {
     pub(crate) fn new(wake: Arc<FrameWake>, device: &ID3D11Device) -> Self {
-        let device_wake = DeviceWake::start(device, &wake);
+        let device_wake = RefCell::new(DeviceWake::start(device, &wake));
         Self { wake, device_wake }
     }
 
     pub(crate) fn wait(&self, stopped: &AtomicBool) -> bool {
         let poll_deferred = HAS_DEFERRED.replace(false);
         self.wake
-            .wait_inner(stopped, self.device_wake.is_some(), poll_deferred)
+            .wait_inner(stopped, self.device_wake.borrow().is_some(), poll_deferred)
     }
 
     /// Registers for removal of the device that replaced a lost one.
     pub(crate) fn watch(&mut self, device: &ID3D11Device) {
-        self.device_wake = DeviceWake::start(device, &self.wake);
+        self.device_wake = RefCell::new(DeviceWake::start(device, &self.wake));
+    }
+
+    /// Drops the registration of a lost device, and with it the device: the windows are rebuilt
+    /// from inside the device monitor, before [`Self::watch_recovered`], and a swap chain of
+    /// the lost device would still occupy its window.
+    fn release_lost_device(&self) {
+        let mut device_wake = self.device_wake.borrow_mut();
+        if device_wake.as_ref().is_some_and(DeviceWake::device_lost) {
+            *device_wake = None;
+        }
     }
 
     /// After the session's device monitor ran: registers for removal of the device it
@@ -405,11 +415,14 @@ pub(crate) fn next(
     vsync: &crate::vsync::VSyncProvider,
 ) -> gpui::FrameRequestSource {
     let pace = *worker.wake.pace.lock();
-    if pace.waits_for_vsync(Instant::now()) {
+    let source = if pace.waits_for_vsync(Instant::now()) {
         vsync.wait_for_vsync()
     } else {
         gpui::FrameRequestSource::LocalSchedule
-    }
+    };
+    // The device monitor runs next.
+    worker.release_lost_device();
+    source
 }
 
 pub(crate) fn stop_vsync(stop: Arc<AtomicBool>, coordinator: &DrawCoordinator) {
