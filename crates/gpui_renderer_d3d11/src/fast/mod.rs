@@ -21,6 +21,8 @@ pub(crate) mod partial;
 pub mod popup_surface;
 pub(crate) mod rounded_clip;
 
+use windows::Win32::Graphics::Dxgi::DXGI_RGBA;
+
 /// The D3D11 device of a session, for the window side's device-removal wake
 /// (`gpui_windows::fast::frame_schedule`).
 pub fn device(session: &crate::D3D11Session) -> windows::Win32::Graphics::Direct3D11::ID3D11Device {
@@ -42,6 +44,30 @@ pub fn release_tiles(renderer: &mut crate::D3D11Renderer) {
 /// Whether the renderer presents through DirectComposition, which popup surfaces need.
 pub fn composes(renderer: &crate::D3D11Renderer) -> bool {
     renderer.direct_composition.is_some()
+}
+
+/// Sets what a window's swap chain shows where the window is larger than its last frame. Only for
+/// windows drawn without DirectComposition, whose swap chain is not stretched. Set with every
+/// frame, since recovering a lost device replaces the swap chain; a failure is logged once.
+#[doc(hidden)]
+pub fn set_swap_chain_background(renderer: &crate::D3D11Renderer, color: gpui::Rgba) {
+    let Some(swap_chain) = renderer
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.swap_chain.as_ref())
+    else {
+        return;
+    };
+    let color = DXGI_RGBA {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: 1.,
+    };
+    if let Err(error) = unsafe { swap_chain.SetBackgroundColor(&color) } {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| log::error!("Setting the swap chain's background: {error:?}"));
+    }
 }
 
 /// The Windows platform dispatches these submissions on its foreground queue.
