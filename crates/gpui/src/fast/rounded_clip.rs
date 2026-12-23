@@ -177,6 +177,10 @@ pub(crate) struct SceneClips {
     /// The bounds trees `compile` orders the clip scenes with, kept from one
     /// frame to the next so each is replayed rather than built from scratch.
     pub(crate) trees: super::rounded_clip_scene::ClipTrees,
+    /// The vector the last `compile` replayed the root's operations into,
+    /// emptied, for the next one to replay into. Like `trees`, it keeps its
+    /// largest size while the scene lives.
+    pub(crate) replayed: Vec<crate::scene::PaintOperation>,
 }
 
 impl SceneClips {
@@ -548,6 +552,50 @@ mod tests {
             crate::fast::layers::tiles::part_tile_hashes(&scene.paint_operations, 32).0
         };
         assert_ne!(hashes(&original), hashes(&changed));
+    }
+
+    /// The window clears a scene and paints it again: its next compile builds
+    /// into the storage the last one left, and draws what a new scene would.
+    #[test]
+    fn compiling_again_reuses_the_last_compiles_storage() {
+        fn paint(scene: &mut Scene) {
+            scene.insert_primitive(quad());
+            record(scene, ClipOperation::Begin(shape()));
+            scene.insert_primitive(quad());
+            record(scene, ClipOperation::End);
+            scene.finish();
+        }
+        let mut scene = Scene::default();
+        paint(&mut scene);
+        let quads = scene.quads.as_ptr();
+        let replayed = scene.fast_rounded_clip.replayed.as_ptr();
+        assert!(scene.fast_rounded_clip.replayed.capacity() > 0);
+
+        scene.clear();
+        paint(&mut scene);
+        assert_eq!(scene.quads.as_ptr(), quads);
+        assert_eq!(scene.fast_rounded_clip.replayed.as_ptr(), replayed);
+
+        let mut fresh = Scene::default();
+        paint(&mut fresh);
+        let bounds = |scene: &Scene| -> Vec<_> {
+            scene
+                .quads
+                .iter()
+                .map(|quad| (quad.order, quad.bounds))
+                .collect()
+        };
+        assert_eq!(bounds(&scene), bounds(&fresh));
+        assert_eq!(scene.paint_operations.len(), fresh.paint_operations.len());
+        let frames = |scene: &Scene| -> Vec<_> {
+            scene
+                .layers
+                .frames
+                .iter()
+                .map(|frame| (frame.key, frame.tile_size))
+                .collect()
+        };
+        assert_eq!(frames(&scene), frames(&fresh));
     }
 
     #[test]

@@ -49,7 +49,14 @@ pub(crate) fn compile(scene: &mut Scene) {
     };
     let mut opened = 0;
     let mut slots = Vec::new();
-    let mut stack = vec![new_scene(trees.take(None))];
+    // The root's primitives and replayed operations go into storage kept
+    // from earlier frames.
+    let mut root = Scene::default();
+    root.layers.frames.clone_from(&layers);
+    root.primitive_bounds = trees.take(None);
+    root.paint_operations = mem::take(&mut scene.fast_rounded_clip.replayed);
+    reuse_primitive_storage(&mut root, scene);
+    let mut stack = vec![root];
     let mut shapes = Vec::new();
     let mut redundant = Vec::new();
     // What popups painted goes in their bands again (see
@@ -138,7 +145,10 @@ pub(crate) fn compile(scene: &mut Scene) {
         "balanced rounded clips"
     );
     let mut compiled = stack.pop().unwrap();
-    compiled.paint_operations = operations;
+    // The scene keeps the operations it was painted with; the replayed ones
+    // are only kept for their storage.
+    let mut replayed = mem::replace(&mut compiled.paint_operations, operations);
+    replayed.clear();
     compiled.fast_popups = popups;
     compiled.fast_rounded_clip = mem::take(&mut scene.fast_rounded_clip);
     // The scene keeps the tree it was painted with, for the next paint.
@@ -148,6 +158,7 @@ pub(crate) fn compile(scene: &mut Scene) {
     );
     trees.put(None, root);
     compiled.fast_rounded_clip.trees = trees;
+    compiled.fast_rounded_clip.replayed = replayed;
     if scene.native_views.len() != compiled.native_views.len() {
         let mut direct = mem::replace(
             &mut compiled.native_views,
@@ -172,6 +183,29 @@ pub(crate) fn compile(scene: &mut Scene) {
     compiled.fast_rounded_clip.compiled = true;
     compiled.sort_scratch = mem::take(&mut scene.sort_scratch);
     *scene = compiled;
+}
+
+/// Give `root` the primitive vectors of `scene`, emptied. The window clears
+/// a scene and paints it again every other frame, so its vectors already
+/// have the capacity the compiled scene grows to; building into fresh ones
+/// would reallocate them from empty each frame, and drop the old ones.
+fn reuse_primitive_storage(root: &mut Scene, scene: &mut Scene) {
+    macro_rules! reuse {
+        ($($field:ident),*) => {$(
+            mem::swap(&mut root.$field, &mut scene.$field);
+            root.$field.clear();
+        )*};
+    }
+    reuse!(
+        shadows,
+        quads,
+        paths,
+        underlines,
+        monochrome_sprites,
+        subpixel_sprites,
+        polychrome_sprites,
+        surfaces
+    );
 }
 
 /// The bounds trees of the scenes `compile` builds: the root scene's, and
