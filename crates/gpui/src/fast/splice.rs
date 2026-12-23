@@ -1000,6 +1000,8 @@ impl Window {
                 }
                 let retained = &mut self.next_frame.retained;
                 retained.records.truncate(record_start);
+                // `RetainedSubtrees::push` only inserts the first index for an id and
+                // never overwrites an occupied entry, so surviving records keep theirs.
                 retained.by_id.retain(|_, index| *index < record_start);
                 retained.reused_any = reused_any;
                 self.next_frame.focus = focus;
