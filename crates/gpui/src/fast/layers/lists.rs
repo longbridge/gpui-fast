@@ -74,7 +74,7 @@ pub(crate) const LIST_LAYERS: bool = true;
 /// and accessibility is not, as a list's layer holds rows its viewport
 /// does not show, which would be in the accessibility tree.
 fn list_layers_active(window: &Window, cx: &App) -> bool {
-    active(window, cx) && !window.a11y.is_active()
+    active(window, cx) && !crate::fast::a11y::should_build(&window.a11y)
 }
 
 /// The rows of a list's layer, and what the frame being drawn does with

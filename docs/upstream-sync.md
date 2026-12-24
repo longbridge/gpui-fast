@@ -373,6 +373,16 @@ No application-specific timeline policy belongs here.
   detents, across the platform boundary. `ScrollDelta::pixel_delta_for_viewport`
   lets built-in and custom scroll containers resolve them in their own viewport.
 
+- Local accessibility frame inspection (in `fast::a11y`): `Window` gains
+  `set_a11y_inspection(bool)` and
+  `a11y_inspection_frame() -> Option<(&accesskit::TreeUpdate, Option<accesskit::NodeId>, u64)>`
+  so verification harnesses and custom hosts (such as `nsh`) can build and read
+  the live AccessKit tree, focus, and synthetic children without activating OS
+  assistive technologies or sending platform tree updates. `A11y::is_active()`
+  remains faithful to platform activation while `Window::is_a11y_active()`
+  reports `A11y::should_build()` so hosts build synthetic subtrees during local
+  inspection.
+
 When the check fails, move the change into a `fast/` module and leave a hook
 behind that names it; use `git diff <import_commit> -- <file>` to see what
 differs.

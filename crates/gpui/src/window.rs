@@ -4575,7 +4575,7 @@ impl Window {
         self.tooltip_bounds.take();
 
         self.a11y.sync_active_flag();
-        if self.a11y.is_active() {
+        if crate::fast::a11y::should_build(&self.a11y) {
             self.a11y.begin_frame();
         }
 
@@ -4683,12 +4683,13 @@ impl Window {
 
         // a11y may have been activated/deactivated halfway through the frame
         let a11y_active_start_of_frame = self.a11y.is_active();
+        let fast_a11y_built_this_frame = crate::fast::a11y::should_build(&self.a11y);
         self.a11y.sync_active_flag();
         let a11y_active_end_of_frame = self.a11y.is_active();
 
         let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
 
-        if a11y_active_start_of_frame {
+        if fast_a11y_built_this_frame {
             // Harvest frame metadata for the debug dump while the live window
             // and frame are still in scope.
             let frame_info = crate::window::a11y::debug::FrameDebugInfo {
@@ -8267,7 +8268,7 @@ impl Window {
     ///
     /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     pub fn is_a11y_active(&self) -> bool {
-        self.a11y.is_active()
+        crate::fast::a11y::should_build(&self.a11y)
     }
 
     /// Debug representation of the last frame's accessibility information.

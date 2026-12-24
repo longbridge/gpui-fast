@@ -806,3 +806,139 @@ fn turning_accessibility_off_builds_every_view(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[crate::test]
+fn local_a11y_inspection_builds_regular_and_synthetic_nodes_without_platform_activation(
+    cx: &mut TestAppContext,
+) {
+    struct InspectView {
+        focus: FocusHandle,
+        saw_active_in_render: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl Render for InspectView {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.saw_active_in_render.set(window.is_a11y_active());
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .id("save-btn")
+                        .role(Role::Button)
+                        .aria_label("Save")
+                        .track_focus(&self.focus),
+                )
+                .child(
+                    div()
+                        .id("synthetic-host")
+                        .role(Role::Group)
+                        .aria_label("Host")
+                        .a11y_synthetic_children(|builder| {
+                            let child_id = builder.synthetic_node_id("child");
+                            let mut child = accesskit::Node::new(Role::Label);
+                            child.set_label("Synthetic child");
+                            builder.push_child(child_id, child);
+                        }),
+                )
+        }
+    }
+
+    let saw_active_in_render = std::rc::Rc::new(std::cell::Cell::new(false));
+    let window = cx.add_window({
+        let saw_active_in_render = saw_active_in_render.clone();
+        move |_, cx| InspectView {
+            focus: cx.focus_handle(),
+            saw_active_in_render,
+        }
+    });
+    let view = window.root(cx).unwrap();
+
+    // Disabled by default: no frame captured and neither flag is active.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(!window.is_a11y_active());
+        assert!(!window.a11y.is_active());
+        assert!(!window.a11y.fast_inspection.platform_active);
+        assert!(!saw_active_in_render.get());
+        assert!(window.a11y_inspection_frame().is_none());
+
+        // Enabled: Window::is_a11y_active() turns true immediately while
+        // platform A11y::is_active() remains false.
+        let focus = view.read(cx).focus.clone();
+        window.focus(&focus, cx);
+        window.set_a11y_inspection(true);
+        assert!(window.is_a11y_active());
+        assert!(!window.a11y.is_active());
+        assert!(!window.a11y.fast_inspection.platform_active);
+
+        window.draw(cx).clear(cx);
+        assert!(saw_active_in_render.get());
+        assert!(!window.a11y.is_active());
+        let (tree, focused, frame_1) = window
+            .a11y_inspection_frame()
+            .expect("inspection frame should be captured");
+        let labels: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label())
+            .collect();
+        assert!(labels.contains(&"Save"), "missing regular node: {labels:?}");
+        assert!(
+            labels.contains(&"Synthetic child"),
+            "missing synthetic node: {labels:?}"
+        );
+        let save_id = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Save"))
+            .map(|(id, _)| *id)
+            .expect("Save node id");
+        assert_eq!(focused, Some(save_id));
+
+        window.draw(cx).clear(cx);
+        let (_, _, frame_2) = window
+            .a11y_inspection_frame()
+            .expect("second inspection frame should be captured");
+        assert!(frame_2 > frame_1);
+
+        // Disabled again: returns false and None immediately.
+        window.set_a11y_inspection(false);
+        assert!(!window.is_a11y_active());
+        assert!(window.a11y_inspection_frame().is_none());
+    })
+    .unwrap();
+}
+
+#[crate::test]
+fn local_a11y_inspection_works_when_platform_a11y_is_force_disabled(cx: &mut TestAppContext) {
+    struct SimpleView;
+
+    impl Render for SimpleView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().id("only-btn").role(Role::Button).aria_label("Only")
+        }
+    }
+
+    cx.disable_accessibility();
+    let window = cx.add_window(|_, _| SimpleView);
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(!window.is_a11y_enabled());
+        crate::fast::a11y::set_active_flag(&window.a11y, true);
+        window.set_a11y_inspection(true);
+        assert!(window.is_a11y_active());
+        assert!(!window.a11y.is_active());
+        assert!(!window.a11y.fast_inspection.platform_active);
+
+        window.draw(cx).clear(cx);
+        let (tree, _, frame) = window
+            .a11y_inspection_frame()
+            .expect("inspection frame should be captured even when force-disabled");
+        assert!(frame >= 1);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Only"))
+        );
+    })
+    .unwrap();
+}

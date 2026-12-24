@@ -295,13 +295,47 @@ pub(crate) fn actions_index(window: &Window) -> usize {
     window.a11y.nodes.fast.actions.len()
 }
 
+/// Local accessibility frame inspection state for a window.
+///
+/// Lets verification harnesses and embedded hosts build and inspect the
+/// AccessKit tree without activating OS assistive technologies or sending
+/// platform tree updates.
+#[derive(Default)]
+pub(crate) struct Inspection {
+    /// Whether local accessibility inspection is currently requested.
+    inspecting: bool,
+    /// Latched copy of `inspecting` so a toggle mid-draw cannot unbalance
+    /// the builder's node stack within a single frame.
+    inspecting_this_frame: bool,
+    /// Whether the platform accessibility adapter requested updates on the
+    /// most recent sync.
+    pub(crate) platform_active: bool,
+}
+
+/// Refreshes the window's platform accessibility activation state without
+/// conflating local inspection with OS assistive technology activation.
+pub(crate) fn sync_active_flag(a11y: &mut A11y) {
+    let platform_active =
+        a11y.is_enabled() && a11y.active_flag.load(std::sync::atomic::Ordering::SeqCst);
+    a11y.fast_inspection.platform_active = platform_active;
+    a11y.active_this_frame = platform_active;
+    a11y.fast_inspection.inspecting_this_frame = a11y.fast_inspection.inspecting;
+}
+
+/// Whether this frame should build the accessibility tree (because either the
+/// platform accessibility adapter is active or local inspection is enabled).
+#[inline]
+pub(crate) fn should_build(a11y: &A11y) -> bool {
+    a11y.active_this_frame || a11y.fast_inspection.inspecting_this_frame
+}
+
 /// Whether this frame's accessibility state disagrees with what the last frame
 /// logged: either accessibility is active and the last frame did not leave a
 /// reusable log, or accessibility turned off after a frame that logged nodes
 /// and action listeners whose ranges cannot be copied into an inactive frame.
 #[inline]
 pub(crate) fn stale(a11y: &A11y) -> bool {
-    if a11y.is_active() {
+    if a11y.should_build() {
         !a11y.nodes.fast.previous_recorded
     } else {
         a11y.nodes.fast.previous_active
@@ -323,7 +357,7 @@ struct Source<'a> {
 #[inline]
 pub(crate) fn reuse_prepaint(window: &mut Window, range: &Range<PrepaintStateIndex>) {
     let ops = range.start.fast_a11y_index..range.end.fast_a11y_index;
-    if ops.is_empty() || !window.a11y.is_active() {
+    if ops.is_empty() || !window.a11y.should_build() {
         return;
     }
     reuse_ops(window, ops);
@@ -461,7 +495,7 @@ fn replay(window: &mut Window, source: &Source, delta: Point<Pixels>) {
 #[inline]
 pub(crate) fn reuse_paint(window: &mut Window, range: &Range<PaintIndex>) {
     let actions = range.start.fast.a11y_actions..range.end.fast.a11y_actions;
-    if actions.is_empty() || !window.a11y.is_active() {
+    if actions.is_empty() || !window.a11y.should_build() {
         return;
     }
     reuse_actions(window, actions);
@@ -515,7 +549,7 @@ pub(crate) fn capture(
     window: &Window,
     range: &Range<PrepaintStateIndex>,
 ) -> Option<Rc<A11yStretch>> {
-    if !window.a11y.is_active() {
+    if !window.a11y.should_build() {
         return None;
     }
     let builder = &window.a11y.nodes;
@@ -573,7 +607,7 @@ pub(crate) fn carry(window: &mut Window, stretch: Option<&A11yStretch>, delta: P
     let Some(stretch) = stretch else {
         return;
     };
-    if !window.a11y.is_active() {
+    if !window.a11y.should_build() {
         return;
     }
     let source = Source {
@@ -592,7 +626,43 @@ pub(crate) fn carry(window: &mut Window, stretch: Option<&A11yStretch>, delta: P
 /// that may not move them with the scroll.
 #[inline]
 pub(crate) fn layer_needs_repaint(window: &Window, stretch: Option<&A11yStretch>) -> bool {
-    window.a11y.is_active() && stretch.is_none_or(|stretch| stretch.placed_synthetic)
+    window.a11y.should_build() && stretch.is_none_or(|stretch| stretch.placed_synthetic)
+}
+
+impl Window {
+    /// Enables or disables local accessibility tree inspection for this window.
+    ///
+    /// While enabled, each draw builds and retains the AccessKit
+    /// [`accesskit::TreeUpdate`] for [`Window::a11y_inspection_frame`] without
+    /// activating OS assistive technologies or sending updates to the platform
+    /// accessibility adapter. [`Window::is_a11y_active`] returns `true` while
+    /// local inspection is active so elements and custom hosts also build
+    /// synthetic accessibility subtrees.
+    pub fn set_a11y_inspection(&mut self, enabled: bool) {
+        if self.a11y.fast_inspection.inspecting != enabled {
+            self.a11y.fast_inspection.inspecting = enabled;
+            if self.invalidator.not_drawing() {
+                self.a11y.sync_active_flag();
+            }
+            self.refresh();
+        }
+    }
+
+    /// Returns the last captured accessibility [`accesskit::TreeUpdate`], the
+    /// focused GPUI [`accesskit::NodeId`] (if any), and the monotonic frame
+    /// counter while local accessibility inspection is enabled.
+    pub fn a11y_inspection_frame(
+        &self,
+    ) -> Option<(&accesskit::TreeUpdate, Option<accesskit::NodeId>, u64)> {
+        self.a11y.fast_inspection.inspecting.then(|| {
+            let debug = &self.a11y.debug;
+            Some((
+                debug.last_tree_update.as_ref()?,
+                debug.last_gpui_focus,
+                debug.frame_number,
+            ))
+        })?
+    }
 }
 
 #[cfg(test)]
