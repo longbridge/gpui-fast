@@ -543,17 +543,7 @@ impl RetainedSubtrees {
 
     pub(crate) fn push(&mut self, record: RetainedSubtree) -> usize {
         let index = self.records.len();
-        // Two subtrees with one id can only both be drawn; neither can be
-        // found to be drawn again.
-        match self.by_id.entry(record.id.clone()) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(index);
-            }
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let other = *entry.get();
-                self.records[other].paint = PaintStatus::Unpainted;
-            }
-        }
+        self.by_id.entry(record.id.clone()).or_insert(index);
         self.records.push(record);
         index
     }
@@ -584,6 +574,18 @@ impl RetainedSubtrees {
                     record.paint = PaintStatus::Painted { source: None };
                 }
                 None => record.paint = PaintStatus::Unpainted,
+            }
+        }
+        if self.by_id.len() < self.records.len() {
+            // Two subtrees with one id can only both be drawn; neither can be
+            // found to be drawn again.
+            for index in 0..self.records.len() {
+                let other = self.by_id.get(&self.records[index].id).copied();
+                if let Some(other) = other
+                    && other != index
+                {
+                    self.records[other].paint = PaintStatus::Unpainted;
+                }
             }
         }
     }

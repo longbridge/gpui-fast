@@ -1197,6 +1197,393 @@ mod copied_beside_gaps {
         assert!(painted(&drawn, 0x107));
         assert_eq!(drawn, redraw(cx));
     }
+
+    struct CountedSwatch {
+        value: u32,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for CountedSwatch {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size(px(24.)).bg(rgb(self.value))
+        }
+    }
+
+    struct OffsetGatedRow {
+        scroll: ScrollHandle,
+        child: Entity<CountedSwatch>,
+        setter: Entity<Setter>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for OffsetGatedRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let show_child = self.scroll.offset().y == px(0.);
+            div()
+                .flex()
+                .children(show_child.then(|| self.child.clone()))
+                .child(
+                    self.setter
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(24.)).h(px(24.))),
+                )
+        }
+    }
+
+    struct DuplicateHost {
+        ancestor: Entity<OffsetGatedRow>,
+        child: Entity<CountedSwatch>,
+        show_dup: bool,
+    }
+
+    impl Render for DuplicateHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{ElementId, InteractiveElement as _};
+
+            div()
+                .relative()
+                .size_full()
+                .children(self.show_dup.then(|| {
+                    div().absolute().top_0().left_0().child(
+                        div()
+                            .id(ElementId::View(self.ancestor.entity_id()))
+                            .child(self.child.clone()),
+                    )
+                }))
+                .child(
+                    self.ancestor
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(200.)).h(px(24.))),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn a_retried_splice_with_a_duplicate_record_id_keeps_the_surviving_paint(
+        cx: &mut TestAppContext,
+    ) {
+        let scroll = ScrollHandle::new();
+        let child_renders = Rc::new(Cell::new(0));
+        let ancestor_renders = Rc::new(Cell::new(0));
+        let child = cx.new(|_| CountedSwatch {
+            value: 0x112233,
+            renders: child_renders.clone(),
+        });
+        let setter = cx.new(|_| Setter {
+            scroll: scroll.clone(),
+            value: 0,
+        });
+        let ancestor = cx.new(|_| OffsetGatedRow {
+            scroll,
+            child: child.clone(),
+            setter: setter.clone(),
+            renders: ancestor_renders.clone(),
+        });
+        let (root, cx) = cx.add_window_view(|_, _| DuplicateHost {
+            ancestor,
+            child,
+            show_dup: false,
+        });
+        draw(cx);
+        assert!(painted(&draw(cx), 0x112233));
+        assert_eq!(child_renders.get(), 1);
+        assert_eq!(ancestor_renders.get(), 1);
+
+        let drawn = draw_after(cx, |_, cx| {
+            root.update(cx, |host, cx| {
+                host.show_dup = true;
+                cx.notify();
+            });
+            setter.update(cx, |setter, cx| {
+                setter.value = 7;
+                cx.notify();
+            });
+        });
+        assert_eq!(
+            ancestor_renders.get(),
+            2,
+            "ancestor retried after offset change"
+        );
+        assert_eq!(child_renders.get(), 1, "surviving sibling reused the child");
+        assert!(
+            painted(&drawn, 0x112233),
+            "surviving reused child still paints after splice rollback"
+        );
+
+        let next = draw_after(cx, |_, cx| root.update(cx, |_, cx| cx.notify()));
+        assert!(painted(&next, 0x112233));
+        assert_eq!(
+            child_renders.get(),
+            1,
+            "surviving record stays reusable on the next frame"
+        );
+        assert_eq!(drawn, redraw(cx));
+    }
+
+    struct StateMarker(Rc<Cell<usize>>);
+
+    impl Drop for StateMarker {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+
+    struct GapProbe {
+        value: u32,
+        live: Rc<Cell<usize>>,
+        inits: Rc<Cell<usize>>,
+        bounds: Rc<Cell<Option<crate::Bounds<crate::Pixels>>>>,
+    }
+
+    impl crate::Element for GapProbe {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<crate::ElementId> {
+            Some("gap-probe".into())
+        }
+
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            id: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (crate::LayoutId, ()) {
+            window.with_element_state(id.unwrap(), |old: Option<StateMarker>, _| {
+                let marker = old.unwrap_or_else(|| {
+                    self.live.set(self.live.get() + 1);
+                    self.inits.set(self.inits.get() + 1);
+                    StateMarker(self.live.clone())
+                });
+                ((), marker)
+            });
+            let mut style = crate::Style::default();
+            style.size.width = crate::Length::from(px(24.));
+            style.size.height = crate::Length::from(px(24.));
+            (window.request_layout(style, None, cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            bounds: crate::Bounds<crate::Pixels>,
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+            self.bounds.set(Some(bounds));
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            bounds: crate::Bounds<crate::Pixels>,
+            _: &mut (),
+            _: &mut (),
+            window: &mut Window,
+            _: &mut App,
+        ) {
+            window.paint_quad(crate::fill(bounds, rgb(self.value)));
+        }
+    }
+
+    struct ProbedGap {
+        value: u32,
+        renders: Rc<Cell<usize>>,
+        live: Rc<Cell<usize>>,
+        inits: Rc<Cell<usize>>,
+        bounds: Rc<Cell<Option<crate::Bounds<crate::Pixels>>>>,
+    }
+
+    impl Render for ProbedGap {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            GapProbe {
+                value: self.value,
+                live: self.live.clone(),
+                inits: self.inits.clone(),
+                bounds: self.bounds.clone(),
+            }
+        }
+    }
+
+    struct PrepaintSetter {
+        scroll: ScrollHandle,
+        value: u32,
+        prepaints: Rc<Cell<usize>>,
+    }
+
+    impl Render for PrepaintSetter {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let scroll = self.scroll.clone();
+            let value = self.value;
+            let prepaints = self.prepaints.clone();
+            canvas(
+                move |_, _, _| {
+                    prepaints.set(prepaints.get() + 1);
+                    scroll.set_offset(point(px(0.), -px(value as f32)));
+                },
+                |bounds, (), window, _| {
+                    window.paint_quad(crate::fill(bounds, rgb(0xffffff)));
+                },
+            )
+            .size(px(24.))
+        }
+    }
+
+    #[crate::test]
+    fn a_retried_layout_splice_reuses_stashed_unpainted_gaps(cx: &mut TestAppContext) {
+        for during_prepaint in [false, true] {
+            let scroll = ScrollHandle::new();
+            let row_renders = Rc::new(Cell::new(0));
+            let gap_renders = Rc::new(Cell::new(0));
+            let live = Rc::new(Cell::new(0));
+            let inits = Rc::new(Cell::new(0));
+            let bounds = Rc::new(Cell::new(None));
+            let gap = cx.new(|_| ProbedGap {
+                value: 0x200,
+                renders: gap_renders.clone(),
+                live: live.clone(),
+                inits: inits.clone(),
+                bounds: bounds.clone(),
+            });
+            let reader = cx.new(|_| Reader {
+                scroll: scroll.clone(),
+            });
+
+            let (drawn, row_before, gap_before, expected_bounds, cx) = if !during_prepaint {
+                let setter = cx.new(|_| Setter { scroll, value: 0 });
+                let row = cx.new(|_| CountedRow {
+                    row: Row {
+                        views: vec![(reader.into(), false), (gap.clone().into(), false)],
+                    },
+                    renders: row_renders.clone(),
+                });
+                let (root, cx) = cx.add_window_view(|_, _| Row {
+                    views: vec![(row.into(), false), (setter.clone().into(), false)],
+                });
+                draw(cx);
+                assert!(painted(&draw(cx), 0x200));
+                let row_before = row_renders.get();
+                let gap_before = gap_renders.get();
+                bounds.set(None);
+                let drawn = draw_after(cx, |_, cx| {
+                    root.update(cx, |_, cx| cx.notify());
+                    gap.update(cx, |gap, cx| {
+                        gap.value = 0x201;
+                        cx.notify();
+                    });
+                    setter.update(cx, |setter, cx| {
+                        setter.value = 7;
+                        cx.notify();
+                    });
+                });
+                (
+                    drawn,
+                    row_before,
+                    gap_before,
+                    crate::Bounds::new(point(px(24.), px(0.)), crate::size(px(24.), px(24.))),
+                    cx,
+                )
+            } else {
+                let writer_prepaints = Rc::new(Cell::new(0));
+                let writer = cx.new(|_| PrepaintSetter {
+                    scroll,
+                    value: 0,
+                    prepaints: writer_prepaints.clone(),
+                });
+                let (_, cx) = cx.add_window_view(|_, _| CountedRow {
+                    row: Row {
+                        views: vec![
+                            (writer.clone().into(), false),
+                            (reader.into(), false),
+                            (gap.clone().into(), false),
+                        ],
+                    },
+                    renders: row_renders.clone(),
+                });
+                draw(cx);
+                assert!(painted(&draw(cx), 0x200));
+                let row_before = row_renders.get();
+                let gap_before = gap_renders.get();
+                let writer_before = writer_prepaints.get();
+                bounds.set(None);
+                let drawn = draw_after(cx, |_, cx| {
+                    writer.update(cx, |writer, cx| {
+                        writer.value = 7;
+                        cx.notify();
+                    });
+                    gap.update(cx, |gap, cx| {
+                        gap.value = 0x201;
+                        cx.notify();
+                    });
+                });
+                assert_eq!(
+                    writer_prepaints.get(),
+                    writer_before + 2,
+                    "speculative prepaint and retry"
+                );
+                (
+                    drawn,
+                    row_before,
+                    gap_before,
+                    crate::Bounds::new(point(px(48.), px(0.)), crate::size(px(24.), px(24.))),
+                    cx,
+                )
+            };
+
+            assert_eq!(
+                row_renders.get(),
+                row_before + 1,
+                "ancestor retried (during_prepaint: {during_prepaint})"
+            );
+            assert_eq!(
+                gap_renders.get(),
+                gap_before + 1,
+                "stashed layout gap built once (during_prepaint: {during_prepaint})"
+            );
+            assert_eq!(
+                bounds.get(),
+                Some(expected_bounds),
+                "stashed layout gap bounds (during_prepaint: {during_prepaint})"
+            );
+            assert!(
+                painted(&drawn, 0x107),
+                "reader shows moved offset (during_prepaint: {during_prepaint})"
+            );
+            assert!(
+                painted(&drawn, 0x201),
+                "stashed layout gap painted (during_prepaint: {during_prepaint})"
+            );
+            assert_eq!(
+                (live.get(), inits.get()),
+                (1, 1),
+                "gap element state survived retry (during_prepaint: {during_prepaint})"
+            );
+
+            assert_eq!(draw(cx), drawn);
+            assert_eq!(
+                gap_renders.get(),
+                gap_before + 1,
+                "gap stayed cached on idle frame (during_prepaint: {during_prepaint})"
+            );
+            assert_eq!(
+                (live.get(), inits.get()),
+                (1, 1),
+                "gap element state survived idle frame (during_prepaint: {during_prepaint})"
+            );
+            assert_eq!(drawn, redraw(cx));
+        }
+    }
 }
 
 /// A view drawn from last frame around the views built again in it copies
