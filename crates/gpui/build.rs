@@ -5,7 +5,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(gles)");
 
     // `gpui_platform_apple` generates its Metal shader header from this
-    // crate's sources and reads this directory as `DEP_GPUI_ROOT`.
+    // crate's sources and reads the gpui-fast directory as `DEP_GPUI_FAST_ROOT`.
     let manifest_dir =
         std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR");
     println!(

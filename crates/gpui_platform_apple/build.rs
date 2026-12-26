@@ -122,16 +122,16 @@ mod apple_build {
     /// Returns the source directory of the `gpui` package that Cargo resolved,
     /// including one replaced with `[patch]`.
     ///
-    /// `gpui` declares `links = "gpui"`, and its build script passes its
+    /// `gpui-fast` declares `links = "gpui-fast"`, and its build script passes its
     /// manifest directory as `root` metadata, which Cargo exposes here as
-    /// `DEP_GPUI_ROOT`. A build script must not run `cargo metadata` instead:
+    /// `DEP_GPUI_FAST_ROOT` for gpui-fast. Do not run `cargo metadata` instead:
     /// the outer Cargo holds the package cache lock that the nested command
     /// waits for.
     fn find_gpui_crate_dir() -> PathBuf {
-        println!("cargo::rerun-if-env-changed=DEP_GPUI_ROOT");
-        let root = env::var_os("DEP_GPUI_ROOT")
+        println!("cargo::rerun-if-env-changed=DEP_GPUI_FAST_ROOT");
+        let fast_root = env::var_os("DEP_GPUI_FAST_ROOT")
             .expect("gpui's build script passes its source directory as `root` metadata");
-        PathBuf::from(root)
+        PathBuf::from(fast_root)
     }
 
     /// To enable runtime compilation, we need to "stitch" the shaders file with the generated header
