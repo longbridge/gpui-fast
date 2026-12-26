@@ -147,7 +147,6 @@ pub(crate) fn forget_input_surfaces(
     state: &mut WaylandClientState,
     closed_window: &WaylandWindowStatePtr,
 ) {
-    crate::fast::popup_host::wayland::window_closed(closed_window);
     state
         .fast_composition_input_surfaces
         .surfaces
@@ -636,6 +635,10 @@ impl WaylandComposition {
     }
 
     fn destroy(&mut self) {
+        // Its popups go first: they share the window's renderer and parent
+        // shell surface, and unrouting them borrows the Wayland client before
+        // `drop_window` does.
+        crate::fast::popup_host::wayland::destroyed(&self.window_surface.id());
         for (_, mut surface) in self.gpui_surfaces.drain() {
             surface.destroy(&self.client);
         }

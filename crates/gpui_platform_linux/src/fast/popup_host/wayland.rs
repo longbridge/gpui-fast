@@ -586,19 +586,10 @@ pub(crate) fn activated(window: &WaylandWindowStatePtr, active: bool) {
     }
 }
 
-/// Forwarded to by `fast::composition::wayland` as a window closes: its
-/// popups go with it.
-pub(crate) fn window_closed(window: &WaylandWindowStatePtr) {
-    let key = HOSTS.with_borrow(|hosts| {
-        hosts
-            .iter()
-            .find(|(_, host)| host.window.ptr_eq(window))
-            .map(|(key, _)| key.clone())
-    });
-    let Some(key) = key else {
-        return;
-    };
-    let Some(mut host) = HOSTS.with_borrow_mut(|hosts| hosts.remove(&key)) else {
+/// Forwarded to by `fast::composition::wayland` as window `window_surface` is
+/// dropped, before its renderer and shell surface go.
+pub(crate) fn destroyed(window_surface: &ObjectId) {
+    let Some(mut host) = HOSTS.with_borrow_mut(|hosts| hosts.remove(window_surface)) else {
         return;
     };
     let client = host.client.clone();
