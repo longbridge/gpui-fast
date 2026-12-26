@@ -589,6 +589,8 @@ impl X11WindowState {
                 ),
             )?;
 
+            crate::fast::x11_open_unfocused::created(xcb, x_window, params.focus, &params.kind)?;
+
             let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
             if reply.x == 0 && reply.y == 0 {
                 bounds.origin.x.0 += 2;
