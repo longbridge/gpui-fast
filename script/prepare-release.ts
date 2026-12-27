@@ -138,7 +138,7 @@ export function prepare(config: ReleaseConfig, version: string, dest = DEST): vo
   }
 
   // gpui_platform_apple finds gpui's sources through gpui's `links` metadata
-  // (DEP_GPUI_ROOT), so its cbindgen inputs need no bundling. Upstream now
+  // (DEP_GPUI_FAST_ROOT), so its cbindgen inputs need no bundling. Upstream now
   // depends on registry wgpu, so no wgpu adaptation is needed either.
 
   // Apache-2.0 section 4(b) requires change notices in distributed copies.

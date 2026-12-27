@@ -1,12 +1,20 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { adaptToReleasedWgpu, dependency } from "./prepare-release";
 import { validate } from "./publish-release";
-import { fastName, readConfig, readToml } from "./release-common";
+import { ROOT, fastName, readConfig, readToml } from "./release-common";
 
 const config = readConfig();
+
+test("Fast reserves its own Cargo links for the Apple shader inputs", () => {
+  const core = readToml(resolve(ROOT, "crates/gpui/Cargo.toml"));
+  expect(core.package.links).toBe("gpui-fast");
+  const apple = readFileSync(resolve(ROOT, "crates/gpui_platform_apple/build.rs"), "utf8");
+  expect(apple).toContain('env::var_os("DEP_GPUI_FAST_ROOT")');
+  expect(apple).toContain("cargo::rerun-if-env-changed=DEP_GPUI_FAST_ROOT");
+});
 
 test("publication validates caret sibling requirements and rejects exact pins", () => {
   const root = mkdtempSync(resolve(tmpdir(), "gpui-fast-validate-"));
