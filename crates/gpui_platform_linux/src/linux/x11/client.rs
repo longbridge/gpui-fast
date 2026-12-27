@@ -1524,7 +1524,7 @@ impl X11Client {
                 // scale is in FP16.16 format: divide by 65536 to get the float value
                 let new_absolute_scale = event.scale as f32 / 65536.0;
                 let previous_scale = state.pinch_scale;
-                let zoom_delta = new_absolute_scale - previous_scale;
+                let zoom_delta = crate::fast::pinch::delta(previous_scale, new_absolute_scale);
                 state.pinch_scale = new_absolute_scale;
                 drop(state);
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
