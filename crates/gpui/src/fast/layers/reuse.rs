@@ -19,13 +19,13 @@ use crate::{
     PrepaintStateIndex, Window,
     fast::{
         dependencies::RenderDependencies,
-        layers::{Layer, input::LayerInput},
+        layers::{Layer, WindowLayers, input::LayerInput},
         retained::RetainedLayout,
     },
 };
 
-/// Restores one layer's source after a splice discards its prepaint.
-pub(crate) type UndoPrepaint = (GlobalElementId, Box<dyn FnOnce(&mut Layer)>);
+/// Restores scroll-layer state after a speculative splice discards its prepaint.
+pub(crate) type UndoPrepaint = Box<dyn FnOnce(&mut WindowLayers)>;
 
 /// Carries the prepaint records of the content of the layer of the
 /// container `id`, composited at `scroll_offset` in `viewport`, into the
@@ -47,24 +47,27 @@ pub(crate) fn carry_prepaint(
     let a11y = record.a11y.clone();
     let input = &mut layer.input;
     if window.retained_state.retryable_splice {
+        let id = id.clone();
         let source = range.clone();
         let stale = input.stale;
         let scrolled = input.scrolled;
         let viewport = input.viewport;
         let handle_offset = input.handle_offset.get();
-        window.retained_state.splice_layer_undo.push((
-            id.clone(),
-            Box::new(move |layer| {
-                if let Some(record) = &mut layer.record {
-                    record.prepaint_range = source;
+        window
+            .retained_state
+            .splice_layer_undo
+            .push(Box::new(move |layers| {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    if let Some(record) = &mut layer.record {
+                        record.prepaint_range = source;
+                    }
+                    layer.input.stale = stale;
+                    layer.input.scrolled = scrolled;
+                    layer.input.viewport = viewport;
+                    layer.input.handle_offset.set(handle_offset);
+                    layer.prepainted = None;
                 }
-                layer.input.stale = stale;
-                layer.input.scrolled = scrolled;
-                layer.input.viewport = viewport;
-                layer.input.handle_offset.set(handle_offset);
-                layer.prepainted = None;
-            }),
-        ));
+            }));
     }
     let moved = delta != input.stale;
     input.scrolled = delta - input.stale;
@@ -311,13 +314,18 @@ pub(crate) fn follow_prepaint(
             continue;
         }
         if window.retained_state.retryable_splice {
+            let id = id.clone();
             let source = from.start.clone();
             let target = to.clone();
             let followed = layer.input.prepaint_followed;
-            window.retained_state.splice_layer_undo.push((
-                id.clone(),
-                Box::new(move |layer| shift_list_prepaint(layer, &target, &source, followed)),
-            ));
+            window
+                .retained_state
+                .splice_layer_undo
+                .push(Box::new(move |layers| {
+                    if let Some(layer) = layers.layers.get_mut(&id) {
+                        shift_list_prepaint(layer, &target, &source, followed);
+                    }
+                }));
         }
         shift_list_prepaint(layer, &from.start, to, Some(frame));
     }

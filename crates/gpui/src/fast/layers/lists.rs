@@ -840,11 +840,22 @@ pub(crate) fn measure_item(
     let rem_size = window.rem_size();
     let text_style = window.text_style();
     if let Some(layer) = window.fast_layers.layers.get_mut(id) {
-        layer.rows.measured = Some(Measured {
+        let previous = layer.rows.measured.replace(Measured {
             size,
             rem_size,
             text_style,
         });
+        if window.retained_state.retryable_splice {
+            let id = id.clone();
+            window
+                .retained_state
+                .splice_layer_undo
+                .push(Box::new(move |layers| {
+                    if let Some(layer) = layers.layers.get_mut(&id) {
+                        layer.rows.measured = previous;
+                    }
+                }));
+        }
     }
     size
 }
@@ -915,7 +926,19 @@ pub(crate) fn begin_uniform_list(
     if decision == Decision::Bypass {
         let frame = window.fast_layers.frame;
         if let Some(layer) = window.fast_layers.layers.get_mut(id) {
-            layer.rows.visible = Some((frame, visible.clone()));
+            layer.rows.frame = None;
+            let previous = layer.rows.visible.replace((frame, visible.clone()));
+            if window.retained_state.retryable_splice {
+                let id = id.clone();
+                window
+                    .retained_state
+                    .splice_layer_undo
+                    .push(Box::new(move |layers| {
+                        if let Some(layer) = layers.layers.get_mut(&id) {
+                            layer.rows.visible = previous;
+                        }
+                    }));
+            }
         }
         return Rows(None);
     }
@@ -1040,6 +1063,17 @@ pub(crate) fn begin_uniform_list(
     };
     window.fast_layers.painting = Some(marker(id, &frame));
     paint::layer_mut(window, id).rows.frame = Some(frame);
+    if window.retained_state.retryable_splice {
+        let id = id.clone();
+        window
+            .retained_state
+            .splice_layer_undo
+            .push(Box::new(move |layers| {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    layer.rows.frame = None;
+                }
+            }));
+    }
     if mode == Mode::Extend {
         keep_reads(window, cx, id);
         let carried = frame_mut(window, id)
@@ -1218,21 +1252,24 @@ fn carry_prepaint_rows(window: &mut Window, id: &GlobalElementId, carried: &[usi
     // hides tooltips (spec §7, rule 5).
     let tooltips = layer.rows.last_translation == Some(translation);
     if window.retained_state.retryable_splice && !carried.is_empty() {
+        let id = id.clone();
         let sources: Vec<_> = carried
             .iter()
             .filter_map(|ix| Some((*ix, layer.rows.rows.get(ix)?.prepaint.clone())))
             .collect();
-        window.retained_state.splice_layer_undo.push((
-            id.clone(),
-            Box::new(move |layer| {
-                for (ix, source) in sources {
-                    if let Some(row) = layer.rows.rows.get_mut(&ix) {
-                        row.prepaint = source;
+        window
+            .retained_state
+            .splice_layer_undo
+            .push(Box::new(move |layers| {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    for (ix, source) in sources {
+                        if let Some(row) = layer.rows.rows.get_mut(&ix) {
+                            row.prepaint = source;
+                        }
                     }
+                    layer.rows.frame = None;
                 }
-                layer.rows.frame = None;
-            }),
-        ));
+            }));
     }
     let mut rows = mem::take(&mut layer.rows.rows);
     for ix in carried {
@@ -2037,7 +2074,21 @@ pub(crate) fn begin_list(
     // indices: they are not only rendered again, but painted afresh.
     let item_count = state.items.summary().count;
     if let Some(layer) = window.fast_layers.layers.get_mut(&id) {
-        layer.rows.items_changed = layer.rows.item_count.replace(item_count) != Some(item_count);
+        let prev_item_count = layer.rows.item_count.replace(item_count);
+        let prev_items_changed = layer.rows.items_changed;
+        layer.rows.items_changed = prev_item_count != Some(item_count);
+        if window.retained_state.retryable_splice {
+            let id = id.clone();
+            window
+                .retained_state
+                .splice_layer_undo
+                .push(Box::new(move |layers| {
+                    if let Some(layer) = layers.layers.get_mut(&id) {
+                        layer.rows.item_count = prev_item_count;
+                        layer.rows.items_changed = prev_items_changed;
+                    }
+                }));
+        }
     }
     // A list lays out its rows itself, and is not taken for changed when a
     // row is measured for the first time: its rows are checked where they
@@ -2047,6 +2098,9 @@ pub(crate) fn begin_list(
     // Remembered as painted, for its scrolls to be told apart.
     invalidate::painted_list(window, &id, &version);
     if decision == Decision::Bypass {
+        if let Some(layer) = window.fast_layers.layers.get_mut(&id) {
+            layer.rows.frame = None;
+        }
         return;
     }
     let layer = paint::layer_mut(window, &id);
@@ -2100,6 +2154,17 @@ pub(crate) fn begin_list(
     window.fast_layers.painting = Some(marker(&id, &frame));
     let layer = paint::layer_mut(window, &id);
     layer.rows.frame = Some(RowsFrame { changed, ..frame });
+    if window.retained_state.retryable_splice {
+        let id = id.clone();
+        window
+            .retained_state
+            .splice_layer_undo
+            .push(Box::new(move |layers| {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    layer.rows.frame = None;
+                }
+            }));
+    }
     if mode == Mode::Extend {
         keep_reads(window, cx, &id);
     }
@@ -2768,7 +2833,17 @@ fn note_shown_without_layer(
         end += 1;
         cursor.next();
     }
-    layer.rows.visible = Some((frame, top.item_ix..end));
+    let previous = layer.rows.visible.replace((frame, top.item_ix..end));
+    if window.retained_state.retryable_splice {
+        window
+            .retained_state
+            .splice_layer_undo
+            .push(Box::new(move |layers| {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    layer.rows.visible = previous;
+                }
+            }));
+    }
 }
 
 /// Starts painting the rows of the `list` of `state`.

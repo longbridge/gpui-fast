@@ -72,7 +72,7 @@ const TILE_SIZE: u64 = 512;
 const LAYER_KEY_LIMIT: u32 = 0x0100_0000;
 
 /// A scroll container's standing with its layer.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct LayerPolicy {
     /// How many frames in a row, up to the last one looked at, the container
     /// scrolled on.
@@ -197,16 +197,28 @@ pub(crate) fn decide(
     }
     let frame = window.fast_layers.frame;
     let noted = invalidate::scrolled(window, id);
-    if !window.fast_layers.layers.contains_key(id) {
+    let created = !window.fast_layers.layers.contains_key(id);
+    if created {
         if !noted {
             return Decision::Bypass;
         }
-        let key = LayerKey(window.fast_layers.next_key);
-        window.fast_layers.next_key = (window.fast_layers.next_key + 1) % LAYER_KEY_LIMIT;
+        let prev_next_key = window.fast_layers.next_key;
+        let key = LayerKey(prev_next_key);
+        window.fast_layers.next_key = (prev_next_key + 1) % LAYER_KEY_LIMIT;
         window
             .fast_layers
             .layers
             .insert(id.clone(), new_layer(key, frame));
+        if window.retained_state.retryable_splice {
+            let id = id.clone();
+            window
+                .retained_state
+                .splice_layer_undo
+                .push(Box::new(move |layers| {
+                    layers.layers.remove(&id);
+                    layers.next_key = prev_next_key;
+                }));
+        }
     }
     let context = LayerContext::current(window, bounds, content_size);
     let layer = &window.fast_layers.layers[id];
@@ -364,6 +376,41 @@ pub(crate) fn decide(
     let starting_cache = decision == Decision::Repaint && layer.record.is_none();
     let owner = invalidate::owner_view(window);
     let surfaces_placed = crate::fast::composition::surfaces_placed(window);
+    if !created && window.retained_state.retryable_splice {
+        let layer = window.fast_layers.layers.get_mut(id).unwrap();
+        let prev_policy = layer.policy.clone();
+        let prev_last_composited = layer.last_composited_frame;
+        let prev_rerendered = layer.rows.rerendered;
+        let prev_record = if demote || ineligible || owner_animating || jumped {
+            layer.record.take()
+        } else {
+            None
+        };
+        let prev_rows = if demote {
+            Some(std::mem::take(&mut layer.rows))
+        } else {
+            None
+        };
+        let restore_record = demote || ineligible || owner_animating || jumped;
+        let id = id.clone();
+        window
+            .retained_state
+            .splice_layer_undo
+            .push(Box::new(move |layers| {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    layer.policy = prev_policy;
+                    layer.last_composited_frame = prev_last_composited;
+                    if let Some(rows) = prev_rows {
+                        layer.rows = rows;
+                    } else {
+                        layer.rows.rerendered = prev_rerendered;
+                    }
+                    if restore_record {
+                        layer.record = prev_record;
+                    }
+                }
+            }));
+    }
     let layer = window.fast_layers.layers.get_mut(id).unwrap();
     layer.rows.rerendered = rerendered && decision == Decision::Composite;
     let policy = &mut layer.policy;

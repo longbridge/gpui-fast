@@ -206,6 +206,9 @@ fn begin_scrolling_children(
     }
     match decision {
         Decision::Bypass => {
+            if let Some(layer) = window.fast_layers.layers.get_mut(id) {
+                layer.prepainted = None;
+            }
             return Children {
                 without_layer: true,
                 ..bypass
@@ -216,6 +219,17 @@ fn begin_scrolling_children(
                 viewport,
                 scroll_offset,
             });
+            if window.retained_state.retryable_splice {
+                let id = id.clone();
+                window
+                    .retained_state
+                    .splice_layer_undo
+                    .push(Box::new(move |layers| {
+                        if let Some(layer) = layers.layers.get_mut(&id) {
+                            layer.prepainted = None;
+                        }
+                    }));
+            }
             crate::fast::layers::reuse::carry_prepaint(window, id, viewport, scroll_offset);
         }
         Decision::Repaint => {
@@ -306,6 +320,16 @@ fn end_repainted_children(window: &mut Window, cx: &mut App) {
     }
     let id = painting.id.clone();
     layer_mut(window, &id).prepainted = Some(Prepainted::Repaint(painting));
+    if window.retained_state.retryable_splice {
+        window
+            .retained_state
+            .splice_layer_undo
+            .push(Box::new(move |layers| {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    layer.prepainted = None;
+                }
+            }));
+    }
 }
 
 /// Paints a container's children as its prepaint decided: `f` is the
@@ -968,11 +992,13 @@ pub(crate) fn finish_frame(window: &mut Window) {
 
 /// The layer of the container `id`, made if it has none.
 pub(crate) fn layer_mut<'a>(window: &'a mut Window, id: &GlobalElementId) -> &'a mut Layer {
-    let layers = &mut window.fast_layers;
-    if !layers.layers.contains_key(id) {
-        let key = LayerKey(layers.next_key % crate::fast::layers::scene::LAYER_KEY_LIMIT);
-        layers.next_key = (layers.next_key + 1) % crate::fast::layers::scene::LAYER_KEY_LIMIT;
-        layers.layers.insert(
+    if !window.fast_layers.layers.contains_key(id) {
+        let prev_next_key = window.fast_layers.next_key;
+        let key = LayerKey(prev_next_key % crate::fast::layers::scene::LAYER_KEY_LIMIT);
+        let frame = window.fast_layers.frame;
+        window.fast_layers.next_key =
+            (prev_next_key + 1) % crate::fast::layers::scene::LAYER_KEY_LIMIT;
+        window.fast_layers.layers.insert(
             id.clone(),
             Layer {
                 key,
@@ -981,12 +1007,22 @@ pub(crate) fn layer_mut<'a>(window: &'a mut Window, id: &GlobalElementId) -> &'a
                 policy: Default::default(),
                 input: Default::default(),
                 rows: Default::default(),
-                last_composited_frame: layers.frame,
+                last_composited_frame: frame,
                 prepainted: None,
             },
         );
+        if window.retained_state.retryable_splice {
+            let id = id.clone();
+            window
+                .retained_state
+                .splice_layer_undo
+                .push(Box::new(move |layers| {
+                    layers.layers.remove(&id);
+                    layers.next_key = prev_next_key;
+                }));
+        }
     }
-    layers.layers.get_mut(id).unwrap()
+    window.fast_layers.layers.get_mut(id).unwrap()
 }
 
 /// Whether `style` scrolls on some axis.

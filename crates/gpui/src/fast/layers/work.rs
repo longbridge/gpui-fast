@@ -33,6 +33,7 @@ const RECENT: usize = 6;
 // more than the spikes cost, as a transcript notified now and then does.
 const REFRESH_SPIKE_FRAMES: u64 = 120;
 
+#[derive(Clone)]
 pub(crate) struct WorkBudget {
     samples: [f32; WINDOW],
     total: f32,

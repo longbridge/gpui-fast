@@ -1584,6 +1584,574 @@ mod copied_beside_gaps {
             assert_eq!(drawn, redraw(cx));
         }
     }
+
+    struct AnimSwatch {
+        animate: bool,
+    }
+
+    impl Render for AnimSwatch {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            if self.animate {
+                window.request_animation_frame();
+            }
+            div().h(px(24.)).w_full().bg(rgb(0x44aa44))
+        }
+    }
+
+    struct ListBarOverlay {
+        list_state: crate::ListState,
+    }
+
+    impl Render for ListBarOverlay {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let offset = self.list_state.scroll_px_offset_for_scrollbar().y;
+            let value = (-offset.0).round().max(0.) as u32;
+            div().size(px(16.)).bg(rgb(0x300 + value))
+        }
+    }
+
+    struct ListSurface {
+        list_state: crate::ListState,
+        row_view: Entity<Swatch>,
+        anim_view: Entity<AnimSwatch>,
+        scroll_action: Option<ListScrollAction>,
+        grow_row_four: bool,
+        renders: Rc<Cell<usize>>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ListScrollAction {
+        JumpTo(usize),
+        ScrollBy(f32),
+    }
+
+    impl Render for ListSurface {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            match self.scroll_action {
+                Some(ListScrollAction::JumpTo(item_ix)) => {
+                    self.list_state.scroll_to(crate::ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.),
+                    });
+                }
+                Some(ListScrollAction::ScrollBy(dy)) => {
+                    self.list_state.scroll_by(px(dy));
+                }
+                None => {}
+            }
+            let row_view = self.row_view.clone();
+            let anim_view = self.anim_view.clone();
+            let grow_row_four = self.grow_row_four;
+            div().size_full().bg(rgb(0x228822)).child(
+                crate::list(self.list_state.clone(), move |ix, _, _| {
+                    if ix == 2 {
+                        row_view
+                            .clone()
+                            .cached(StyleRefinement::default().h(px(24.)).w_full())
+                            .into_any_element()
+                    } else if ix == 3 {
+                        anim_view
+                            .clone()
+                            .cached(StyleRefinement::default().h(px(24.)).w_full())
+                            .into_any_element()
+                    } else if ix == 4 && grow_row_four {
+                        div()
+                            .h(px(36.))
+                            .w_full()
+                            .bg(rgb(0x444444))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .h(px(24.))
+                            .w_full()
+                            .bg(rgb(0x333333))
+                            .into_any_element()
+                    }
+                })
+                .size_full(),
+            )
+        }
+    }
+
+    struct ListShell {
+        surface: Entity<ListSurface>,
+        overlay: Entity<ListBarOverlay>,
+        pad_dispatch: usize,
+    }
+
+    impl Render for ListShell {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .size_full()
+                .bg(rgb(0x882222))
+                .child(
+                    self.surface
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(200.)).h(px(120.))),
+                )
+                .child(
+                    self.overlay
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(16.))),
+                )
+                .children((0..self.pad_dispatch).map(|_| div().size(px(1.))))
+        }
+    }
+
+    fn painted_in_frame(window: &Window, color: u32) -> bool {
+        let target = Some(Hsla::from(rgb(color)));
+        if window
+            .painted_quads()
+            .iter()
+            .any(|quad| quad.background.as_solid() == target)
+        {
+            return true;
+        }
+        window
+            .rendered_frame
+            .scene
+            .layers
+            .frames
+            .iter()
+            .any(|frame| {
+                frame.content.operations().any(|op| {
+                    matches!(
+                        op,
+                        crate::scene::PaintOperation::Primitive(
+                            crate::scene::Primitive::Quad(quad)
+                        ) if quad.background.as_solid() == target
+                    )
+                })
+            })
+    }
+
+    #[crate::test]
+    fn a_retried_splice_clears_repainted_list_layer_frame(cx: &mut TestAppContext) {
+        use crate::fast::layers::policy::{Decision, last_decision};
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let list_state = crate::ListState::new(30, crate::ListAlignment::Top, px(0.)).measure_all();
+        let row_view = cx.new(|_| Swatch { value: 0x0044ff });
+        let anim_view = cx.new(|_| AnimSwatch { animate: false });
+        let renders = Rc::new(Cell::new(0));
+        let surface = cx.new(|_| ListSurface {
+            list_state: list_state.clone(),
+            row_view,
+            anim_view: anim_view.clone(),
+            scroll_action: None,
+            grow_row_four: false,
+            renders: renders.clone(),
+        });
+        let overlay = cx.new(|_| ListBarOverlay { list_state });
+        let (shell, cx) = cx.add_window_view(|_, _| ListShell {
+            surface: surface.clone(),
+            overlay,
+            pad_dispatch: 80,
+        });
+        draw(cx);
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                let frame = window.fast_layers.frame;
+                window.dispatch_event(
+                    crate::PlatformInput::Scroll(crate::ScrollEvent {
+                        position: point(px(40.), px(40.)),
+                        delta: crate::ScrollDelta::Pixels(point(px(0.), px(-8.))),
+                        modifiers: Default::default(),
+                        touch_phase: crate::TouchPhase::Moved,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                if window.fast_layers.frame == frame {
+                    window.draw(cx).clear(cx);
+                }
+            });
+        }
+
+        let before = renders.get();
+        let drawn = draw_after(cx, |_, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.scroll_action = Some(ListScrollAction::JumpTo(2));
+                surface.grow_row_four = true;
+                cx.notify();
+            });
+            anim_view.update(cx, |anim, cx| {
+                anim.animate = true;
+                cx.notify();
+            });
+        });
+        assert_eq!(
+            renders.get(),
+            before + 2,
+            "speculative splice rolled back and retried"
+        );
+        assert!(painted(&drawn, 0x0044ff));
+        // `policy::decide` chooses `Composite` (`owner_rerendered_only`) and
+        // `end_list` downgrades the frame to `Mode::Repaint` when row 4 grows.
+        // Rolling back `animation_frames` keeps the retry in `Composite`
+        // instead of seeing the abandoned speculative animation request as
+        // `Bypass`.
+        cx.update(|window, _| {
+            let id = window.fast_layers.layers.keys().next().unwrap().clone();
+            assert_eq!(last_decision(window, &id), Some(Decision::Composite));
+        });
+
+        // Reusing `surface` on the next frame shifts nested paint ranges; a
+        // stale `RowsFrame` from the rolled-back splice would underflow here.
+        let next = draw_after(cx, |_, cx| {
+            surface.update(cx, |surface, _| {
+                surface.scroll_action = None;
+            });
+            shell.update(cx, |_, cx| cx.notify());
+        });
+        assert!(painted(&next, 0x0044ff));
+        assert_eq!(next, redraw(cx));
+    }
+
+    #[crate::test]
+    fn a_retried_splice_drops_stale_list_extra_elements(cx: &mut TestAppContext) {
+        use crate::fast::layers::policy::{Decision, last_decision};
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let list_state = crate::ListState::new(30, crate::ListAlignment::Top, px(0.)).measure_all();
+        let row_view = cx.new(|_| Swatch { value: 0x0044ff });
+        let anim_view = cx.new(|_| AnimSwatch { animate: false });
+        let renders = Rc::new(Cell::new(0));
+        let surface = cx.new(|_| ListSurface {
+            list_state: list_state.clone(),
+            row_view,
+            anim_view,
+            scroll_action: None,
+            grow_row_four: false,
+            renders: renders.clone(),
+        });
+        let overlay = cx.new(|_| ListBarOverlay { list_state });
+        let (_, cx) = cx.add_window_view(|_, _| ListShell {
+            surface: surface.clone(),
+            overlay,
+            pad_dispatch: 0,
+        });
+        draw(cx);
+        for step in 0..2 {
+            let before = renders.get();
+            let drawn = draw_after(cx, |_, cx| {
+                surface.update(cx, |surface, cx| {
+                    surface.scroll_action = Some(ListScrollAction::ScrollBy(8.));
+                    cx.notify();
+                });
+            });
+            assert_eq!(
+                renders.get(),
+                before + 2,
+                "speculative splice rolled back and retried (step {step})"
+            );
+            assert!(painted(&drawn, 0x0044ff));
+        }
+        cx.update(|window, _| {
+            let id = window.fast_layers.layers.keys().next().unwrap().clone();
+            assert_eq!(
+                last_decision(window, &id),
+                Some(Decision::Repaint),
+                "policy streak survived rollback and promoted the list"
+            );
+        });
+    }
+
+    struct ScrollContainerSurface {
+        scroll: crate::UniformListScrollHandle,
+        uniform: bool,
+        row_view: Entity<Swatch>,
+        set_offset: Option<crate::Pixels>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for ScrollContainerSurface {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{InteractiveElement as _, StatefulInteractiveElement as _};
+
+            self.renders.set(self.renders.get() + 1);
+            let base = self.scroll.0.borrow().base_handle.clone();
+            if let Some(offset) = self.set_offset {
+                base.set_offset(point(px(0.), offset));
+            }
+            let row_view = self.row_view.clone();
+            let row = move |ix| {
+                if ix == 0 || ix == 40 {
+                    row_view
+                        .clone()
+                        .cached(StyleRefinement::default().h(px(24.)).w_full())
+                        .into_any_element()
+                } else {
+                    div()
+                        .h(px(24.))
+                        .w_full()
+                        .bg(rgb(0x333333))
+                        .into_any_element()
+                }
+            };
+            let content = if self.uniform {
+                crate::uniform_list("rows", 60, move |range, _, _| range.map(&row).collect())
+                    .track_scroll(&self.scroll)
+                    .size_full()
+                    .into_any_element()
+            } else {
+                div()
+                    .id("rows")
+                    .overflow_y_scroll()
+                    .track_scroll(&base)
+                    .size_full()
+                    .children((0..60).map(row))
+                    .into_any_element()
+            };
+            div().size_full().bg(rgb(0x228822)).child(content)
+        }
+    }
+
+    struct ScrollContainerShell {
+        surface: Entity<ScrollContainerSurface>,
+        jumper: Option<Entity<Setter>>,
+        reader: Entity<Reader>,
+    }
+
+    impl Render for ScrollContainerShell {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .size_full()
+                .bg(rgb(0x882222))
+                .child(
+                    self.surface
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(200.)).h(px(120.))),
+                )
+                .children(self.jumper.iter().map(|jumper| {
+                    jumper
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(24.)))
+                }))
+                .child(
+                    self.reader
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(24.))),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn a_retried_splice_clears_repainted_uniform_list_and_div_layers(cx: &mut TestAppContext) {
+        use crate::fast::layers::policy::{Decision, last_decision};
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        for uniform in [true, false] {
+            let scroll = crate::UniformListScrollHandle::new();
+            let base = scroll.0.borrow().base_handle.clone();
+            let row_view = cx.new(|_| Swatch { value: 0x0044ff });
+            let renders = Rc::new(Cell::new(0));
+            let surface = cx.new(|_| ScrollContainerSurface {
+                scroll,
+                uniform,
+                row_view: row_view.clone(),
+                set_offset: None,
+                renders: renders.clone(),
+            });
+            let jumper = cx.new(|_| Setter {
+                scroll: base.clone(),
+                value: 0,
+            });
+            let reader = cx.new(|_| Reader {
+                scroll: base.clone(),
+            });
+            let (shell, cx) = cx.add_window_view(|_, _| ScrollContainerShell {
+                surface: surface.clone(),
+                jumper: Some(jumper.clone()),
+                reader,
+            });
+            draw(cx);
+            // First scroll starts the streak at 1; the second, written during
+            // speculative splice prepaint, reaches streak 2 and enters Repaint.
+            draw_after(cx, |_, cx| {
+                base.set_offset(point(px(0.), px(-4.)));
+                surface.update(cx, |_, cx| cx.notify());
+            });
+
+            let before = renders.get();
+            let drawn = draw_after(cx, |_, cx| {
+                surface.update(cx, |surface, cx| {
+                    surface.set_offset = Some(px(-8.));
+                    cx.notify();
+                });
+            });
+            assert_eq!(
+                renders.get(),
+                before + 2,
+                "speculative splice rolled back and retried (uniform: {uniform})"
+            );
+            assert!(painted(&drawn, 0x108), "uniform: {uniform}");
+            cx.update(|window, _| {
+                let id = window.fast_layers.layers.keys().next().unwrap().clone();
+                assert_eq!(
+                    last_decision(window, &id),
+                    Some(Decision::Repaint),
+                    "promotion streak survived rollback (uniform: {uniform})"
+                );
+                assert!(
+                    painted_in_frame(window, 0x0044ff),
+                    "row painted into layer (uniform: {uniform})"
+                );
+            });
+
+            // Now trigger a speculative Repaint in `surface` followed by a
+            // sibling jumping past the layer's overscan so the retry legitimately
+            // switches to Bypass. The rolled-back Repaint frame must be cleared
+            // before paint so nested cached views record window scene indices.
+            let before = renders.get();
+            let jumped = draw_after(cx, |_, cx| {
+                surface.update(cx, |surface, cx| {
+                    surface.set_offset = None;
+                    cx.notify();
+                });
+                row_view.update(cx, |swatch, cx| {
+                    swatch.value = 0x0055ff;
+                    cx.notify();
+                });
+                jumper.update(cx, |setter, cx| {
+                    setter.value = 960;
+                    cx.notify();
+                });
+            });
+            assert_eq!(
+                renders.get(),
+                before + 2,
+                "speculative Repaint rolled back after jump (uniform: {uniform})"
+            );
+            assert!(painted(&jumped, 0x0055ff), "uniform: {uniform}");
+            assert!(painted(&jumped, 0x100 + 960), "uniform: {uniform}");
+            cx.update(|window, _| {
+                let id = window.fast_layers.layers.keys().next().unwrap().clone();
+                assert_eq!(
+                    last_decision(window, &id),
+                    Some(Decision::Bypass),
+                    "jump bypassed layer on retry (uniform: {uniform})"
+                );
+            });
+
+            // Reusing the surface on the next frame shifts every nested view's
+            // paint range; a stale Repaint layer frame would underflow here.
+            let next = draw_after(cx, |_, cx| {
+                shell.update(cx, |_, cx| cx.notify());
+            });
+            assert!(painted(&next, 0x0055ff), "uniform: {uniform}");
+            assert!(painted(&next, 0x100 + 960), "uniform: {uniform}");
+            assert_eq!(next, redraw(cx), "uniform: {uniform}");
+        }
+    }
+
+    #[crate::test]
+    fn a_retried_splice_preserves_list_item_count_change(cx: &mut TestAppContext) {
+        use crate::fast::layers::policy::{Decision, last_decision};
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let list_state = crate::ListState::new(20, crate::ListAlignment::Top, px(0.)).measure_all();
+        let row_view = cx.new(|_| Swatch { value: 0x0044ff });
+        let anim_view = cx.new(|_| AnimSwatch { animate: false });
+        let renders = Rc::new(Cell::new(0));
+        let surface = cx.new(|_| ListSurface {
+            list_state: list_state.clone(),
+            row_view,
+            anim_view,
+            scroll_action: None,
+            grow_row_four: false,
+            renders: renders.clone(),
+        });
+        let scroll = ScrollHandle::new();
+        let jumper = cx.new(|_| Setter {
+            scroll: scroll.clone(),
+            value: 0,
+        });
+        let reader = cx.new(|_| Reader { scroll });
+        struct SpliceItemShell {
+            surface: Entity<ListSurface>,
+            jumper: Entity<Setter>,
+            reader: Entity<Reader>,
+        }
+        impl Render for SpliceItemShell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .size_full()
+                    .bg(rgb(0x882222))
+                    .child(
+                        self.surface
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(200.)).h(px(120.))),
+                    )
+                    .child(
+                        self.jumper
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+                    .child(
+                        self.reader
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| SpliceItemShell {
+            surface: surface.clone(),
+            jumper: jumper.clone(),
+            reader,
+        });
+        draw(cx);
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                let frame = window.fast_layers.frame;
+                window.dispatch_event(
+                    crate::PlatformInput::Scroll(crate::ScrollEvent {
+                        position: point(px(40.), px(40.)),
+                        delta: crate::ScrollDelta::Pixels(point(px(0.), px(-8.))),
+                        modifiers: Default::default(),
+                        touch_phase: crate::TouchPhase::Moved,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                if window.fast_layers.frame == frame {
+                    window.draw(cx).clear(cx);
+                }
+            });
+        }
+
+        // Insert a row before rolling back the speculative splice via the
+        // sibling offset write. On retry, `begin_list` must still observe
+        // `items_changed == true` and repaint instead of compositing stale rows.
+        let before = renders.get();
+        let drawn = draw_after(cx, |_, cx| {
+            list_state.splice(0..0, 1);
+            surface.update(cx, |_, cx| cx.notify());
+            jumper.update(cx, |setter, cx| {
+                setter.value = 7;
+                cx.notify();
+            });
+        });
+        assert_eq!(renders.get(), before + 2);
+        assert!(painted(&drawn, 0x107));
+        cx.update(|window, _| {
+            let id = window.fast_layers.layers.keys().next().unwrap().clone();
+            assert_eq!(last_decision(window, &id), Some(Decision::Repaint));
+        });
+        assert_eq!(drawn, redraw(cx));
+    }
 }
 
 /// A view drawn from last frame around the views built again in it copies
