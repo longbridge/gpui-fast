@@ -223,16 +223,11 @@ fn rewrite_reply(reply: &[u8]) -> Option<Vec<u8>> {
     const HEADER: usize = 32;
 
     let value = reply.get(HEADER..)?;
-    // XIM_COMMIT and XIM_PREEDIT_DRAW, the messages whose text gets used.
-    if !matches!(value.first(), Some(63 | 75)) {
+    if !may_need_rewriting(message_text(value)?) {
         return None;
     }
     let length = u32::from_ne_bytes(reply[VALUE_LENGTH].try_into().ok()?) as usize;
-    let value = value.get(..length)?;
-    if !may_need_rewriting(value) {
-        return None;
-    }
-    let message = rewrite_message(value)?;
+    let message = rewrite_message(value.get(..length)?)?;
     let mut rewritten = reply[..HEADER].to_vec();
     // XIM messages are padded to 4 bytes, the unit of a reply's length.
     rewritten[4..8].copy_from_slice(&(message.len() as u32 / 4).to_ne_bytes());
@@ -241,15 +236,33 @@ fn rewrite_reply(reply: &[u8]) -> Option<Vec<u8>> {
     Some(rewritten)
 }
 
-/// Whether [`rewrite_message`] might change `message`. Tells most messages from
-/// an input method apart, without parsing them: a conversion to kana and kanji
-/// has ASCII bytes and none of these escape sequences.
-fn may_need_rewriting(message: &[u8]) -> bool {
-    message.contains(&0x1b)
-        && (!message.is_ascii()
-            || message
-                .windows(2)
-                .any(|bytes| bytes[0] == 0x1b && matches!(bytes[1], b'(' | b'%')))
+/// The text in an XIM message, or `None` for a message without text. Found
+/// without parsing the message, which every message would pay for.
+fn message_text(message: &[u8]) -> Option<&[u8]> {
+    let u16_at = |at: usize| {
+        Some(u16::from_ne_bytes(
+            message.get(at..at + 2)?.try_into().ok()?,
+        ))
+    };
+    let text = match message.first()? {
+        // XIM_COMMIT, whose flag tells that it holds text and no key symbol.
+        63 if matches!(u16_at(8)?, 2 | 3) => 12,
+        // XIM_PREEDIT_DRAW
+        75 => 26,
+        _ => return None,
+    };
+    message.get(text..text + u16_at(text - 2)? as usize)
+}
+
+/// Whether [`rewrite_compound_text`] might change `text`. A conversion to kana
+/// and kanji has ASCII bytes and none of these escape sequences.
+fn may_need_rewriting(text: &[u8]) -> bool {
+    text.contains(&0x1b)
+        && (!text.is_ascii()
+            // Not `any`: without the early exit this compiles to SIMD.
+            || text.iter().zip(&text[1..]).fold(false, |found, (a, b)| {
+                found | ((*a == 0x1b) & ((*b == b'(') | (*b == b'%')))
+            }))
 }
 
 /// Rewrites the text in an XIM message, or returns `None` if the client
@@ -330,7 +343,9 @@ fn rewrite_compound_text(text: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{may_need_rewriting, rewrite_compound_text, rewrite_message, rewrite_reply};
+    use super::{
+        may_need_rewriting, message_text, rewrite_compound_text, rewrite_message, rewrite_reply,
+    };
     use x11rb::{protocol::xproto::GetPropertyReply, x11_utils::TryParse as _};
     use xim::{CommitData, Feedback, PreeditDrawStatus, Request, XimWrite as _};
 
@@ -438,6 +453,10 @@ mod tests {
                 Some(bytes(&request(b"\x1b$(B$\"\x1b-A1")))
             );
             assert_eq!(rewrite_message(&bytes(&request(b"\x1b$(B$\""))), None);
+            for text in [&b""[..], b"a", b"\x1b$(B$\"\x1b(B1"] {
+                assert_eq!(message_text(&bytes(&request(text))), Some(text));
+            }
+            assert_eq!(message_text(&bytes(&request(b"abc"))[..13]), None);
         }
         // Text that would no longer fit in the message stays as it is.
         let mut long = b"\x1b%G\x1b%@".to_vec();
@@ -447,8 +466,10 @@ mod tests {
             input_method_id: 1,
             input_context_id: 2,
         };
-        assert_eq!(rewrite_message(&bytes(&sync)), None);
-        assert_eq!(rewrite_message(b""), None);
+        for message in [&bytes(&sync)[..], b""] {
+            assert_eq!(message_text(message), None);
+            assert_eq!(rewrite_message(message), None);
+        }
     }
 
     #[test]
