@@ -19,13 +19,362 @@ use crate::{
     PrepaintStateIndex, Window,
     fast::{
         dependencies::RenderDependencies,
-        layers::{Layer, WindowLayers, input::LayerInput},
+        layers::{
+            Layer, WindowLayers,
+            input::LayerInput,
+            invalidate::{OwnerWatch, PaintedContainer},
+            lists::{LayerRows, Measured},
+            policy::{LayerContext, PolicyScalars},
+            record::LayerRecord,
+            work::WorkBudget,
+        },
         retained::RetainedLayout,
     },
 };
 
+/// Rare, non-copyable state displaced during a speculative splice's
+/// `policy::decide` or `input::decide`, boxed only when actually mutated.
+pub(crate) struct ContainerRareUndo {
+    policy_owner: Option<Option<OwnerWatch>>,
+    policy_work: Option<WorkBudget>,
+    policy_painted_in: Option<Option<LayerContext>>,
+    record: Option<Option<LayerRecord>>,
+    rows: Option<LayerRows>,
+    input_owner: Option<Option<GlobalElementId>>,
+}
+
+/// Snapshot of one existing scroll container's pre-decision state, stored
+/// inline in `RetainedState::splice_layer_undo` with no heap allocation on the
+/// hot path.
+pub(crate) struct ContainerUndo {
+    pub(crate) id: GlobalElementId,
+    policy: PolicyScalars,
+    last_composited_frame: u64,
+    input_rebuild: bool,
+    input_stale: Point<Pixels>,
+    rows_rerendered: bool,
+    rows_item_count: Option<usize>,
+    rows_items_changed: bool,
+    carried_rows: Range<usize>,
+    rare: Option<Box<ContainerRareUndo>>,
+}
+
 /// Restores scroll-layer state after a speculative splice discards its prepaint.
-pub(crate) type UndoPrepaint = Box<dyn FnOnce(&mut WindowLayers)>;
+/// Stored directly in the reused `RetainedState::splice_layer_undo` vector so
+/// succeeding splices avoid per-container `Box<dyn FnOnce>` allocations.
+pub(crate) enum UndoPrepaint {
+    CreatedLayer {
+        id: GlobalElementId,
+        prev_next_key: u32,
+    },
+    Container(ContainerUndo),
+    CarryDiv {
+        id: GlobalElementId,
+        source: Range<PrepaintStateIndex>,
+        stale: Point<Pixels>,
+        scrolled: Point<Pixels>,
+        viewport: Bounds<Pixels>,
+        handle_offset: Point<Pixels>,
+    },
+    CarryRows {
+        id: GlobalElementId,
+        rows: Range<usize>,
+    },
+    FollowList {
+        id: GlobalElementId,
+        from: PrepaintStateIndex,
+        to: PrepaintStateIndex,
+        followed: Option<u64>,
+    },
+    RowsVisible {
+        id: GlobalElementId,
+        previous: Option<(u64, Range<usize>)>,
+    },
+    Measured {
+        id: GlobalElementId,
+        previous: Option<Box<Measured>>,
+    },
+    ScrollContainer {
+        id: GlobalElementId,
+        previous: Option<Box<PaintedContainer>>,
+    },
+}
+
+impl UndoPrepaint {
+    pub(crate) fn restore(
+        self,
+        layers: &mut WindowLayers,
+        row_prepaints: &[(usize, Range<PrepaintStateIndex>)],
+    ) {
+        match self {
+            UndoPrepaint::CreatedLayer { id, prev_next_key } => {
+                layers.layers.remove(&id);
+                layers.next_key = prev_next_key;
+            }
+            UndoPrepaint::Container(undo) => {
+                let Some(layer) = layers.layers.get_mut(&undo.id) else {
+                    return;
+                };
+                if let Some(rare) = undo.rare {
+                    layer.policy.restore_rare(
+                        rare.policy_owner,
+                        rare.policy_work,
+                        rare.policy_painted_in,
+                    );
+                    if let Some(record) = rare.record {
+                        layer.record = record;
+                    }
+                    if let Some(rows) = rare.rows {
+                        layer.rows = rows;
+                    }
+                    if let Some(input_owner) = rare.input_owner {
+                        layer.input.owner = input_owner;
+                    }
+                }
+                layer.policy.restore_scalars(undo.policy);
+                layer.last_composited_frame = undo.last_composited_frame;
+                layer.input.rebuild = undo.input_rebuild;
+                layer.input.stale = undo.input_stale;
+                layer.rows.restore_scalars(
+                    undo.rows_rerendered,
+                    undo.rows_item_count,
+                    undo.rows_items_changed,
+                );
+                if !undo.carried_rows.is_empty() {
+                    layer
+                        .rows
+                        .restore_carried_prepaints(&row_prepaints[undo.carried_rows]);
+                }
+            }
+            UndoPrepaint::CarryDiv {
+                id,
+                source,
+                stale,
+                scrolled,
+                viewport,
+                handle_offset,
+            } => {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    if let Some(record) = &mut layer.record {
+                        record.prepaint_range = source;
+                    }
+                    layer.input.stale = stale;
+                    layer.input.scrolled = scrolled;
+                    layer.input.viewport = viewport;
+                    layer.input.handle_offset.set(handle_offset);
+                }
+            }
+            UndoPrepaint::CarryRows { id, rows } => {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    layer.rows.restore_carried_prepaints(&row_prepaints[rows]);
+                }
+            }
+            UndoPrepaint::FollowList {
+                id,
+                from,
+                to,
+                followed,
+            } => {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    shift_list_prepaint(layer, &from, &to, followed);
+                }
+            }
+            UndoPrepaint::RowsVisible { id, previous } => {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    layer.rows.restore_visible(previous);
+                }
+            }
+            UndoPrepaint::Measured { id, previous } => {
+                if let Some(layer) = layers.layers.get_mut(&id) {
+                    layer.rows.restore_measured(previous.map(|m| *m));
+                }
+            }
+            UndoPrepaint::ScrollContainer { id, previous } => {
+                layers.scrolls.restore_container(id, previous.map(|p| *p));
+            }
+        }
+    }
+}
+
+/// Snapshots an existing layer's lightweight scalar state before a scroll
+/// container runs `policy::decide` and `input::decide` during a retryable
+/// splice. No-op when not in a retryable splice or when `id` has no layer yet.
+#[inline(always)]
+pub(crate) fn begin_container_undo(window: &mut Window, id: &GlobalElementId) {
+    if !window.retained_state.retryable_splice || window.fast_layers.layers.is_empty() {
+        return;
+    }
+    push_container_undo(window, id);
+}
+
+#[inline(never)]
+fn push_container_undo(window: &mut Window, id: &GlobalElementId) {
+    let Some(layer) = window.fast_layers.layers.get(id) else {
+        return;
+    };
+    let (rows_item_count, rows_items_changed) = layer.rows.item_count_state();
+    window
+        .retained_state
+        .splice_layer_undo
+        .push(UndoPrepaint::Container(ContainerUndo {
+            id: id.clone(),
+            policy: layer.policy.snapshot_scalars(),
+            last_composited_frame: layer.last_composited_frame,
+            input_rebuild: layer.input.rebuild,
+            input_stale: layer.input.stale,
+            rows_rerendered: layer.rows.rerendered,
+            rows_item_count,
+            rows_items_changed,
+            carried_rows: 0..0,
+            rare: None,
+        }));
+}
+
+fn rare_container_undo<'a>(
+    window: &'a mut Window,
+    id: &GlobalElementId,
+) -> Option<&'a mut ContainerRareUndo> {
+    let Some(UndoPrepaint::Container(entry)) = window.retained_state.splice_layer_undo.last_mut()
+    else {
+        return None;
+    };
+    if entry.id != *id {
+        return None;
+    }
+    Some(entry.rare.get_or_insert_with(|| {
+        Box::new(ContainerRareUndo {
+            policy_owner: None,
+            policy_work: None,
+            policy_painted_in: None,
+            record: None,
+            rows: None,
+            input_owner: None,
+        })
+    }))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn record_rare_policy_owner(
+    window: &mut Window,
+    id: &GlobalElementId,
+    policy_owner: Option<OwnerWatch>,
+) {
+    if let Some(rare) = rare_container_undo(window, id) {
+        rare.policy_owner = Some(policy_owner);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn record_rare_policy_work(
+    window: &mut Window,
+    id: &GlobalElementId,
+    policy_work: WorkBudget,
+) {
+    if let Some(rare) = rare_container_undo(window, id) {
+        rare.policy_work.get_or_insert(policy_work);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn record_rare_policy_painted_in(
+    window: &mut Window,
+    id: &GlobalElementId,
+    policy_painted_in: Option<LayerContext>,
+) {
+    if let Some(rare) = rare_container_undo(window, id) {
+        rare.policy_painted_in = Some(policy_painted_in);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn record_rare_policy_drop(
+    window: &mut Window,
+    id: &GlobalElementId,
+    record: Option<LayerRecord>,
+    policy_painted_in: Option<LayerContext>,
+) {
+    if let Some(rare) = rare_container_undo(window, id) {
+        rare.record = Some(record);
+        rare.policy_painted_in = Some(policy_painted_in);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn record_rare_policy_demote(
+    window: &mut Window,
+    id: &GlobalElementId,
+    record: Option<LayerRecord>,
+    rows: LayerRows,
+    policy_work: WorkBudget,
+    policy_painted_in: Option<LayerContext>,
+) {
+    if let Some(rare) = rare_container_undo(window, id) {
+        rare.record = Some(record);
+        rare.rows = Some(rows);
+        rare.policy_work.get_or_insert(policy_work);
+        rare.policy_painted_in = Some(policy_painted_in);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn record_rare_input_owner_undo(
+    window: &mut Window,
+    id: &GlobalElementId,
+    input_owner: Option<GlobalElementId>,
+) {
+    if let Some(rare) = rare_container_undo(window, id) {
+        rare.input_owner = Some(input_owner);
+    }
+}
+
+/// Attaches a carried-rows range in `RetainedState::splice_row_prepaints` to
+/// the container's existing `UndoPrepaint::Container` entry when possible,
+/// avoiding a second entry and `GlobalElementId` clone on the common path.
+#[inline]
+pub(crate) fn record_carried_rows_undo(
+    window: &mut Window,
+    id: &GlobalElementId,
+    rows: Range<usize>,
+) {
+    if let Some(UndoPrepaint::Container(entry)) = window.retained_state.splice_layer_undo.last_mut()
+        && entry.id == *id
+        && entry.carried_rows.is_empty()
+    {
+        entry.carried_rows = rows;
+        return;
+    }
+    window
+        .retained_state
+        .splice_layer_undo
+        .push(UndoPrepaint::CarryRows {
+            id: id.clone(),
+            rows,
+        });
+}
+
+#[inline]
+pub(crate) fn record_rows_visible_undo(
+    window: &mut Window,
+    id: &GlobalElementId,
+    previous: Option<(u64, Range<usize>)>,
+) {
+    if !window.retained_state.retryable_splice {
+        return;
+    }
+    window
+        .retained_state
+        .splice_layer_undo
+        .push(UndoPrepaint::RowsVisible {
+            id: id.clone(),
+            previous,
+        });
+}
 
 /// Carries the prepaint records of the content of the layer of the
 /// container `id`, composited at `scroll_offset` in `viewport`, into the
@@ -47,27 +396,17 @@ pub(crate) fn carry_prepaint(
     let a11y = record.a11y.clone();
     let input = &mut layer.input;
     if window.retained_state.retryable_splice {
-        let id = id.clone();
-        let source = range.clone();
-        let stale = input.stale;
-        let scrolled = input.scrolled;
-        let viewport = input.viewport;
-        let handle_offset = input.handle_offset.get();
         window
             .retained_state
             .splice_layer_undo
-            .push(Box::new(move |layers| {
-                if let Some(layer) = layers.layers.get_mut(&id) {
-                    if let Some(record) = &mut layer.record {
-                        record.prepaint_range = source;
-                    }
-                    layer.input.stale = stale;
-                    layer.input.scrolled = scrolled;
-                    layer.input.viewport = viewport;
-                    layer.input.handle_offset.set(handle_offset);
-                    layer.prepainted = None;
-                }
-            }));
+            .push(UndoPrepaint::CarryDiv {
+                id: id.clone(),
+                source: range.clone(),
+                stale: input.stale,
+                scrolled: input.scrolled,
+                viewport: input.viewport,
+                handle_offset: input.handle_offset.get(),
+            });
     }
     let moved = delta != input.stale;
     input.scrolled = delta - input.stale;
@@ -314,18 +653,15 @@ pub(crate) fn follow_prepaint(
             continue;
         }
         if window.retained_state.retryable_splice {
-            let id = id.clone();
-            let source = from.start.clone();
-            let target = to.clone();
-            let followed = layer.input.prepaint_followed;
             window
                 .retained_state
                 .splice_layer_undo
-                .push(Box::new(move |layers| {
-                    if let Some(layer) = layers.layers.get_mut(&id) {
-                        shift_list_prepaint(layer, &target, &source, followed);
-                    }
-                }));
+                .push(UndoPrepaint::FollowList {
+                    id: id.clone(),
+                    from: to.clone(),
+                    to: from.start.clone(),
+                    followed: layer.input.prepaint_followed,
+                });
         }
         shift_list_prepaint(layer, &from.start, to, Some(frame));
     }

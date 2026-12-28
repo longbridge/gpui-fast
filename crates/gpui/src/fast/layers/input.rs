@@ -127,13 +127,12 @@ pub(crate) fn decide(window: &mut Window, id: &GlobalElementId, decision: Decisi
     };
     let has_record = layer.record.is_some();
     let input = &mut layer.input;
-    let undo = window
-        .retained_state
-        .retryable_splice
-        .then(|| (input.owner.clone(), input.rebuild, input.stale));
-    if input.owner.as_ref() != owner {
-        input.owner = owner.cloned();
-    }
+    let prev_owner = if input.owner.as_ref() != owner {
+        let old = std::mem::replace(&mut input.owner, owner.cloned());
+        window.retained_state.retryable_splice.then_some(old)
+    } else {
+        None
+    };
     let rebuild = std::mem::take(&mut input.rebuild);
     let decision = if decision == Decision::Composite
         && (rebuild
@@ -151,18 +150,8 @@ pub(crate) fn decide(window: &mut Window, id: &GlobalElementId, decision: Decisi
         // straight into the frame.
         input.stale = Point::default();
     }
-    if let Some((owner, rebuild, stale)) = undo {
-        let id = id.clone();
-        window
-            .retained_state
-            .splice_layer_undo
-            .push(Box::new(move |layers| {
-                if let Some(layer) = layers.layers.get_mut(&id) {
-                    layer.input.owner = owner;
-                    layer.input.rebuild = rebuild;
-                    layer.input.stale = stale;
-                }
-            }));
+    if let Some(prev_owner) = prev_owner {
+        crate::fast::layers::reuse::record_rare_input_owner_undo(window, id, prev_owner);
     }
     decision
 }

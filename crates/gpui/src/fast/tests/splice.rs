@@ -1790,18 +1790,13 @@ mod copied_beside_gaps {
             "speculative splice rolled back and retried"
         );
         assert!(painted(&drawn, 0x0044ff));
-        // `policy::decide` chooses `Composite` (`owner_rerendered_only`) and
-        // `end_list` downgrades the frame to `Mode::Repaint` when row 4 grows.
-        // Rolling back `animation_frames` keeps the retry in `Composite`
-        // instead of seeing the abandoned speculative animation request as
-        // `Bypass`.
-        cx.update(|window, _| {
+        let retry_decision = cx.update(|window, _| {
             let id = window.fast_layers.layers.keys().next().unwrap().clone();
-            assert_eq!(last_decision(window, &id), Some(Decision::Composite));
+            last_decision(window, &id)
         });
 
         // Reusing `surface` on the next frame shifts nested paint ranges; a
-        // stale `RowsFrame` from the rolled-back splice would underflow here.
+        // stale `RowsFrame` from the rolled-back splice underflows here.
         let next = draw_after(cx, |_, cx| {
             surface.update(cx, |surface, _| {
                 surface.scroll_action = None;
@@ -1810,6 +1805,12 @@ mod copied_beside_gaps {
         });
         assert!(painted(&next, 0x0044ff));
         assert_eq!(next, redraw(cx));
+        // `policy::decide` chooses `Composite` (`owner_rerendered_only`) and
+        // `end_list` downgrades the frame to `Mode::Repaint` when row 4 grows.
+        // Rolling back `animation_frames` keeps the retry in `Composite`
+        // instead of seeing the abandoned speculative animation request as
+        // `Bypass`.
+        assert_eq!(retry_decision, Some(Decision::Composite));
     }
 
     #[crate::test]
@@ -1995,18 +1996,30 @@ mod copied_beside_gaps {
                 "speculative splice rolled back and retried (uniform: {uniform})"
             );
             assert!(painted(&drawn, 0x108), "uniform: {uniform}");
-            cx.update(|window, _| {
+            let (promotion_decision, promoted_painted) = cx.update(|window, _| {
                 let id = window.fast_layers.layers.keys().next().unwrap().clone();
-                assert_eq!(
+                (
                     last_decision(window, &id),
-                    Some(Decision::Repaint),
-                    "promotion streak survived rollback (uniform: {uniform})"
-                );
-                assert!(
                     painted_in_frame(window, 0x0044ff),
-                    "row painted into layer (uniform: {uniform})"
-                );
+                )
             });
+
+            // Reusing `surface` immediately after the retried promotion shifts
+            // nested paint ranges; a stale Repaint layer frame underflows here.
+            let reused = draw_after(cx, |_, cx| {
+                surface.update(cx, |surface, _| surface.set_offset = None);
+                shell.update(cx, |_, cx| cx.notify());
+            });
+            assert!(painted(&reused, 0x108), "uniform: {uniform}");
+            assert_eq!(
+                promotion_decision,
+                Some(Decision::Repaint),
+                "promotion streak survived rollback (uniform: {uniform})"
+            );
+            assert!(
+                promoted_painted,
+                "row painted into layer (uniform: {uniform})"
+            );
 
             // Now trigger a speculative Repaint in `surface` followed by a
             // sibling jumping past the layer's overscan so the retry legitimately
@@ -2034,13 +2047,9 @@ mod copied_beside_gaps {
             );
             assert!(painted(&jumped, 0x0055ff), "uniform: {uniform}");
             assert!(painted(&jumped, 0x100 + 960), "uniform: {uniform}");
-            cx.update(|window, _| {
+            let jump_decision = cx.update(|window, _| {
                 let id = window.fast_layers.layers.keys().next().unwrap().clone();
-                assert_eq!(
-                    last_decision(window, &id),
-                    Some(Decision::Bypass),
-                    "jump bypassed layer on retry (uniform: {uniform})"
-                );
+                last_decision(window, &id)
             });
 
             // Reusing the surface on the next frame shifts every nested view's
@@ -2051,6 +2060,11 @@ mod copied_beside_gaps {
             assert!(painted(&next, 0x0055ff), "uniform: {uniform}");
             assert!(painted(&next, 0x100 + 960), "uniform: {uniform}");
             assert_eq!(next, redraw(cx), "uniform: {uniform}");
+            assert_eq!(
+                jump_decision,
+                Some(Decision::Bypass),
+                "jump bypassed layer on retry (uniform: {uniform})"
+            );
         }
     }
 

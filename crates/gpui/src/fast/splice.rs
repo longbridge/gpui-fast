@@ -972,29 +972,35 @@ impl Window {
         // Cached gaps first execute view code during prepaint. If it
         // invalidates a copied offset, retry via the ordinary ancestor walk.
         let layer_start = self.retained_state.splice_layer_undo.len();
+        let row_prepaint_start = self.retained_state.splice_row_prepaints.len();
         let scrolls = self.fast_layers.scrolls.splice_checkpoint();
         let layout_reads = splice.reads.take();
         let prepaint_start = cx.state_read_position();
+        self.retained_state.splice_token += 1;
+        let splice_token = self.retained_state.splice_token;
+        let prev_splice_token =
+            mem::replace(&mut self.retained_state.active_splice_token, splice_token);
         let retryable = mem::replace(&mut self.retained_state.retryable_splice, true);
         let result = self.transact(|window| window.try_splice_prepaint(id, splice, cx));
         self.retained_state.retryable_splice = retryable;
+        self.retained_state.active_splice_token = prev_splice_token;
         let keys = self.finish_recording_claimed_layout_keys(keys);
         match result {
             Ok(prepaint) => {
                 if !retryable {
-                    self.retained_state.splice_layer_undo.clear();
+                    if !self.retained_state.splice_layer_undo.is_empty() {
+                        self.retained_state.splice_layer_undo.clear();
+                    }
+                    if !self.retained_state.splice_row_prepaints.is_empty() {
+                        self.retained_state.splice_row_prepaints.clear();
+                    }
                 }
                 Some(prepaint)
             }
             Err(gaps) => {
                 cx.discard_state_reads(layout_reads);
                 cx.discard_state_reads(cx.state_reads_since(prepaint_start));
-                let carries = self.retained_state.splice_layer_undo.drain(layer_start..);
-                for restore in carries.rev() {
-                    restore(&mut self.fast_layers);
-                }
-                self.fast_layers.scrolls.restore_splice(scrolls);
-                debug_assert!(self.fast_layers.painting.is_none());
+                self.rollback_splice_layers(layer_start, row_prepaint_start, splice_token, scrolls);
                 let retained = &mut self.next_frame.retained;
                 retained.records.truncate(record_start);
                 // `RetainedSubtrees::push` only inserts the first index for an id and
@@ -1026,6 +1032,37 @@ impl Window {
                 None
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rollback_splice_layers(
+        &mut self,
+        layer_start: usize,
+        row_prepaint_start: usize,
+        splice_token: u64,
+        scrolls: crate::fast::layers::invalidate::ScrollSpliceCheckpoint,
+    ) {
+        let carries = self.retained_state.splice_layer_undo.drain(layer_start..);
+        let row_prepaints = &self.retained_state.splice_row_prepaints;
+        for restore in carries.rev() {
+            restore.restore(&mut self.fast_layers, row_prepaints);
+        }
+        self.retained_state
+            .splice_row_prepaints
+            .truncate(row_prepaint_start);
+        for layer in self.fast_layers.layers.values_mut() {
+            if layer
+                .prepainted
+                .as_ref()
+                .is_some_and(|prepainted| prepainted.splice_token() >= splice_token)
+            {
+                layer.prepainted = None;
+            }
+            layer.rows.clear_splice_frame(splice_token);
+        }
+        self.fast_layers.scrolls.restore_splice(scrolls);
+        debug_assert!(self.fast_layers.painting.is_none());
     }
 
     fn try_splice_prepaint(

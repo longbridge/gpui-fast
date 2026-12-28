@@ -106,7 +106,7 @@ impl AnimationRequest {
 }
 
 /// What [`ScrollLog`] keeps of a scroll container it saw painted.
-struct PaintedContainer {
+pub(crate) struct PaintedContainer {
     source: ScrollSource,
     /// The view that painted it, which a scroll of it notifies.
     view: EntityId,
@@ -121,27 +121,92 @@ struct PaintedContainer {
 /// one inside a view drawn again from last frame is not painted either.
 const FORGET_AFTER_FRAMES: u64 = 120;
 
+/// Overflow checkpoint allocated only when `animation_frames` or `list_ends`
+/// is already non-empty at the start of `Window::splice_prepaint`.
+struct ScrollSpliceExtra {
+    animation_frames: Option<FxHashSet<AnimationRequest>>,
+    list_ends: Option<FxHashMap<usize, Option<bool>>>,
+}
+
 /// Checkpoint of [`ScrollLog`] state accumulated during a speculative splice
-/// prepaint, restored if the splice rolls back.
+/// prepaint, restored if the splice rolls back. Kept to two words on the stack
+/// (`extra == None` when both maps are empty) so succeeding splices do not
+/// allocate, clone, or reserve large stack frames.
 pub(crate) struct ScrollSpliceCheckpoint {
-    animation_frames: FxHashSet<AnimationRequest>,
     anchored_len: usize,
+    extra: Option<Box<ScrollSpliceExtra>>,
 }
 
 impl ScrollLog {
     /// Captures the per-frame scroll log entries that speculative prepaint may
-    /// append to via `&Window` hooks, so a splice rollback can discard them.
+    /// populate, so a splice rollback can discard them.
+    #[inline]
     pub(crate) fn splice_checkpoint(&mut self) -> ScrollSpliceCheckpoint {
+        let anchored_len = self.anchored.len();
+        let has_anim = !self.animation_frames.get_mut().is_empty();
+        let has_ends = !self.list_ends.is_empty();
+        let extra = if has_anim || has_ends {
+            Some(self.clone_splice_extra(has_anim, has_ends))
+        } else {
+            None
+        };
         ScrollSpliceCheckpoint {
-            animation_frames: self.animation_frames.get_mut().clone(),
-            anchored_len: self.anchored.len(),
+            anchored_len,
+            extra,
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn clone_splice_extra(&mut self, has_anim: bool, has_ends: bool) -> Box<ScrollSpliceExtra> {
+        Box::new(ScrollSpliceExtra {
+            animation_frames: has_anim.then(|| self.animation_frames.get_mut().clone()),
+            list_ends: has_ends.then(|| self.list_ends.clone()),
+        })
+    }
+
     /// Restores the entries captured by [`Self::splice_checkpoint`].
+    #[cold]
+    #[inline(never)]
     pub(crate) fn restore_splice(&mut self, checkpoint: ScrollSpliceCheckpoint) {
-        *self.animation_frames.get_mut() = checkpoint.animation_frames;
+        match checkpoint.extra {
+            Some(extra) => {
+                match extra.animation_frames {
+                    Some(frames) => *self.animation_frames.get_mut() = frames,
+                    None => self.animation_frames.get_mut().clear(),
+                }
+                match extra.list_ends {
+                    Some(ends) => self.list_ends = ends,
+                    None => self.list_ends.clear(),
+                }
+            }
+            None => {
+                let frames = self.animation_frames.get_mut();
+                if !frames.is_empty() {
+                    frames.clear();
+                }
+                if !self.list_ends.is_empty() {
+                    self.list_ends.clear();
+                }
+            }
+        }
         self.anchored.truncate(checkpoint.anchored_len);
+    }
+
+    /// Restores one container registration after a speculative splice rolls back.
+    pub(crate) fn restore_container(
+        &mut self,
+        id: GlobalElementId,
+        previous: Option<PaintedContainer>,
+    ) {
+        match previous {
+            Some(previous) => {
+                self.containers.insert(id, previous);
+            }
+            None => {
+                self.containers.remove(&id);
+            }
+        }
     }
 
     /// The scroll containers painted lately.
@@ -307,27 +372,49 @@ pub(crate) fn note_list_scrolled(
 /// a programmatic scroll) is taken for a change of its content, not for a
 /// scroll: the version counts both.
 pub(crate) fn painted_list(window: &mut Window, id: &GlobalElementId, version: &StateVersion) {
+    let frame = window.fast_layers.frame;
+    let view = window.current_view();
+    // Steady state: a list's `ScrollSource::Container` registration keeps the
+    // same `view` and `StateVersion`. Updating `frame` and `painted_at` in
+    // place avoids cloning ids/versions and needs no splice rollback entry
+    // (`scrolled` ignores `painted_at` for list containers, and `frame` is
+    // only checked for expiration at frame end).
+    if let Some(existing) = window.fast_layers.scrolls.containers.get_mut(id)
+        && existing.view == view
+        && matches!(existing.source, ScrollSource::Container(_))
+        && let Some((existing_version, painted_at)) = existing.version.as_mut()
+        && existing_version.id() == version.id()
+    {
+        *painted_at = version.get();
+        existing.frame = frame;
+        return;
+    }
+    painted_list_slow(window, id, version, view, frame);
+}
+
+#[cold]
+#[inline(never)]
+fn painted_list_slow(
+    window: &mut Window,
+    id: &GlobalElementId,
+    version: &StateVersion,
+    view: EntityId,
+    frame: u64,
+) {
     let container = Container {
         id: id.clone(),
         source: ScrollSource::Container(id.clone()),
         version: Some(version.clone()),
-        view: window.current_view(),
+        view,
     };
-    let frame = window.fast_layers.frame;
     let previous = window.fast_layers.scrolls.remember(&container, frame);
     if window.retained_state.retryable_splice {
-        let id = id.clone();
-        window
-            .retained_state
-            .splice_layer_undo
-            .push(Box::new(move |layers| match previous {
-                Some(previous) => {
-                    layers.scrolls.containers.insert(id, previous);
-                }
-                None => {
-                    layers.scrolls.containers.remove(&id);
-                }
-            }));
+        window.retained_state.splice_layer_undo.push(
+            crate::fast::layers::reuse::UndoPrepaint::ScrollContainer {
+                id: id.clone(),
+                previous: previous.map(Box::new),
+            },
+        );
     }
 }
 
@@ -338,13 +425,12 @@ pub(crate) fn forget_list(window: &mut Window, id: &GlobalElementId) {
     if window.retained_state.retryable_splice
         && let Some(previous) = previous
     {
-        let id = id.clone();
-        window
-            .retained_state
-            .splice_layer_undo
-            .push(Box::new(move |layers| {
-                layers.scrolls.containers.insert(id, previous);
-            }));
+        window.retained_state.splice_layer_undo.push(
+            crate::fast::layers::reuse::UndoPrepaint::ScrollContainer {
+                id: id.clone(),
+                previous: Some(Box::new(previous)),
+            },
+        );
     }
 }
 
@@ -544,21 +630,11 @@ fn note_read(version: &StateVersion, read: Read) {
 /// be laid out, is scrolled to its end, for what read only that to be told
 /// apart from what read its offset while its layer is decided on.
 pub(crate) fn note_list_at_end(window: &mut Window, version: &StateVersion, at_end: Option<bool>) {
-    let key = version.id();
-    let previous = window.fast_layers.scrolls.list_ends.insert(key, at_end);
-    if window.retained_state.retryable_splice {
-        window
-            .retained_state
-            .splice_layer_undo
-            .push(Box::new(move |layers| match previous {
-                Some(previous) => {
-                    layers.scrolls.list_ends.insert(key, previous);
-                }
-                None => {
-                    layers.scrolls.list_ends.remove(&key);
-                }
-            }));
-    }
+    window
+        .fast_layers
+        .scrolls
+        .list_ends
+        .insert(version.id(), at_end);
 }
 
 /// Opens a recording of offset reads, returning where in the log it starts.
@@ -1017,12 +1093,6 @@ impl OwnerWatch {
     /// How often the view has been notified since any watch of it began.
     pub(crate) fn notifies(&self) -> u64 {
         OWNER_NOTIFIES.with_borrow(|watched| watched.get(&self.0).map_or(0, |n| n.notifies))
-    }
-}
-
-impl Clone for OwnerWatch {
-    fn clone(&self) -> Self {
-        Self::new(self.0)
     }
 }
 

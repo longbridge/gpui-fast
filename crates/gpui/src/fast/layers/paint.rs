@@ -74,13 +74,26 @@ pub(crate) struct Painting {
 /// What a container's prepaint decided, for its paint to carry out.
 pub(crate) enum Prepainted {
     /// The content was prepainted into the layer, and is painted into it.
-    Repaint(Painting),
+    Repaint {
+        painting: Painting,
+        splice_token: u64,
+    },
     /// The content was not prepainted; the layer's tiles are composited.
     #[allow(dead_code, reason = "the input stream reads the viewport")]
     Composite {
         viewport: Bounds<Pixels>,
         scroll_offset: Point<Pixels>,
+        splice_token: u64,
     },
+}
+
+impl Prepainted {
+    pub(crate) fn splice_token(&self) -> u64 {
+        match self {
+            Prepainted::Repaint { splice_token, .. }
+            | Prepainted::Composite { splice_token, .. } => *splice_token,
+        }
+    }
 }
 
 /// What a container decided for its children this frame, from
@@ -193,6 +206,7 @@ fn begin_scrolling_children(
         return bypass;
     }
     let viewport = window.content_mask().bounds;
+    crate::fast::layers::reuse::begin_container_undo(window, id);
     let decision = policy::decide(window, cx, id, bounds, content_size, scroll_offset);
     let mut decision = crate::fast::layers::input::decide(window, id, decision);
     if decision == Decision::Composite
@@ -206,7 +220,9 @@ fn begin_scrolling_children(
     }
     match decision {
         Decision::Bypass => {
-            if let Some(layer) = window.fast_layers.layers.get_mut(id) {
+            if !window.fast_layers.layers.is_empty()
+                && let Some(layer) = window.fast_layers.layers.get_mut(id)
+            {
                 layer.prepainted = None;
             }
             return Children {
@@ -215,21 +231,12 @@ fn begin_scrolling_children(
             };
         }
         Decision::Composite => {
+            let splice_token = window.retained_state.active_splice_token;
             layer_mut(window, id).prepainted = Some(Prepainted::Composite {
                 viewport,
                 scroll_offset,
+                splice_token,
             });
-            if window.retained_state.retryable_splice {
-                let id = id.clone();
-                window
-                    .retained_state
-                    .splice_layer_undo
-                    .push(Box::new(move |layers| {
-                        if let Some(layer) = layers.layers.get_mut(&id) {
-                            layer.prepainted = None;
-                        }
-                    }));
-            }
             crate::fast::layers::reuse::carry_prepaint(window, id, viewport, scroll_offset);
         }
         Decision::Repaint => {
@@ -319,17 +326,11 @@ fn end_repainted_children(window: &mut Window, cx: &mut App) {
         painting.dependencies = cx.finish_recording_dependencies(recording).all;
     }
     let id = painting.id.clone();
-    layer_mut(window, &id).prepainted = Some(Prepainted::Repaint(painting));
-    if window.retained_state.retryable_splice {
-        window
-            .retained_state
-            .splice_layer_undo
-            .push(Box::new(move |layers| {
-                if let Some(layer) = layers.layers.get_mut(&id) {
-                    layer.prepainted = None;
-                }
-            }));
-    }
+    let splice_token = window.retained_state.active_splice_token;
+    layer_mut(window, &id).prepainted = Some(Prepainted::Repaint {
+        painting,
+        splice_token,
+    });
 }
 
 /// Paints a container's children as its prepaint decided: `f` is the
@@ -384,7 +385,7 @@ fn paint_prepainted_children(
         .and_then(|layer| layer.prepainted.take());
     match prepainted {
         None => f(window, cx),
-        Some(Prepainted::Repaint(painting)) => repaint_children(window, cx, painting, f),
+        Some(Prepainted::Repaint { painting, .. }) => repaint_children(window, cx, painting, f),
         Some(Prepainted::Composite { scroll_offset, .. }) => {
             crate::fast::layers::reuse::carry_paint(window, id);
             composite(window, id, scroll_offset);
@@ -1012,14 +1013,12 @@ pub(crate) fn layer_mut<'a>(window: &'a mut Window, id: &GlobalElementId) -> &'a
             },
         );
         if window.retained_state.retryable_splice {
-            let id = id.clone();
-            window
-                .retained_state
-                .splice_layer_undo
-                .push(Box::new(move |layers| {
-                    layers.layers.remove(&id);
-                    layers.next_key = prev_next_key;
-                }));
+            window.retained_state.splice_layer_undo.push(
+                crate::fast::layers::reuse::UndoPrepaint::CreatedLayer {
+                    id: id.clone(),
+                    prev_next_key,
+                },
+            );
         }
     }
     window.fast_layers.layers.get_mut(id).unwrap()
