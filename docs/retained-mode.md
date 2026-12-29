@@ -190,11 +190,16 @@ row, its list and the window above it.
 ## What an application needs to know
 
 Nothing, as long as what a view's render reads lives in entities, globals,
-list or scroll state, or the window's pointer position, modifier keys and caps
-lock, which are tracked too. Anything else it reads — an `Rc<RefCell<..>>`
-shared outside entities, the time — it has to be notified of (`cx.notify()`),
-as a cached view already has to be in upstream GPUI. Otherwise it keeps
-showing what it showed when it was last built.
+list or scroll state, or the window's pointer position, modifier keys, caps
+lock, focus and input modality, which are tracked too. Anything else it reads —
+an `Rc<RefCell<..>>` shared outside entities, the time — it has to be notified
+of (`cx.notify()`), as a cached view already has to be in upstream GPUI.
+Otherwise it keeps showing what it showed when it was last built.
+
+A move of the focus is no such notice. Upstream draws the whole window again
+for it, and for the first key after the pointer, so a focus listener that
+changes something and forgets `cx.notify()` still shows it there. Here only the
+views that asked about the focus or the modality are drawn again.
 
 What still costs a rebuild every frame is a change made every frame. An
 entity notified, or a global written (`cx.global_mut`, `cx.update_global`),
