@@ -60,7 +60,9 @@ nodes and primitives are copied from the last frame. A view depends on:
   in the tree (`contains_focused`, `context_stack`, a key binding looked up for
   display) is asked again on any move. A first key after the pointer, or the
   other way round, draws again the views that asked for the modality and those
-  whose hover it hides or shows.
+  whose hover it hides or shows. A closure that measures an element for
+  the layout engine runs after the view's render, so what it reads is not noted
+  for the view, as with entities and globals.
 
 Nothing is drawn from the last frame while the window is being refreshed
 (`window.refresh()`, and what refreshes it: a resize, a touch after another

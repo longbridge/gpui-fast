@@ -20,7 +20,7 @@ use crate::fast::dependencies::{
     DependencyRecording, RecordedDependencies, RenderDependencies, StateReadSpan,
 };
 use crate::fast::splice::{Prebuilt, Rebuild, Splice, SplicedPrepaint};
-use crate::window::{PaintIndex, PrepaintStateIndex};
+use crate::window::{DrawPhase, PaintIndex, PrepaintStateIndex};
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, ElementId, EntityId, GlobalElementId,
     HitboxId, LayoutId, Pixels, PlatformInputHandler, Size, Style, TextStyle, View, ViewElement,
@@ -1003,7 +1003,6 @@ impl Window {
         id: &GlobalElementId,
         cx: &mut App,
     ) -> RetainedRecording {
-        self.note_hovers_read_in_prepaint();
         self.layout_engine
             .as_mut()
             .unwrap()
@@ -1066,7 +1065,6 @@ impl Window {
         cx: &mut App,
     ) -> Option<usize> {
         let layout_keys = self.finish_recording_claimed_layout_keys(recording.layout_keys);
-        self.note_hovers_read_in_prepaint();
         let mut dependencies = cx.finish_recording_dependencies(recording.dependencies);
         if let Some(layout) = &mut layout_dependencies {
             layout.finish_layout_reads(cx);
@@ -1202,16 +1200,6 @@ impl Window {
         record.own_hovers = own.into();
         record.dependencies = record.dependencies.union(&dependencies.all);
         record.own_dependencies = record.own_dependencies.union(&dependencies.own);
-    }
-
-    /// Notes the subtree being prepainted as asking for the input modality if
-    /// it read a hover, which the modality shows or hides: only the hovers read
-    /// in paint are kept with their answers.
-    fn note_hovers_read_in_prepaint(&mut self) {
-        if !self.retained_state.hover_reads.get_mut().is_empty() {
-            crate::fast::dependencies::read_modality(self);
-            self.take_hover_reads();
-        }
     }
 
     /// Takes the hovers read since the last call into `hover_dependencies`,
@@ -1400,10 +1388,14 @@ pub(crate) fn enclosing_retained_subtrees(window: &Window) -> SmallVec<[GlobalEl
 /// that asked whether it is, a hover style or an element of its own.
 ///
 /// Returns the answer when it is noted, having worked it out to note it,
-/// and `None` when nothing is being drawn to note it for.
+/// and `None` when nothing is being painted to note it for. A hitbox asked
+/// about before paint is one of the last frame, whose answer cannot be asked
+/// for again; see [`crate::fast::layers::hover_freeze::read_hides_hover`].
 #[inline(always)]
 pub(crate) fn note_hover_read(window: &Window, hitbox: HitboxId) -> Option<bool> {
-    if window.retained_state.subtree_stack.is_empty() {
+    if window.retained_state.subtree_stack.is_empty()
+        || window.invalidator.inner.borrow().draw_phase != DrawPhase::Paint
+    {
         return None;
     }
     let hovered = hitbox.hovered_now(window);

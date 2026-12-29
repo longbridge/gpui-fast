@@ -738,13 +738,14 @@ fn pending_keys_are_asked_for_again() {
 }
 
 /// A hover read outside paint, of a hitbox of the last frame, is hidden by
-/// typing like one an element painted.
+/// typing like one an element painted, in whichever view it was read.
 #[test]
 fn a_hover_read_before_paint_is_hidden_by_typing() {
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum At {
         Render,
         Prepaint,
+        Deferred,
     }
     struct Reader {
         at: At,
@@ -761,9 +762,9 @@ fn a_hover_read_before_paint_is_hidden_by_typing() {
                 read(window);
             }
             let hitbox = self.hitbox.clone();
-            crate::canvas(
+            let reader = crate::canvas(
                 move |bounds, window, _| {
-                    if matches!(at, At::Prepaint) {
+                    if !matches!(at, At::Render) {
                         read(window);
                     }
                     let inserted = window.insert_hitbox(bounds, crate::HitboxBehavior::Normal);
@@ -771,25 +772,62 @@ fn a_hover_read_before_paint_is_hidden_by_typing() {
                 },
                 |_, _, _, _| {},
             )
-            .size(px(20.))
+            .size(px(20.));
+            div().size(px(20.)).child(match at {
+                At::Deferred => crate::deferred(reader).into_any_element(),
+                _ => reader.into_any_element(),
+            })
+        }
+    }
+    struct Around {
+        view: AnyView,
+        cached: bool,
+    }
+    impl Render for Around {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let view = self.view.clone();
+            div().size_full().child(if self.cached {
+                view.cached(StyleRefinement::default().size_full())
+                    .into_any_element()
+            } else {
+                view.into_any_element()
+            })
         }
     }
 
-    for at in [At::Render, At::Prepaint] {
-        let mut cx = TestAppContext::single();
-        let hovered = Rc::new(Cell::new(false));
-        let (view, cx) = cx.add_window_view(|_, _| Reader {
-            at,
-            hitbox: Rc::default(),
-            hovered: hovered.clone(),
-        });
-        cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::default());
-        view.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
-        assert!(hovered.get());
-        cx.simulate_keystrokes("a");
-        assert!(!hovered.get());
-        cx.simulate_mouse_move(point(px(6.), px(5.)), None, Modifiers::default());
-        assert!(hovered.get());
+    for at in [At::Render, At::Prepaint, At::Deferred] {
+        // On its own, in a view, and in a cached view.
+        for around in 0..3 {
+            let mut cx = TestAppContext::single();
+            let hovered = Rc::new(Cell::new(false));
+            let reader = cx.new(|_| Reader {
+                at,
+                hitbox: Rc::default(),
+                hovered: hovered.clone(),
+            });
+            let (_, cx) = cx.add_window_view(|_, cx| {
+                let view = AnyView::from(reader.clone());
+                let cached = around == 2;
+                if around == 0 {
+                    return Around { view, cached };
+                }
+                let inner = cx.new(|_| Around {
+                    view,
+                    cached: false,
+                });
+                Around {
+                    view: inner.into(),
+                    cached,
+                }
+            });
+            cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::default());
+            reader.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert!(hovered.get(), "{at:?} {around}");
+            cx.simulate_keystrokes("a");
+            assert!(!hovered.get(), "{at:?} {around}");
+            cx.simulate_mouse_move(point(px(6.), px(5.)), None, Modifiers::default());
+            assert!(hovered.get(), "{at:?} {around}");
+        }
     }
 }

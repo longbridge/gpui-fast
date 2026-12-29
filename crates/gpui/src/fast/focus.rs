@@ -135,6 +135,8 @@ pub(crate) fn moved(window: &mut Window, from: Option<FocusId>, cx: &mut App) {
     for id in handles.into_iter().flatten() {
         add_views_reading(window, id, &mut views);
     }
+    // The focus also moves when the view that held it is released.
+    views.retain(|view| cx.entities.is_alive(*view));
     crate::fast::dependencies::views_changed(&views, cx);
     window
         .invalidator
