@@ -39,10 +39,10 @@ struct Permutation {
     /// For each draw order, how many primitives have it, and then where the
     /// next of them goes.
     counts: Vec<u32>,
-    /// Draw orders packed with indices, when they are too spread out to count.
+    /// Draw orders packed with indices, when they are too spread out to count,
+    /// and sprites' draw orders, textures and tiles packed with indices: one
+    /// integer to a sprite, or two when they do not fit in one.
     keys: Vec<u64>,
-    /// Sprites' draw orders, textures and tiles packed with indices.
-    wide_keys: Vec<u128>,
 }
 
 /// How much wider than the number of primitives their draw orders may spread
@@ -85,7 +85,6 @@ fn sort_by_draw_order<T: Clone>(
         order,
         counts,
         keys,
-        ..
     } = permutation;
     if max as usize > items.len() * MAX_ORDERS_PER_PRIMITIVE {
         keys.clear();
@@ -205,9 +204,10 @@ fn sprite_order(keys: &[u64], range: SpriteRange, counts: &mut Vec<u32>, order: 
 /// among sprites of one tile, as a stable sort does.
 ///
 /// The draw order, texture, tile and index of each sprite are packed into one
-/// integer, so the sort compares integers lying next to each other rather
-/// than reaching into a sprite for its key on every comparison. Sprites
-/// already in that order are left as they are.
+/// integer, or two when they are too large for one, so the sort compares
+/// integers lying next to each other rather than reaching into a sprite for
+/// its key on every comparison. Sprites already in that order are left as they
+/// are.
 #[inline(never)]
 fn sort_sprites<T: Clone>(
     items: &mut Vec<T>,
@@ -220,11 +220,12 @@ fn sort_sprites<T: Clone>(
     }
     let Permutation {
         keys,
-        wide_keys,
         counts,
         order,
     } = permutation;
-    if items.len() <= usize::from(u16::MAX) + 1 {
+    // Draw orders mostly rise as a scene is painted, so the last sprite tells
+    // most scenes whose narrow keys would be packed for nothing.
+    if items.len() <= usize::from(u16::MAX) + 1 && key(&items[items.len() - 1]).0 < 1 << 8 {
         let range = pack_sprite_keys(items, keys, &key);
         if keys.len() == items.len() {
             if !keys.is_sorted() {
@@ -243,19 +244,46 @@ fn sort_sprites<T: Clone>(
             return;
         }
     }
-    wide_keys.clear();
-    wide_keys.extend(items.iter().enumerate().map(|(index, item)| {
-        let (draw_order, texture, tile) = key(item);
-        (u128::from(draw_order) << 96)
-            | (u128::from(texture) << 64)
-            | (u128::from(tile) << 32)
-            | index as u128
-    }));
-    if wide_keys.is_sorted() {
+    let wide_keys = pack_wide_sprite_keys(items, keys, &key);
+    if wide_keys.is_sorted_by(|a, b| wide_sprite_key(a) <= wide_sprite_key(b)) {
         return;
     }
-    wide_keys.sort_unstable();
-    gather(items, wide_keys.iter().map(|&key| key as u32), gathered);
+    wide_keys.sort_unstable_by_key(wide_sprite_key);
+    gather(items, wide_keys.iter().map(|key| key[0] as u32), gathered);
+}
+
+/// Packs the keys of sprites that do not fit in one integer each into two, the
+/// lower half first, in the storage of the narrow keys: a scene that turns out
+/// to need these has already made room for those.
+fn pack_wide_sprite_keys<'a, T>(
+    items: &[T],
+    keys: &'a mut Vec<u64>,
+    key: &impl Fn(&T) -> (DrawOrder, u32, u32),
+) -> &'a mut [[u64; 2]] {
+    let len = items.len() * 2;
+    if keys.capacity() < len {
+        // Freed before it is replaced, as nothing in it is worth moving. Grown
+        // by half, not doubled: narrow keys double what they find here, and
+        // must not end up with more than two separate buffers would take.
+        let capacity = len.max(keys.capacity() + keys.capacity() / 2);
+        *keys = Vec::new();
+        keys.reserve_exact(capacity);
+    }
+    keys.resize(len, 0);
+    let (wide_keys, _) = keys.as_chunks_mut();
+    for (index, (item, wide_key)) in items.iter().zip(wide_keys.iter_mut()).enumerate() {
+        let (draw_order, texture, tile) = key(item);
+        *wide_key = [
+            (u64::from(tile) << 32) | index as u64,
+            (u64::from(draw_order) << 32) | u64::from(texture),
+        ];
+    }
+    wide_keys
+}
+
+#[inline]
+fn wide_sprite_key(&[low, high]: &[u64; 2]) -> u128 {
+    (u128::from(high) << 64) | u128::from(low)
 }
 
 /// Puts the item at `order[i]` at place `i`.
@@ -631,6 +659,54 @@ mod tests {
         assert!(super::pack_sprite_keys(&keys, &mut Vec::new(), &key).is_none());
         keys[0] = 8192 << 16;
         assert!(super::pack_sprite_keys(&keys, &mut Vec::new(), &key).is_none());
+    }
+
+    #[test]
+    fn sprites_over_more_than_255_others_take_no_second_key_storage() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let key = |item: &Item| (item.order, item.texture, item.tile);
+        for orders in [256, 257, 400, 100_000] {
+            let mut permutation = Permutation::default();
+            let mut gathered = Vec::new();
+            for _ in 0..3 {
+                let mut case = items(&mut rng, 5000, orders);
+                // A low order last, so that narrow keys are tried first.
+                case[4998].order = orders - 1;
+                case[4999].order = 0;
+                let mut expected = case.clone();
+                expected.sort_by_key(key);
+                sort_sprites(&mut case, &mut permutation, &mut gathered, key);
+                assert_eq!(case, expected);
+                // Every buffer there is, so that a new one is counted too.
+                let Permutation {
+                    order,
+                    counts,
+                    keys,
+                } = &permutation;
+                let integers = if orders <= 256 { 1 } else { 2 };
+                assert_eq!(keys.capacity(), 5000 * integers, "{orders} orders");
+                assert_eq!((order.capacity(), counts.capacity()), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn sprites_going_back_to_narrow_keys_take_no_more_than_two_buffers_would() {
+        let mut rng = StdRng::seed_from_u64(13);
+        let key = |item: &Item| (item.order, item.texture, item.tile);
+        let mut permutation = Permutation::default();
+        // What a buffer for each kind of key would hold, in `u64`s.
+        let (mut narrow, mut wide) = (Vec::<u64>::new(), Vec::<u128>::new());
+        for (len, orders) in [(10_000, 9), (5_001, 400), (20_001, 9), (15_001, 400)] {
+            let mut case = items(&mut rng, len, orders);
+            case[0].order = orders - 1;
+            sort_sprites(&mut case, &mut permutation, &mut Vec::new(), key);
+            narrow.reserve(len);
+            if orders > 256 {
+                wide.reserve(len);
+            }
+            assert!(permutation.keys.capacity() <= narrow.capacity() + wide.capacity() * 2);
+        }
     }
 
     #[test]
