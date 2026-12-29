@@ -963,41 +963,49 @@ impl Window {
 
         let record_start = self.next_frame.retained.records.len();
         let reused_any = self.next_frame.retained.reused_any;
-        let views_reused = self
-            .layout_engine
-            .as_ref()
-            .unwrap()
-            .retention
-            .stats
-            .views_reused;
+        let stats = &self.layout_engine.as_ref().unwrap().retention.stats;
+        let views_reused = stats.views_reused;
+        let layers_demoted = stats.layers_demoted;
         let focus = self.next_frame.focus;
         let bands = self.next_frame.scene.fast_popups.hitboxes.clone();
         let keys = self.record_claimed_layout_keys();
         // Cached gaps first execute view code during prepaint. If it
         // invalidates a copied offset, retry via the ordinary ancestor walk.
         let layer_start = self.retained_state.splice_layer_undo.len();
+        let row_prepaint_start = self.retained_state.splice_row_prepaints.len();
+        let anchored_len = self.fast_layers.scrolls.anchored.len();
         let layout_reads = splice.reads.take();
         let prepaint_start = cx.state_read_position();
+        self.retained_state.splice_token += 1;
+        let splice_token = self.retained_state.splice_token;
+        let prev_splice_token =
+            mem::replace(&mut self.retained_state.active_splice_token, splice_token);
         let retryable = mem::replace(&mut self.retained_state.retryable_splice, true);
         let result = self.transact(|window| window.try_splice_prepaint(id, splice, cx));
         self.retained_state.retryable_splice = retryable;
+        self.retained_state.active_splice_token = prev_splice_token;
         let keys = self.finish_recording_claimed_layout_keys(keys);
         match result {
             Ok(prepaint) => {
                 if !retryable {
-                    self.retained_state.splice_layer_undo.clear();
+                    if !self.retained_state.splice_layer_undo.is_empty() {
+                        self.retained_state.splice_layer_undo.clear();
+                    }
+                    if !self.retained_state.splice_row_prepaints.is_empty() {
+                        self.retained_state.splice_row_prepaints.clear();
+                    }
                 }
                 Some(prepaint)
             }
             Err(gaps) => {
                 cx.discard_state_reads(layout_reads);
                 cx.discard_state_reads(cx.state_reads_since(prepaint_start));
-                let carries = self.retained_state.splice_layer_undo.drain(layer_start..);
-                for (id, restore) in carries.rev() {
-                    if let Some(layer) = self.fast_layers.layers.get_mut(&id) {
-                        restore(layer);
-                    }
-                }
+                self.rollback_splice_layers(
+                    layer_start,
+                    row_prepaint_start,
+                    splice_token,
+                    anchored_len,
+                );
                 let retained = &mut self.next_frame.retained;
                 retained.records.truncate(record_start);
                 // `RetainedSubtrees::push` only inserts the first index for an id and
@@ -1022,12 +1030,46 @@ impl Window {
                 let engine = self.layout_engine.as_mut().unwrap();
                 engine.release_kept(&keys);
                 engine.retention.stats.views_reused = views_reused;
+                engine.retention.stats.layers_demoted = layers_demoted;
                 // Layout gaps that have yet to prepaint can still be taken
                 // over by the ordinary layout walk.
                 self.stash_unpainted_layout_gaps(gaps);
                 None
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rollback_splice_layers(
+        &mut self,
+        layer_start: usize,
+        row_prepaint_start: usize,
+        splice_token: u64,
+        anchored_len: usize,
+    ) {
+        let carries = self.retained_state.splice_layer_undo.drain(layer_start..);
+        let row_prepaints = &self.retained_state.splice_row_prepaints;
+        for restore in carries.rev() {
+            restore.restore(&mut self.fast_layers, row_prepaints);
+        }
+        self.retained_state
+            .splice_row_prepaints
+            .truncate(row_prepaint_start);
+        for layer in self.fast_layers.layers.values_mut() {
+            if layer
+                .prepainted
+                .as_ref()
+                .is_some_and(|prepainted| prepainted.splice_token() >= splice_token)
+            {
+                layer.prepainted = None;
+            }
+            layer.rows.clear_splice_frame(splice_token);
+        }
+        self.fast_layers
+            .scrolls
+            .restore_splice(anchored_len, splice_token);
+        debug_assert!(self.fast_layers.painting.is_none());
     }
 
     fn try_splice_prepaint(

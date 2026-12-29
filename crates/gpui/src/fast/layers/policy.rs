@@ -16,14 +16,28 @@
 //! when the window is resized or rescaled, and when they have not been
 //! composited for long.
 
+use std::{ops::Range, rc::Rc};
+
 use crate::fast::layers::invalidate::OwnerWatch;
 use crate::fast::layers::record::LayerRecord;
+use crate::fast::layers::reuse::{
+    ContainerRareUndo, UndoPrepaint, attach_container_rare_undo, ensure_rare_undo,
+    snapshot_container_undo,
+};
 use crate::fast::layers::work::WorkBudget;
 use crate::fast::layers::{Layer, WindowLayers, input, invalidate, lists, scene::LayerKey};
 use crate::{
     App, Bounds, ContentMask, EntityId, FocusId, GlobalElementId, Pixels, Point, Size, TextStyle,
     Window,
 };
+
+/// Which kind of scroll container is asking [`decide`], along with the
+/// per-container state updated under the same `layers` lookup.
+pub(crate) enum ContainerKind<'a> {
+    Div,
+    UniformList { visible: &'a Range<usize> },
+    List { item_count: usize },
+}
 
 /// What a scroll container does with its content this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,28 +143,132 @@ pub(crate) struct LayerPolicy {
     last_content_change: u64,
 }
 
+/// Copyable scalar fields of [`LayerPolicy`] snapshotted before a speculative
+/// splice prepaint mutates them, avoiding clones of `WorkBudget`,
+/// `LayerContext` (`TextStyle`), and `OwnerWatch`.
+#[derive(Clone, Copy)]
+pub(crate) struct PolicyScalars {
+    scrolled_streak: u8,
+    change_history: u16,
+    stable_since: u64,
+    demoted_until: Option<u64>,
+    retry_at: Option<u64>,
+    retry_doublings: u8,
+    retry_focus: Option<FocusId>,
+    last_scrolled_frame: Option<u64>,
+    last_seen_frame: u64,
+    last_offset: Option<Point<Pixels>>,
+    last_decision: Option<Decision>,
+    owner_notifies_at: u64,
+    content_anchored: bool,
+    surfaces_placed: u64,
+    surfaces_without_layer: bool,
+    cooldown_doublings: u8,
+    cooldown_frames: u64,
+    last_content_change: u64,
+}
+
 impl LayerPolicy {
+    pub(crate) fn snapshot_scalars(&self) -> PolicyScalars {
+        PolicyScalars {
+            scrolled_streak: self.scrolled_streak,
+            change_history: self.change_history,
+            stable_since: self.stable_since,
+            demoted_until: self.demoted_until,
+            retry_at: self.retry_at,
+            retry_doublings: self.retry_doublings,
+            retry_focus: self.retry_focus,
+            last_scrolled_frame: self.last_scrolled_frame,
+            last_seen_frame: self.last_seen_frame,
+            last_offset: self.last_offset,
+            last_decision: self.last_decision,
+            owner_notifies_at: self.owner_notifies_at,
+            content_anchored: self.content_anchored,
+            surfaces_placed: self.surfaces_placed,
+            surfaces_without_layer: self.surfaces_without_layer,
+            cooldown_doublings: self.cooldown_doublings,
+            cooldown_frames: self.cooldown_frames,
+            last_content_change: self.last_content_change,
+        }
+    }
+
+    pub(crate) fn restore_scalars(&mut self, saved: PolicyScalars) {
+        self.scrolled_streak = saved.scrolled_streak;
+        self.change_history = saved.change_history;
+        self.stable_since = saved.stable_since;
+        self.demoted_until = saved.demoted_until;
+        self.retry_at = saved.retry_at;
+        self.retry_doublings = saved.retry_doublings;
+        self.retry_focus = saved.retry_focus;
+        self.last_scrolled_frame = saved.last_scrolled_frame;
+        self.last_seen_frame = saved.last_seen_frame;
+        self.last_offset = saved.last_offset;
+        self.last_decision = saved.last_decision;
+        self.owner_notifies_at = saved.owner_notifies_at;
+        self.content_anchored = saved.content_anchored;
+        self.surfaces_placed = saved.surfaces_placed;
+        self.surfaces_without_layer = saved.surfaces_without_layer;
+        self.cooldown_doublings = saved.cooldown_doublings;
+        self.cooldown_frames = saved.cooldown_frames;
+        self.last_content_change = saved.last_content_change;
+    }
+
+    pub(crate) fn restore_rare(
+        &mut self,
+        owner: Option<Option<OwnerWatch>>,
+        work: Option<WorkBudget>,
+        painted_in: Option<Option<LayerContext>>,
+    ) {
+        if let Some(owner) = owner {
+            self.owner = owner;
+        }
+        if let Some(work) = work {
+            self.work = work;
+        }
+        if let Some(painted_in) = painted_in {
+            self.painted_in = painted_in;
+        }
+    }
+
     /// How often `owner` was notified since the container was last looked
     /// at, if it held the container then.
     pub(crate) fn owner_notifies_since(&self, owner: EntityId) -> Option<u64> {
         let watch = self.owner.as_ref().filter(|watch| watch.view() == owner)?;
         Some(watch.notifies().saturating_sub(self.owner_notifies_at))
     }
+
+    pub(crate) fn last_seen_frame(&self) -> u64 {
+        self.last_seen_frame
+    }
 }
 
 /// What a container's content is painted with besides what it reads: where
 /// the container is and what it inherits. A layer painted in one context is
 /// not composited in another.
-#[derive(Clone, PartialEq)]
-struct LayerContext {
+#[derive(Clone)]
+pub(crate) struct LayerContext {
     composition_surface: Option<crate::fast::composition::CompositionSurfaceId>,
     bounds: Bounds<Pixels>,
     content_size: Size<Pixels>,
     content_mask: ContentMask<Pixels>,
-    text_style: TextStyle,
+    text_style: Rc<TextStyle>,
     opacity: f32,
     rem_size: Pixels,
     scale_factor: f32,
+}
+
+impl PartialEq for LayerContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.composition_surface == other.composition_surface
+            && self.bounds == other.bounds
+            && self.content_size == other.content_size
+            && self.content_mask == other.content_mask
+            && self.opacity == other.opacity
+            && self.rem_size == other.rem_size
+            && self.scale_factor == other.scale_factor
+            && (Rc::ptr_eq(&self.text_style, &other.text_style)
+                || *self.text_style == *other.text_style)
+    }
 }
 
 impl LayerContext {
@@ -160,7 +278,7 @@ impl LayerContext {
             bounds,
             content_size,
             content_mask: window.content_mask(),
-            text_style: window.text_style(),
+            text_style: crate::fast::text_style::text_style(window),
             opacity: window.element_opacity,
             rem_size: window.rem_size(),
             scale_factor: window.scale_factor(),
@@ -168,9 +286,71 @@ impl LayerContext {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn create_layer(window: &mut Window, id: &GlobalElementId, frame: u64) {
+    let prev_next_key = window.fast_layers.next_key;
+    let key = LayerKey(prev_next_key);
+    window.fast_layers.next_key = (prev_next_key + 1) % LAYER_KEY_LIMIT;
+    window
+        .fast_layers
+        .layers
+        .insert(id.clone(), new_layer(key, frame));
+    if window.retained_state.retryable_splice {
+        window
+            .retained_state
+            .splice_layer_undo
+            .push(UndoPrepaint::CreatedLayer { key, prev_next_key });
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn apply_forced_decision(
+    window: &mut Window,
+    id: &GlobalElementId,
+    decision: Decision,
+    kind: ContainerKind<'_>,
+) -> Decision {
+    let frame = window.fast_layers.frame;
+    let save_undo = window.retained_state.retryable_splice;
+    let Some(layer) = window.fast_layers.layers.get_mut(id) else {
+        return decision;
+    };
+    let layer_key = layer.key;
+    if save_undo {
+        snapshot_container_undo(&mut window.retained_state.splice_layer_undo, layer);
+    }
+    if let ContainerKind::List { item_count } = kind {
+        let items_changed = layer.rows.item_count() != Some(item_count);
+        layer.rows.set_item_count(item_count, items_changed);
+    }
+    let owner = window.retained_state.subtree_stack.last();
+    let (decision, prev_input_owner) =
+        input::decide_layer(layer, frame, owner, decision, save_undo);
+    if decision == Decision::Bypass
+        && let ContainerKind::UniformList { visible } = kind
+    {
+        layer.rows.set_visible(frame, visible.clone());
+    }
+    if let Some(prev_input_owner) = prev_input_owner {
+        let mut rare = None;
+        ensure_rare_undo(&mut rare).input_owner = Some(prev_input_owner);
+        if let Some(rare) = rare {
+            attach_container_rare_undo(
+                &mut window.retained_state.splice_layer_undo,
+                layer_key,
+                rare,
+            );
+        }
+    }
+    decision
+}
+
 /// Decides what the scroll container `id`, prepainted at `bounds` with
 /// children spanning `content_size` and scrolled by `scroll_offset`, does
-/// with its children this frame, and keeps its standing up to date.
+/// with its children this frame, keeps its standing and input state up to
+/// date, and records rollback state under the same map lookup when a
+/// speculative splice is active.
 ///
 /// Called where the container prepaints its children, before it does.
 ///
@@ -184,10 +364,11 @@ pub(crate) fn decide(
     bounds: Bounds<Pixels>,
     content_size: Size<Pixels>,
     scroll_offset: Point<Pixels>,
+    kind: ContainerKind<'_>,
 ) -> Decision {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(decision) = window.fast_layers.forced_decision {
-        return decision;
+        return apply_forced_decision(window, id, decision, kind);
     }
     window.fast_layers.scrolls.take_offsets_set();
     drop_layers_on_resize(window);
@@ -197,19 +378,26 @@ pub(crate) fn decide(
     }
     let frame = window.fast_layers.frame;
     let noted = invalidate::scrolled(window, id);
-    if !window.fast_layers.layers.contains_key(id) {
-        if !noted {
-            return Decision::Bypass;
+    let (created, layer) = match window.fast_layers.layers.get(id) {
+        Some(layer) => (false, layer),
+        None => {
+            if !noted {
+                return Decision::Bypass;
+            }
+            create_layer(window, id, frame);
+            (true, &window.fast_layers.layers[id])
         }
-        let key = LayerKey(window.fast_layers.next_key);
-        window.fast_layers.next_key = (window.fast_layers.next_key + 1) % LAYER_KEY_LIMIT;
-        window
-            .fast_layers
-            .layers
-            .insert(id.clone(), new_layer(key, frame));
-    }
-    let context = LayerContext::current(window, bounds, content_size);
-    let layer = &window.fast_layers.layers[id];
+    };
+    let items_changed = match kind {
+        ContainerKind::List { item_count } if !created => {
+            layer.rows.item_count() != Some(item_count)
+        }
+        _ => layer.rows.items_changed,
+    };
+    let context = layer
+        .record
+        .is_some()
+        .then(|| LayerContext::current(window, bounds, content_size));
     let policy = &layer.policy;
     // A wheel moves the offset of every `div` under the pointer, and one that
     // cannot scroll that far puts it back when it is prepainted: it only
@@ -293,7 +481,7 @@ pub(crate) fn decide(
             Decision::Bypass
         }
         Some(record)
-            if policy.painted_in.as_ref() == Some(&context)
+            if policy.painted_in.as_ref() == context.as_ref()
                 && invalidate::scroll_only(window, cx, id, record) =>
         {
             // Only scrolled; painted again if the scroll exposes what was
@@ -306,9 +494,9 @@ pub(crate) fn decide(
             }
         }
         Some(record)
-            if policy.painted_in.as_ref() == Some(&context)
+            if policy.painted_in.as_ref() == context.as_ref()
                 && layer.rows.repaints_shown_rows
-                && !layer.rows.items_changed
+                && !items_changed
                 && invalidate::owner_rerendered_only(window, cx, id, record) =>
         {
             // Only the view holding a `list` renders again: the rows it shows
@@ -318,7 +506,7 @@ pub(crate) fn decide(
             Decision::Composite
         }
         Some(record)
-            if policy.painted_in.as_ref() == Some(&context)
+            if policy.painted_in.as_ref() == context.as_ref()
                 && layer.rows.rows_are_views()
                 && invalidate::rows_handed_anew(window, cx, id, record) =>
         {
@@ -362,13 +550,33 @@ pub(crate) fn decide(
     let decision = if demote { Decision::Bypass } else { decision };
 
     let starting_cache = decision == Decision::Repaint && layer.record.is_none();
+    let context = if decision == Decision::Repaint {
+        context.or_else(|| Some(LayerContext::current(window, bounds, content_size)))
+    } else {
+        None
+    };
     let owner = invalidate::owner_view(window);
     let surfaces_placed = crate::fast::composition::surfaces_placed(window);
+    let save_undo = !created && window.retained_state.retryable_splice;
+
     let layer = window.fast_layers.layers.get_mut(id).unwrap();
-    layer.rows.rerendered = rerendered && decision == Decision::Composite;
+    let layer_key = layer.key;
+    if save_undo {
+        snapshot_container_undo(&mut window.retained_state.splice_layer_undo, layer);
+    }
+    if !created && let ContainerKind::List { item_count } = kind {
+        layer.rows.set_item_count(item_count, items_changed);
+    }
+    let mut rare: Option<Box<ContainerRareUndo>> = None;
+    if !demote {
+        layer.rows.rerendered = rerendered && decision == Decision::Composite;
+    }
     let policy = &mut layer.policy;
     if policy.owner.as_ref().map(OwnerWatch::view) != owner {
-        policy.owner = owner.map(OwnerWatch::new);
+        let old = std::mem::replace(&mut policy.owner, owner.map(OwnerWatch::new));
+        if save_undo {
+            ensure_rare_undo(&mut rare).policy_owner = Some(old);
+        }
     }
     policy.owner_notifies_at = policy.owner.as_ref().map_or(0, OwnerWatch::notifies);
     policy.scrolled_streak = streak;
@@ -386,9 +594,6 @@ pub(crate) fn decide(
         policy.retry_doublings = 0;
         policy.retry_focus = None;
     }
-    if starting_cache {
-        policy.work = WorkBudget::default();
-    }
     if frame.saturating_sub(policy.last_content_change)
         >= REPROMOTE_AFTER_STABLE_FRAMES << MAX_COOLDOWN_DOUBLINGS
     {
@@ -397,11 +602,18 @@ pub(crate) fn decide(
     if changed || changed_while_demoted {
         policy.last_content_change = frame;
     }
+    if starting_cache {
+        let old = std::mem::take(&mut policy.work);
+        if save_undo {
+            ensure_rare_undo(&mut rare).policy_work.get_or_insert(old);
+        }
+    }
     if demote {
-        layer.record = None;
-        layer.rows = lists::LayerRows::default();
-        policy.work = WorkBudget::default();
-        policy.painted_in = None;
+        let old_record = layer.record.take();
+        let old_rows = std::mem::take(&mut layer.rows);
+        let old_work = std::mem::take(&mut layer.policy.work);
+        let old_painted_in = layer.policy.painted_in.take();
+        let policy = &mut layer.policy;
         policy.change_history = 0;
         policy.scrolled_streak = 0;
         policy.stable_since = frame;
@@ -411,33 +623,72 @@ pub(crate) fn decide(
         if let Some(engine) = window.layout_engine.as_mut() {
             engine.retention.stats.layers_demoted += 1;
         }
-        return decision;
-    }
-    if changed_while_demoted {
-        policy.stable_since = frame;
-    }
-    if ineligible || owner_animating || jumped {
-        layer.record = None;
-        policy.painted_in = None;
-        if ineligible {
-            policy.retry_at =
-                Some(frame + (RETRY_AFTER_INELIGIBLE_FRAMES << policy.retry_doublings));
-            policy.retry_doublings = (policy.retry_doublings + 1).min(MAX_COOLDOWN_DOUBLINGS);
-            policy.retry_focus = if handles_input { focus } else { None };
+        if save_undo {
+            let rare = ensure_rare_undo(&mut rare);
+            rare.record = Some(old_record);
+            rare.rows = Some(old_rows);
+            rare.policy_work.get_or_insert(old_work);
+            rare.policy_painted_in = Some(old_painted_in);
         }
-        return decision;
+    } else {
+        if changed_while_demoted {
+            layer.policy.stable_since = frame;
+        }
+        if ineligible || owner_animating || jumped {
+            let old_record = layer.record.take();
+            let old_painted_in = layer.policy.painted_in.take();
+            if ineligible {
+                let policy = &mut layer.policy;
+                policy.retry_at =
+                    Some(frame + (RETRY_AFTER_INELIGIBLE_FRAMES << policy.retry_doublings));
+                policy.retry_doublings = (policy.retry_doublings + 1).min(MAX_COOLDOWN_DOUBLINGS);
+                policy.retry_focus = if handles_input { focus } else { None };
+            }
+            if save_undo {
+                let rare = ensure_rare_undo(&mut rare);
+                rare.record = Some(old_record);
+                rare.policy_painted_in = Some(old_painted_in);
+            }
+        } else {
+            match decision {
+                Decision::Repaint => {
+                    layer.last_composited_frame = frame;
+                    if let Some(context) = context
+                        && layer.policy.painted_in.as_ref() != Some(&context)
+                    {
+                        let old = layer.policy.painted_in.replace(context);
+                        if save_undo {
+                            ensure_rare_undo(&mut rare).policy_painted_in = Some(old);
+                        }
+                    }
+                }
+                Decision::Composite => {
+                    layer.last_composited_frame = frame;
+                    layer.policy.retry_doublings = 0;
+                    layer.policy.retry_focus = None;
+                }
+                Decision::Bypass => {}
+            }
+        }
     }
-    match decision {
-        Decision::Repaint => {
-            policy.painted_in = Some(context);
-            layer.last_composited_frame = frame;
-        }
-        Decision::Composite => {
-            layer.last_composited_frame = frame;
-            policy.retry_doublings = 0;
-            policy.retry_focus = None;
-        }
-        Decision::Bypass => {}
+
+    let input_owner = window.retained_state.subtree_stack.last();
+    let (decision, prev_input_owner) =
+        input::decide_layer(layer, frame, input_owner, decision, save_undo);
+    if let Some(prev_input_owner) = prev_input_owner {
+        ensure_rare_undo(&mut rare).input_owner = Some(prev_input_owner);
+    }
+    if decision == Decision::Bypass
+        && let ContainerKind::UniformList { visible } = kind
+    {
+        layer.rows.set_visible(frame, visible.clone());
+    }
+    if let Some(rare) = rare {
+        attach_container_rare_undo(
+            &mut window.retained_state.splice_layer_undo,
+            layer_key,
+            rare,
+        );
     }
     decision
 }
