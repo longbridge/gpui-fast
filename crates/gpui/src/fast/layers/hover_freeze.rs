@@ -334,6 +334,16 @@ pub(crate) fn hides_hover(window: &Window) -> bool {
         || (!window.invalidator.not_drawing() && frozen(window))
 }
 
+/// [`hides_hover`], for whoever asks outside the paint of a retained subtree.
+/// A hover asked about in paint is noted with its answer; one asked about by a
+/// view as it renders is not, so the view is noted as asking for the modality.
+pub(crate) fn read_hides_hover(window: &Window) -> bool {
+    if window.invalidator.not_drawing() {
+        return crate::fast::input_modality::is_keyboard(window);
+    }
+    window.last_input_was_keyboard() || frozen(window)
+}
+
 /// Whether a frame being drawn leaves hover listeners as they were, for any
 /// input modality.
 pub(crate) fn holds_listeners(window: &Window) -> bool {

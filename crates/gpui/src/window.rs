@@ -815,7 +815,7 @@ impl HitboxId {
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if crate::fast::layers::hover_freeze::hides_hover(window) {
+        if crate::fast::layers::hover_freeze::read_hides_hover(window) {
             return false;
         }
         self.hit_test(window)
@@ -1242,6 +1242,7 @@ impl Frame {
             .unwrap_or_default()
     }
 
+    #[inline(never)] // its loop over every element state spills registers inside `draw`
     pub(crate) fn finish(&mut self, prev_frame: &mut Self) {
         for element_state_key in &self.accessed_element_states {
             if let Some((element_state_key, element_state)) =
@@ -4206,6 +4207,7 @@ impl Window {
         focus_handle: &FocusHandle,
         cx: &App,
     ) -> bool {
+        crate::fast::dependencies::read_dispatch_tree(self);
         self.rendered_frame
             .dispatch_tree
             .focusable_node_id(focus_handle.id)
@@ -7597,6 +7599,7 @@ impl Window {
     /// Returns pending input that can still complete a multi-stroke key binding. Input left over
     /// from a previous focus can never complete one.
     pub fn pending_input(&self) -> Option<PendingInputStatus<'_>> {
+        crate::fast::dependencies::read_focus(self);
         self.pending_input
             .as_ref()
             .filter(|pending_input| pending_input.focus == self.focus)
@@ -8027,6 +8030,7 @@ impl Window {
     /// Returns key bindings that invoke an action on the currently focused element. Bindings are
     /// returned in the order they were added. For display, the last binding should take precedence.
     pub fn bindings_for_action(&self, action: &dyn Action) -> Vec<KeyBinding> {
+        crate::fast::dependencies::read_dispatch_tree(self);
         self.rendered_frame
             .dispatch_tree
             .bindings_for_action(action, &self.rendered_frame.dispatch_tree.context_stack)
@@ -8035,6 +8039,7 @@ impl Window {
     /// Returns the highest precedence key binding that invokes an action on the currently focused
     /// element. This is more efficient than getting the last result of `bindings_for_action`.
     pub fn highest_precedence_binding_for_action(&self, action: &dyn Action) -> Option<KeyBinding> {
+        crate::fast::dependencies::read_dispatch_tree(self);
         self.rendered_frame
             .dispatch_tree
             .highest_precedence_binding_for_action(

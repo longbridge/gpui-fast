@@ -239,6 +239,15 @@ pub(crate) fn read_dispatch_tree(window: &crate::Window) {
     read_modality(window);
 }
 
+/// Marks what each of `views` shows as changed, as notifying it does. A view
+/// drawn in several places is one entry of the dispatch tree, and the views
+/// around the others only learn from this that they hold it.
+pub(crate) fn views_changed(views: &[EntityId], cx: &mut App) {
+    for view in views {
+        cx.entities.access_log.stamp_changed(*view);
+    }
+}
+
 /// The pointer and modifier keys before a window handled an input event, to
 /// tell afterwards which of them the event changed.
 pub(crate) struct AmbientInput {

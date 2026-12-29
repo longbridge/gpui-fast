@@ -37,7 +37,8 @@ pub(crate) struct FocusReads {
     views: RefCell<SecondaryMap<FocusId, SmallVec<[EntityId; 2]>>>,
     /// How many views `views` holds over all handles.
     noted: Cell<usize>,
-    sweep_at: usize,
+    /// How many of them to [`sweep`] at, or 0 to sweep before the next frame.
+    sweep_at: Cell<usize>,
     /// Whether the focus moved in the middle of a frame, which then holds
     /// elements drawn for either focus. The next move refreshes the window.
     moved_mid_frame: bool,
@@ -58,7 +59,13 @@ impl FocusReads {
         let mut views = self.views.borrow_mut();
         match views.get_mut(id) {
             Some(views) if views.contains(&view) || views.len() == MOST_VIEWS => return,
-            Some(views) => views.push(view),
+            Some(views) => {
+                views.push(view);
+                // Views no longer drawn must not add up to `MOST_VIEWS`.
+                if views.len() > MOST_VIEWS / 2 {
+                    self.sweep_at.set(0);
+                }
+            }
             None => {
                 views.insert(id, SmallVec::from_slice(&[view]));
             }
@@ -113,15 +120,25 @@ pub(crate) fn moved(window: &mut Window, from: Option<FocusId>, cx: &mut App) {
     if refresh_if_untold(window) || shared {
         return;
     }
+    let mut views = SmallVec::new();
     for id in handles.into_iter().flatten() {
-        mark_views_reading(window, id);
+        add_views_reading(window, id, &mut views);
     }
+    crate::fast::dependencies::views_changed(&views, cx);
+    window
+        .invalidator
+        .inner
+        .borrow_mut()
+        .dirty_views
+        .extend(views);
     draw_again(window);
 }
 
 /// Notes that focus-lost listeners moved the focus away from `from`, which the
 /// frame was drawn for. `Window::draw` does not draw again for that, so that a
 /// listener focusing something not drawn does not repeat forever.
+#[cold]
+#[inline(never)]
 pub(crate) fn moved_when_lost(window: &mut Window, from: Option<FocusId>) {
     if window.focus != from {
         window.retained_state.focus_reads.moved_mid_frame = true;
@@ -150,18 +167,17 @@ pub(crate) fn draw_again(window: &Window) {
     );
 }
 
-/// Marks as notified the views that asked whether `id` is focused, and those
-/// holding an element that tracks it.
-fn mark_views_reading(window: &Window, id: FocusId) {
-    let dirty = &mut window.invalidator.inner.borrow_mut().dirty_views;
-    if let Some(views) = window.retained_state.focus_reads.views.borrow().get(id) {
-        dirty.extend(views.iter().copied());
+/// Adds to `views` those that asked whether `id` is focused, and those holding
+/// an element that tracks it.
+fn add_views_reading(window: &Window, id: FocusId, views: &mut SmallVec<[EntityId; 8]>) {
+    if let Some(asked) = window.retained_state.focus_reads.views.borrow().get(id) {
+        views.extend_from_slice(asked);
     }
     let tree = &window.rendered_frame.dispatch_tree;
     for node in tree.nodes.iter().filter(|node| node.focus_id == Some(id)) {
         let view = std::iter::successors(Some(node), |node| Some(tree.node(node.parent?)))
             .find_map(|node| node.view_id);
-        dirty.extend(view);
+        views.extend(view);
     }
 }
 
@@ -170,7 +186,7 @@ fn mark_views_reading(window: &Window, id: FocusId) {
 #[inline(always)]
 pub(crate) fn sweep(window: &mut Window, cx: &App) {
     let reads = &window.retained_state.focus_reads;
-    if reads.noted.get() >= reads.sweep_at.max(SWEEP_AT_LEAST) {
+    if reads.noted.get() > reads.sweep_at.get() {
         sweep_noted(window, cx);
     }
 }
@@ -190,7 +206,7 @@ fn sweep_noted(window: &mut Window, cx: &App) {
     });
     let noted = views.values().map(|views| views.len()).sum();
     reads.noted.set(noted);
-    reads.sweep_at = noted * 2;
+    reads.sweep_at.set((noted * 2).max(SWEEP_AT_LEAST));
 }
 
 /// How many views are noted, over all handles.

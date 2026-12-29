@@ -1003,6 +1003,7 @@ impl Window {
         id: &GlobalElementId,
         cx: &mut App,
     ) -> RetainedRecording {
+        self.note_hovers_read_in_prepaint();
         self.layout_engine
             .as_mut()
             .unwrap()
@@ -1065,6 +1066,7 @@ impl Window {
         cx: &mut App,
     ) -> Option<usize> {
         let layout_keys = self.finish_recording_claimed_layout_keys(recording.layout_keys);
+        self.note_hovers_read_in_prepaint();
         let mut dependencies = cx.finish_recording_dependencies(recording.dependencies);
         if let Some(layout) = &mut layout_dependencies {
             layout.finish_layout_reads(cx);
@@ -1202,6 +1204,16 @@ impl Window {
         record.own_dependencies = record.own_dependencies.union(&dependencies.own);
     }
 
+    /// Notes the subtree being prepainted as asking for the input modality if
+    /// it read a hover, which the modality shows or hides: only the hovers read
+    /// in paint are kept with their answers.
+    fn note_hovers_read_in_prepaint(&mut self) {
+        if !self.retained_state.hover_reads.get_mut().is_empty() {
+            crate::fast::dependencies::read_modality(self);
+            self.take_hover_reads();
+        }
+    }
+
     /// Takes the hovers read since the last call into `hover_dependencies`,
     /// in the order they were read, before anything measures it.
     pub(crate) fn take_hover_reads(&mut self) {
@@ -1233,9 +1245,15 @@ impl Window {
     /// Whether every hover in `dependencies`, recorded while a reusable
     /// subtree was painted, is still as it was.
     pub(crate) fn hovers_unchanged(&self, dependencies: &[(HitboxId, bool)]) -> bool {
-        dependencies
-            .iter()
-            .all(|(hitbox, hovered)| hitbox.hovered_now(self) == *hovered)
+        if dependencies.is_empty() {
+            return true;
+        }
+        // The same answer for every hitbox, so asked once.
+        let hidden = crate::fast::layers::hover_freeze::hides_hover(self);
+        dependencies.iter().all(|(hitbox, hovered)| {
+            let now = self.captured_hitbox == Some(*hitbox) || !hidden && hitbox.hit_test(self);
+            now == *hovered
+        })
     }
 
     /// Marks dirty, as if notified, every view that last frame read something
