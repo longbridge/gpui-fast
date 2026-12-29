@@ -41,7 +41,7 @@ pub(crate) struct FocusReads {
     first: RefCell<SecondaryMap<FocusId, EntityId>>,
     /// The other views, for the few handles that have any.
     others: RefCell<FxHashMap<FocusId, Vec<EntityId>>>,
-    /// How many views are held over all handles.
+    /// How many entries both hold, at most. A shared handle is one.
     noted: Cell<usize>,
     /// How many of them to [`sweep`] at, or 0 to sweep before the next frame.
     sweep_at: Cell<usize>,
@@ -257,7 +257,7 @@ fn sweep_noted(window: &mut Window, cx: &App) {
     reads.sweep_at.set((noted * 2).max(SWEEP_AT_LEAST));
 }
 
-/// How many views are noted, over all handles.
+/// How many views are noted, over all handles; a shared handle counts as one.
 #[cfg(test)]
 pub(crate) fn noted(window: &Window) -> usize {
     window.retained_state.focus_reads.noted.get()
