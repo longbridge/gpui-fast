@@ -1245,10 +1245,13 @@ impl Window {
 
     /// Whether every hover in `dependencies`, recorded while a reusable
     /// subtree was painted, is still as it was.
+    #[inline(always)]
     pub(crate) fn hovers_unchanged(&self, dependencies: &[(HitboxId, bool)]) -> bool {
-        if dependencies.is_empty() {
-            return true;
-        }
+        dependencies.is_empty() || self.hovers_still_as_noted(dependencies)
+    }
+
+    #[inline(never)]
+    fn hovers_still_as_noted(&self, dependencies: &[(HitboxId, bool)]) -> bool {
         // The same answer for every hitbox, so asked once.
         let hidden = crate::fast::layers::hover_freeze::hides_hover(self);
         dependencies.iter().all(|(hitbox, hovered)| {
