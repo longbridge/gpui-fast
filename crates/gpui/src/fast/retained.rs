@@ -287,8 +287,9 @@ pub(crate) struct RetainedState {
     /// Records reads of the pointer and modifier keys while views are drawn.
     pub(crate) ambient_reads: crate::fast::dependencies::AmbientReads,
     /// Room to sort out the layout keys a spliced view keeps, kept from one
-    /// splice to the next. See [`crate::fast::splice`].
-    pub(crate) splice_keys: FxHashSet<u64>,
+    /// splice to the next. See [`crate::fast::splice`]. Boxed, like
+    /// [`Self::focus_reads`].
+    pub(crate) splice_keys: Box<FxHashSet<u64>>,
     /// A splice may retry prepaint, so its replay must leave the source intact.
     pub(crate) retryable_splice: bool,
     /// Monotonic id for speculative `splice_prepaint` attempts in this window.
@@ -319,8 +320,9 @@ pub(crate) struct RetainedState {
     /// When [`crate::TextSystem::add_fonts`] bumps it, retained subtrees and
     /// scroll layers cannot be reused from earlier frames.
     pub(crate) font_generation: Option<usize>,
-    /// The views that asked whether a focus handle is focused.
-    pub(crate) focus_reads: crate::fast::focus::FocusReads,
+    /// The views that asked whether a focus handle is focused. Boxed: this is
+    /// held in [`Window`], and growing it moves the fields every element reads.
+    pub(crate) focus_reads: Box<crate::fast::focus::FocusReads>,
     /// Whether the input modality changed since the last frame was drawn, so
     /// that views may be hovered differently without the pointer moving.
     pub(crate) modality_changed: bool,
@@ -340,7 +342,7 @@ impl RetainedState {
             prebuilt: FxHashMap::default(),
             notified_entities: FxHashSet::default(),
             view_retention: std::env::var("GPUI_VIEW_RETENTION").map_or(true, |value| value != "0"),
-            splice_keys: FxHashSet::default(),
+            splice_keys: Default::default(),
             retryable_splice: false,
             splice_token: 0,
             active_splice_token: 0,
