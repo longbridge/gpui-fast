@@ -330,7 +330,8 @@ fn within_slop(anchor: Point<Pixels>, position: Point<Pixels>) -> bool {
 /// runs, so holding hover there too would drop a click made under a still
 /// pointer right after the wheel.
 pub(crate) fn hides_hover(window: &Window) -> bool {
-    window.last_input_was_keyboard() || (!window.invalidator.not_drawing() && frozen(window))
+    crate::fast::input_modality::is_keyboard(window)
+        || (!window.invalidator.not_drawing() && frozen(window))
 }
 
 /// Whether a frame being drawn leaves hover listeners as they were, for any

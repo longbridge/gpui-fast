@@ -734,7 +734,8 @@ fn stale_rows(
     let rows_at = range.start.hitboxes_index..range.end.hitboxes_index;
     let hit = foretold_hit_test(window, rows, rows_at, translation, viewport);
     let hovered = |id: HitboxId| {
-        window.captured_hitbox == Some(id) || (!window.last_input_was_keyboard() && hit.hovers(id))
+        window.captured_hitbox == Some(id)
+            || (!crate::fast::input_modality::is_keyboard(window) && hit.hovers(id))
     };
     rows.iter()
         .filter(|(_, row)| row.hovers.iter().any(|(id, was)| hovered(*id) != *was))

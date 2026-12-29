@@ -13,12 +13,36 @@
 //! text, `shift-tab` moves focus. A key press that prefers character input
 //! (AltGr on Windows reports `control` and `alt`) is typing, so it counts too.
 
-use crate::KeyDownEvent;
+use crate::{App, KeyDownEvent, Window, window::InputModality};
 
 /// Whether `event` switches the window to keyboard modality.
 pub(crate) fn counts_as_keyboard(event: &KeyDownEvent) -> bool {
     let modifiers = &event.keystroke.modifiers;
     event.prefer_character_input || !(modifiers.platform || modifiers.control)
+}
+
+/// Whether the last input was the keyboard, for what is not a view's to
+/// depend on: the hovers a view was painted by are compared one by one.
+#[inline(always)]
+pub(crate) fn is_keyboard(window: &Window) -> bool {
+    window.last_input_modality == InputModality::Keyboard
+}
+
+/// Draws the window again after its modality changed from `from`: the views
+/// that asked for it, and those with an element whose hover it shows or hides.
+/// Upstream refreshes the window, which draws every view from scratch.
+pub(crate) fn changed(window: &mut Window, from: InputModality, cx: &mut App) {
+    cx.ambient_changed::<crate::fast::dependencies::ambient::Modality>();
+    // Reads of whether the last input was a touch are not recorded.
+    if from == InputModality::Touch || window.last_input_was_touch() {
+        window.refresh();
+        return;
+    }
+    if !window.invalidator.not_drawing() || crate::fast::focus::refresh_if_untold(window) {
+        return;
+    }
+    window.retained_state.modality_changed = true;
+    crate::fast::focus::draw_again(window);
 }
 
 #[cfg(test)]

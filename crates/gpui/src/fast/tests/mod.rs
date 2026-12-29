@@ -8,6 +8,7 @@ mod dependencies;
 mod dispatch;
 mod dynamic_textures;
 mod em_metrics;
+mod focus;
 mod font_resolution;
 mod global_id;
 mod glyph_transform;

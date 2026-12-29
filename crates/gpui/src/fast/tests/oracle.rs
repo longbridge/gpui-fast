@@ -17,8 +17,8 @@ use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 
 use crate::{
     AnyElement, App, Bounds, Context, DevicePixels, Entity, Font, FontId, FontMetrics, FontRun,
-    Global, GlyphId, Hsla, InputEvent as _, IntoElement, LineLayout, ListAlignment, ListOffset,
-    ListState, MouseMoveEvent, NoopTextSystem, Pixels, PlatformTextSystem, Render,
+    Global, GlyphId, Hsla, InputEvent as _, IntoElement, KeyDownEvent, LineLayout, ListAlignment,
+    ListOffset, ListState, MouseMoveEvent, NoopTextSystem, Pixels, PlatformTextSystem, Render,
     RenderGlyphParams, Result, SharedString, Size, StyleRefinement, TestAppContext,
     TextRenderingMode, UniformListScrollHandle, Window, WindowHandle, anchored, deferred, div,
     hsla, list, point, prelude::*, px, size, uniform_list,
@@ -162,6 +162,8 @@ enum Change {
     Focus {
         panel: usize,
     },
+    /// Types a key, which shows the focus ring and hides the hover.
+    Key,
     Redraw,
 }
 
@@ -394,6 +396,7 @@ impl OracleView {
             }
             Change::Global { .. }
             | Change::Focus { .. }
+            | Change::Key
             | Change::MoveMouse { .. }
             | Change::Resize { .. }
             | Change::Redraw => return,
@@ -727,6 +730,8 @@ impl Render for Panel {
             .role(accesskit::Role::Group)
             .aria_label(WORDS[(self.value + shared) % WORDS.len()])
             .track_focus(&self.focus)
+            .focus(|style| style.bg(PALETTE[2]))
+            .focus_visible(|style| style.border_1().border_color(PALETTE[3]))
             .when(self.ix.is_multiple_of(2), |this| {
                 this.on_a11y_action(accesskit::Action::Increment, |_, _, _| {})
             })
@@ -888,6 +893,20 @@ fn apply(cx: &mut TestAppContext, window: WindowHandle<OracleView>, change: &Cha
             cx.simulate_window_resize(window.into(), size(px(width), px(height)));
         }
         Change::Global { value } => cx.update(|cx| cx.set_global(Accent(value))),
+        Change::Key => {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    KeyDownEvent {
+                        keystroke: crate::Keystroke::parse("a").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+        }
         Change::Focus { panel } => {
             cx.update_window(window.into(), |view, window, cx| {
                 let view = view.downcast::<OracleView>().unwrap();
@@ -964,18 +983,24 @@ fn run(seed: u64, steps: usize, a11y: bool) -> (u64, usize) {
         }
     }
     let mut rng = StdRng::seed_from_u64(seed);
+    // Typing draws from its own numbers, so the other changes stay the ones
+    // they were before it was added.
+    let mut typing = StdRng::seed_from_u64(!seed);
     let mut history: Vec<Vec<Change>> = Vec::new();
     let mut reused = 0;
     let mut frames_reusing_subtrees = 0;
 
     for step in 0..steps {
-        let changes: Vec<Change> = if step == 0 {
+        let mut changes: Vec<Change> = if step == 0 {
             Vec::new()
         } else {
             (0..rng.random_range(1..=3))
                 .map(|_| Change::random(&mut rng))
                 .collect()
         };
+        if typing.random_bool(0.1) {
+            changes.push(Change::Key);
+        }
         for change in &changes {
             apply(&mut cx, incremental, change);
             apply(&mut cx, from_scratch, change);

@@ -47,6 +47,7 @@ pub(crate) fn begin_frame(window: &mut Window, cx: &App) {
         window.refreshing = true;
         window.fast_layers.layers.clear();
     }
+    crate::fast::focus::sweep(window, cx);
     window.mark_changed_retained_views_dirty(cx);
 }
 
@@ -306,6 +307,11 @@ pub(crate) struct RetainedState {
     /// When [`crate::TextSystem::add_fonts`] bumps it, retained subtrees and
     /// scroll layers cannot be reused from earlier frames.
     pub(crate) font_generation: Option<usize>,
+    /// The views that asked whether a focus handle is focused.
+    pub(crate) focus_reads: crate::fast::focus::FocusReads,
+    /// Whether the input modality changed since the last frame was drawn, so
+    /// that views may be hovered differently without the pointer moving.
+    pub(crate) modality_changed: bool,
 }
 
 impl RetainedState {
@@ -328,6 +334,8 @@ impl RetainedState {
             render_writes: FxHashMap::default(),
             installed_input_focus: None,
             font_generation: None,
+            focus_reads: Default::default(),
+            modality_changed: false,
         }
     }
 
@@ -1226,12 +1234,17 @@ impl Window {
     /// [`crate::fast::splice`]) instead of being built again because
     /// something nested in them changed.
     pub(crate) fn mark_changed_retained_views_dirty(&mut self, cx: &App) {
+        let modality_changed = mem::take(&mut self.retained_state.modality_changed);
         if !self.retained_state.view_retention || self.refreshing {
             return;
         }
         let notified = &self.retained_state.notified_entities;
         let records = &self.rendered_frame.retained.records;
-        let mut changed = SmallVec::<[EntityId; 8]>::new();
+        let mut changed = if modality_changed {
+            self.views_hovered_differently()
+        } else {
+            SmallVec::<[EntityId; 8]>::new()
+        };
         // The last record inside each cached view the walk is in, innermost
         // last.
         let mut cached = SmallVec::<[usize; 4]>::new();
@@ -1281,6 +1294,18 @@ impl Window {
                 }
             }
         }
+    }
+
+    /// The views painted with an element hovered that no longer is, or the
+    /// other way round, themselves rather than in a view nested in them.
+    #[cold]
+    #[inline(never)]
+    fn views_hovered_differently(&self) -> SmallVec<[EntityId; 8]> {
+        let records = self.rendered_frame.retained.records.iter();
+        records
+            .filter(|record| !self.hovers_unchanged(&record.own_hovers))
+            .filter_map(|record| crate::fast::splice::view_entity(&record.id))
+            .collect()
     }
 
     /// Whether the view being drawn, or one around it, was notified since

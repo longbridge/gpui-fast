@@ -287,7 +287,7 @@ frame around it.
 ### When nothing is retained
 
 Every view is drawn from scratch while the window is refreshed
-(`window.refresh()`, a resize, a focus change), while something is dragged,
+(`window.refresh()`, a resize), while something is dragged,
 while the inspector is picking, and on the first frame after accessibility
 is turned on (see [`retained-mode.md`](retained-mode.md#accessibility)). Setting
 `GPUI_VIEW_RETENTION=0` turns retention off entirely, and scroll layers with

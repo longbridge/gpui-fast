@@ -53,11 +53,19 @@ nodes and primitives are copied from the last frame. A view depends on:
   scroll or press that changes how it looks draws it again. Only the
   innermost view it happened in is built again; the views around it are
   drawn from the last frame around it, as around a notified view.
+- **The focus and the input modality**, when it asked for them. Whether one
+  focus handle is focused is noted for that handle, so a move of the focus
+  draws again the views that asked about the handle it left or the one it
+  reached (`crates/gpui/src/fast/focus.rs`). What depends on where the focus is
+  in the tree (`contains_focused`, `context_stack`, a key binding looked up for
+  display) is asked again on any move. A first key after the pointer, or the
+  other way round, draws again the views that asked for the modality and those
+  whose hover it hides or shows.
 
 Nothing is drawn from the last frame while the window is being refreshed
-(`window.refresh()`, and what refreshes it: a resize, a focus change), while
-something is dragged, while the inspector is picking, or on the first frame
-after accessibility was turned on.
+(`window.refresh()`, and what refreshes it: a resize, a touch after another
+kind of input), while something is dragged, while the inspector is picking, or
+on the first frame after accessibility was turned on.
 
 ### Accessibility
 

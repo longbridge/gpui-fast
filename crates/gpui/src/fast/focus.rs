@@ -1,0 +1,200 @@
+//! Which views a move of the focus draws again.
+//!
+//! Upstream refreshes the window whenever the focus moves, which draws every
+//! view from scratch. Only a view that asked about the focus can look
+//! different, so the window notes who did and draws those again:
+//!
+//! - An element that tracks a focus handle asks about that handle alone, for
+//!   its focus style and its listeners. Its node in the dispatch tree names
+//!   the handle, so the view it is in is found from there and nothing is
+//!   noted for it. See [`is_focused`].
+//! - Whoever else asks whether one handle is focused is noted with that
+//!   handle: the views that asked about the handle the focus left, or the one
+//!   it moved to, are drawn again. See [`read_is_focused`].
+//! - What depends on where the focus is in the tree, such as
+//!   [`crate::FocusHandle::contains_focused`] or [`Window::context_stack`],
+//!   may change with any move, and is read as a global is. See
+//!   [`crate::fast::dependencies::read_focus`].
+
+use std::cell::{Cell, RefCell};
+
+use slotmap::SecondaryMap;
+use smallvec::SmallVec;
+
+use crate::{App, EntityId, FocusHandle, FocusId, Window, window::DrawPhase};
+
+/// How many views are noted before those no longer drawn are dropped.
+const SWEEP_AT_LEAST: usize = 256;
+
+/// How many views are noted for one handle. A move of the focus to or from a
+/// handle that this many asked about refreshes the window: a handle shared by
+/// every row of a list would otherwise be searched for each of them.
+const MOST_VIEWS: usize = 8;
+
+/// The views that asked whether a focus handle is focused as they were drawn.
+#[derive(Default)]
+pub(crate) struct FocusReads {
+    views: RefCell<SecondaryMap<FocusId, SmallVec<[EntityId; 2]>>>,
+    /// How many views `views` holds over all handles.
+    noted: Cell<usize>,
+    sweep_at: usize,
+    /// Whether the focus moved in the middle of a frame, which then holds
+    /// elements drawn for either focus. The next move refreshes the window.
+    moved_mid_frame: bool,
+}
+
+impl FocusReads {
+    #[inline(always)]
+    fn note(&self, id: FocusId, view: EntityId) {
+        // Most handles are asked about by one view, frame after frame.
+        let known = matches!(self.views.borrow().get(id), Some(views) if views[0] == view);
+        if !known {
+            self.note_slowly(id, view);
+        }
+    }
+
+    #[cold]
+    fn note_slowly(&self, id: FocusId, view: EntityId) {
+        let mut views = self.views.borrow_mut();
+        match views.get_mut(id) {
+            Some(views) if views.contains(&view) || views.len() == MOST_VIEWS => return,
+            Some(views) => views.push(view),
+            None => {
+                views.insert(id, SmallVec::from_slice(&[view]));
+            }
+        }
+        self.noted.set(self.noted.get() + 1);
+    }
+}
+
+/// Whether `handle` is focused, for an element that tracks it.
+#[inline(always)]
+pub(crate) fn is_focused(handle: &FocusHandle, window: &Window) -> bool {
+    window.focus == Some(handle.id)
+}
+
+/// Whether `handle` is focused, noting the view being drawn, if one is.
+#[inline]
+pub(crate) fn read_is_focused(handle: &FocusHandle, window: &Window) -> bool {
+    if window.retained_state.view_retention
+        && let Some(view) = window.rendered_entity_stack.last()
+    {
+        window.retained_state.focus_reads.note(handle.id, *view);
+    }
+    is_focused(handle, window)
+}
+
+/// Draws the window again after the focus moved away from `from`. While the
+/// window is being drawn this only notes the move, as [`Window::refresh`] does
+/// nothing then.
+pub(crate) fn moved(window: &mut Window, from: Option<FocusId>, cx: &mut App) {
+    cx.ambient_changed::<crate::fast::dependencies::ambient::Focus>();
+    let phase = window.invalidator.inner.borrow().draw_phase;
+    match phase {
+        DrawPhase::None => {}
+        // `Window::draw` calls this again for what the focus listeners did, and
+        // `moved_when_lost` for the focus-lost listeners.
+        DrawPhase::Focus => return,
+        DrawPhase::Prepaint | DrawPhase::Paint => {
+            window.retained_state.focus_reads.moved_mid_frame = true;
+            return;
+        }
+    }
+    let to = window.focus;
+    let handles = [from, to.filter(|_| to != from)];
+    let shared = {
+        let views = window.retained_state.focus_reads.views.borrow();
+        let many = |id| views.get(id).is_some_and(|views| views.len() == MOST_VIEWS);
+        handles.into_iter().flatten().any(many)
+    };
+    if shared {
+        window.refresh();
+    }
+    if refresh_if_untold(window) || shared {
+        return;
+    }
+    for id in handles.into_iter().flatten() {
+        mark_views_reading(window, id);
+    }
+    draw_again(window);
+}
+
+/// Notes that focus-lost listeners moved the focus away from `from`, which the
+/// frame was drawn for. `Window::draw` does not draw again for that, so that a
+/// listener focusing something not drawn does not repeat forever.
+pub(crate) fn moved_when_lost(window: &mut Window, from: Option<FocusId>) {
+    if window.focus != from {
+        window.retained_state.focus_reads.moved_mid_frame = true;
+    }
+}
+
+/// Refreshes the window when which views to draw again is not known: the last
+/// frame holds elements drawn for two different focuses, a scroll layer holds
+/// content that would be composited as it is, or retention is off.
+pub(crate) fn refresh_if_untold(window: &mut Window) -> bool {
+    let moved = std::mem::take(&mut window.retained_state.focus_reads.moved_mid_frame);
+    let untold =
+        moved || !window.fast_layers.layers.is_empty() || !window.retained_state.view_retention;
+    if untold {
+        window.refresh();
+    }
+    untold
+}
+
+/// Schedules a frame that draws again only the views that changed.
+pub(crate) fn draw_again(window: &Window) {
+    window.invalidator.set_dirty(
+        true,
+        #[cfg(feature = "profiler")]
+        || window.window_profiler.now(),
+    );
+}
+
+/// Marks as notified the views that asked whether `id` is focused, and those
+/// holding an element that tracks it.
+fn mark_views_reading(window: &Window, id: FocusId) {
+    let dirty = &mut window.invalidator.inner.borrow_mut().dirty_views;
+    if let Some(views) = window.retained_state.focus_reads.views.borrow().get(id) {
+        dirty.extend(views.iter().copied());
+    }
+    let tree = &window.rendered_frame.dispatch_tree;
+    for node in tree.nodes.iter().filter(|node| node.focus_id == Some(id)) {
+        let view = std::iter::successors(Some(node), |node| Some(tree.node(node.parent?)))
+            .find_map(|node| node.view_id);
+        dirty.extend(view);
+    }
+}
+
+/// Forgets released handles, and views the last frame did not hold, once
+/// enough are noted. A view drawn later asks again.
+#[inline(always)]
+pub(crate) fn sweep(window: &mut Window, cx: &App) {
+    let reads = &window.retained_state.focus_reads;
+    if reads.noted.get() >= reads.sweep_at.max(SWEEP_AT_LEAST) {
+        sweep_noted(window, cx);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn sweep_noted(window: &mut Window, cx: &App) {
+    let reads = &mut window.retained_state.focus_reads;
+    let views = reads.views.get_mut();
+    let handles = cx.focus_handles.read();
+    let drawn = &window.rendered_frame.dispatch_tree.view_node_ids;
+    views.retain(|id, views| {
+        if views.len() < MOST_VIEWS {
+            views.retain(|view| drawn.contains_key(view));
+        }
+        !views.is_empty() && handles.handles.contains_key(id)
+    });
+    let noted = views.values().map(|views| views.len()).sum();
+    reads.noted.set(noted);
+    reads.sweep_at = noted * 2;
+}
+
+/// How many views are noted, over all handles.
+#[cfg(test)]
+pub(crate) fn noted(window: &Window) -> usize {
+    window.retained_state.focus_reads.noted.get()
+}
