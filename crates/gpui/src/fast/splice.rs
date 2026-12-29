@@ -973,7 +973,7 @@ impl Window {
         // invalidates a copied offset, retry via the ordinary ancestor walk.
         let layer_start = self.retained_state.splice_layer_undo.len();
         let row_prepaint_start = self.retained_state.splice_row_prepaints.len();
-        let scrolls = self.fast_layers.scrolls.splice_checkpoint();
+        let anchored_len = self.fast_layers.scrolls.anchored.len();
         let layout_reads = splice.reads.take();
         let prepaint_start = cx.state_read_position();
         self.retained_state.splice_token += 1;
@@ -1000,7 +1000,12 @@ impl Window {
             Err(gaps) => {
                 cx.discard_state_reads(layout_reads);
                 cx.discard_state_reads(cx.state_reads_since(prepaint_start));
-                self.rollback_splice_layers(layer_start, row_prepaint_start, splice_token, scrolls);
+                self.rollback_splice_layers(
+                    layer_start,
+                    row_prepaint_start,
+                    splice_token,
+                    anchored_len,
+                );
                 let retained = &mut self.next_frame.retained;
                 retained.records.truncate(record_start);
                 // `RetainedSubtrees::push` only inserts the first index for an id and
@@ -1041,7 +1046,7 @@ impl Window {
         layer_start: usize,
         row_prepaint_start: usize,
         splice_token: u64,
-        scrolls: crate::fast::layers::invalidate::ScrollSpliceCheckpoint,
+        anchored_len: usize,
     ) {
         let carries = self.retained_state.splice_layer_undo.drain(layer_start..);
         let row_prepaints = &self.retained_state.splice_row_prepaints;
@@ -1061,7 +1066,9 @@ impl Window {
             }
             layer.rows.clear_splice_frame(splice_token);
         }
-        self.fast_layers.scrolls.restore_splice(scrolls);
+        self.fast_layers
+            .scrolls
+            .restore_splice(anchored_len, splice_token);
         debug_assert!(self.fast_layers.painting.is_none());
     }
 

@@ -70,13 +70,16 @@ pub(crate) struct ScrollLog {
     /// [`crate::fast::layers::wheel`].
     pub(crate) scroll_notifies: FxHashMap<EntityId, u64>,
     /// Whether each list about to be laid out this frame, by the address of
-    /// its state's version counter, is scrolled to its end, for the reads of
-    /// only that to be judged by it. See [`note_at_end_read`].
-    list_ends: FxHashMap<usize, Option<bool>>,
-    /// The animation frames asked for while this frame was being drawn, and
-    /// while the last one was. See [`note_animation_frame`].
-    animation_frames: RefCell<FxHashSet<AnimationRequest>>,
-    animation_frames_before: FxHashSet<AnimationRequest>,
+    /// its state's version counter, is scrolled to its end, together with the
+    /// speculative splice token active when it was recorded (`0` outside a
+    /// retryable splice). See [`note_at_end_read`].
+    list_ends: FxHashMap<usize, (Option<bool>, u64)>,
+    /// The animation frames asked for while this frame was being drawn, mapped
+    /// to the splice token active on their first insertion this frame, and
+    /// those asked for while the last frame was drawn. See
+    /// [`note_animation_frame`].
+    animation_frames: RefCell<FxHashMap<AnimationRequest, u64>>,
+    animation_frames_before: FxHashMap<AnimationRequest, u64>,
     /// Where anchored elements were prepainted this frame, by the id of the
     /// element around them. See [`note_anchored`].
     pub(crate) anchored: Vec<GlobalElementId>,
@@ -121,76 +124,25 @@ pub(crate) struct PaintedContainer {
 /// one inside a view drawn again from last frame is not painted either.
 const FORGET_AFTER_FRAMES: u64 = 120;
 
-/// Overflow checkpoint allocated only when `animation_frames` or `list_ends`
-/// is already non-empty at the start of `Window::splice_prepaint`.
-struct ScrollSpliceExtra {
-    animation_frames: Option<FxHashSet<AnimationRequest>>,
-    list_ends: Option<FxHashMap<usize, Option<bool>>>,
-}
-
-/// Checkpoint of [`ScrollLog`] state accumulated during a speculative splice
-/// prepaint, restored if the splice rolls back. Kept to two words on the stack
-/// (`extra == None` when both maps are empty) so succeeding splices do not
-/// allocate, clone, or reserve large stack frames.
-pub(crate) struct ScrollSpliceCheckpoint {
-    anchored_len: usize,
-    extra: Option<Box<ScrollSpliceExtra>>,
-}
-
 impl ScrollLog {
-    /// Captures the per-frame scroll log entries that speculative prepaint may
-    /// populate, so a splice rollback can discard them.
-    #[inline]
-    pub(crate) fn splice_checkpoint(&mut self) -> ScrollSpliceCheckpoint {
-        let anchored_len = self.anchored.len();
-        let has_anim = !self.animation_frames.get_mut().is_empty();
-        let has_ends = !self.list_ends.is_empty();
-        let extra = if has_anim || has_ends {
-            Some(self.clone_splice_extra(has_anim, has_ends))
-        } else {
-            None
-        };
-        ScrollSpliceCheckpoint {
-            anchored_len,
-            extra,
-        }
-    }
-
+    /// Discards per-frame scroll log entries recorded during or after
+    /// `splice_token`, and truncates `anchored` back to `anchored_len`.
     #[cold]
     #[inline(never)]
-    fn clone_splice_extra(&mut self, has_anim: bool, has_ends: bool) -> Box<ScrollSpliceExtra> {
-        Box::new(ScrollSpliceExtra {
-            animation_frames: has_anim.then(|| self.animation_frames.get_mut().clone()),
-            list_ends: has_ends.then(|| self.list_ends.clone()),
-        })
+    pub(crate) fn restore_splice(&mut self, anchored_len: usize, splice_token: u64) {
+        let frames = self.animation_frames.get_mut();
+        if !frames.is_empty() {
+            frames.retain(|_, token| *token < splice_token);
+        }
+        if !self.list_ends.is_empty() {
+            self.list_ends.retain(|_, (_, token)| *token < splice_token);
+        }
+        self.anchored.truncate(anchored_len);
     }
 
-    /// Restores the entries captured by [`Self::splice_checkpoint`].
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn restore_splice(&mut self, checkpoint: ScrollSpliceCheckpoint) {
-        match checkpoint.extra {
-            Some(extra) => {
-                match extra.animation_frames {
-                    Some(frames) => *self.animation_frames.get_mut() = frames,
-                    None => self.animation_frames.get_mut().clear(),
-                }
-                match extra.list_ends {
-                    Some(ends) => self.list_ends = ends,
-                    None => self.list_ends.clear(),
-                }
-            }
-            None => {
-                let frames = self.animation_frames.get_mut();
-                if !frames.is_empty() {
-                    frames.clear();
-                }
-                if !self.list_ends.is_empty() {
-                    self.list_ends.clear();
-                }
-            }
-        }
-        self.anchored.truncate(checkpoint.anchored_len);
+    /// Restores a `list_ends` entry overwritten by a speculative splice.
+    pub(crate) fn restore_list_end(&mut self, version_id: usize, previous: (Option<bool>, u64)) {
+        self.list_ends.insert(version_id, previous);
     }
 
     /// Restores one container registration after a speculative splice rolls back.
@@ -630,11 +582,45 @@ fn note_read(version: &StateVersion, read: Read) {
 /// be laid out, is scrolled to its end, for what read only that to be told
 /// apart from what read its offset while its layer is decided on.
 pub(crate) fn note_list_at_end(window: &mut Window, version: &StateVersion, at_end: Option<bool>) {
-    window
+    let token = window.retained_state.active_splice_token;
+    let version_id = version.id();
+    if let Some(previous) = window
         .fast_layers
         .scrolls
         .list_ends
-        .insert(version.id(), at_end);
+        .insert(version_id, (at_end, token))
+    {
+        note_list_at_end_overwrite(window, version_id, previous, at_end, token);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_list_at_end_overwrite(
+    window: &mut Window,
+    version_id: usize,
+    previous: (Option<bool>, u64),
+    at_end: Option<bool>,
+    token: u64,
+) {
+    let (prev_at_end, prev_token) = previous;
+    if prev_at_end == at_end {
+        if prev_token < token {
+            window
+                .fast_layers
+                .scrolls
+                .list_ends
+                .insert(version_id, previous);
+        }
+        return;
+    }
+    if token != 0 && prev_token < token {
+        crate::fast::layers::reuse::record_list_end_undo(
+            &mut window.retained_state.splice_layer_undo,
+            version_id,
+            previous,
+        );
+    }
 }
 
 /// Opens a recording of offset reads, returning where in the log it starts.
@@ -790,9 +776,9 @@ pub(crate) fn offset_read_changed(window: &Window, dependencies: &RenderDependen
     let scrolled = &scrolls.scrolled_sources;
     dependencies.offset_reads.iter().any(|read| {
         if let Read::AtEnd(at_end) = read.read
-            && let Some(now) = scrolls.list_ends.get(&read.version.id())
+            && let Some(&(now, _)) = scrolls.list_ends.get(&read.version.id())
         {
-            return *now != at_end;
+            return now != at_end;
         }
         read.version.get() != read.read_at
             || (!scrolled.is_empty() && scrolled.contains(&ScrollSource::of_state(&read.version)))
@@ -968,14 +954,16 @@ pub(crate) fn animation_frame_requested(window: &Window, id: &GlobalElementId) -
     if requested.is_empty() && scrolls.animation_frames_before.is_empty() {
         return false;
     }
-    let mut requests = requested.iter().chain(&scrolls.animation_frames_before);
+    let mut requests = requested
+        .keys()
+        .chain(scrolls.animation_frames_before.keys());
     if requests.any(|request| request.inside(id)) {
         return true;
     }
     let animating = |view: EntityId| {
         requested
-            .iter()
-            .chain(&scrolls.animation_frames_before)
+            .keys()
+            .chain(scrolls.animation_frames_before.keys())
             .any(|request| request.view == view)
     };
     any_content_view(window, id, animating)
@@ -1004,8 +992,8 @@ pub(crate) fn owner_animating(window: &Window, id: &GlobalElementId) -> bool {
         return false;
     };
     requested
-        .iter()
-        .chain(&scrolls.animation_frames_before)
+        .keys()
+        .chain(scrolls.animation_frames_before.keys())
         .any(|request| request.view == owner && !request.inside(id))
 }
 
@@ -1024,7 +1012,8 @@ pub(crate) fn note_animation_frame(window: &Window, view: EntityId) {
             .scrolls
             .animation_frames
             .borrow_mut()
-            .insert(request);
+            .entry(request)
+            .or_insert(window.retained_state.active_splice_token);
     }
 }
 

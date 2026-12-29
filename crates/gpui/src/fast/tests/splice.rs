@@ -2166,6 +2166,283 @@ mod copied_beside_gaps {
         });
         assert_eq!(drawn, redraw(cx));
     }
+
+    #[crate::test]
+    fn a_nested_retried_splice_preserves_outer_and_clears_inner_layers(cx: &mut TestAppContext) {
+        use crate::fast::layers::policy::{Decision, last_decision};
+
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        struct InnerNestedShell {
+            surface: Entity<ListSurface>,
+            setter: Entity<PrepaintSetter>,
+            reader: Entity<Reader>,
+            renders: Rc<Cell<usize>>,
+        }
+        impl Render for InnerNestedShell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .flex()
+                    .size_full()
+                    .bg(rgb(0x442222))
+                    .child(
+                        self.surface
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(200.)).h(px(120.))),
+                    )
+                    .child(
+                        self.setter
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+                    .child(
+                        self.reader
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+            }
+        }
+        struct OuterNestedShell {
+            outer_surface: Entity<ListSurface>,
+            inner_shell: Entity<InnerNestedShell>,
+            outer_setter: Entity<PrepaintSetter>,
+            outer_reader: Entity<Reader>,
+            renders: Rc<Cell<usize>>,
+        }
+        impl Render for OuterNestedShell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .bg(rgb(0x882222))
+                    .child(
+                        self.outer_surface
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(200.)).h(px(120.))),
+                    )
+                    .child(
+                        self.inner_shell
+                            .clone()
+                            .cached(StyleRefinement::default().w(px(260.)).h(px(120.))),
+                    )
+                    .child(
+                        self.outer_setter
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+                    .child(
+                        self.outer_reader
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(24.))),
+                    )
+            }
+        }
+
+        let outer_list = crate::ListState::new(30, crate::ListAlignment::Top, px(0.)).measure_all();
+        let inner_list = crate::ListState::new(30, crate::ListAlignment::Top, px(0.)).measure_all();
+        let outer_row = cx.new(|_| Swatch { value: 0x0044ff });
+        let outer_anim = cx.new(|_| AnimSwatch { animate: false });
+        let inner_row = cx.new(|_| Swatch { value: 0x0066ff });
+        let inner_anim = cx.new(|_| AnimSwatch { animate: false });
+        let outer_surface_renders = Rc::new(Cell::new(0));
+        let inner_surface_renders = Rc::new(Cell::new(0));
+        let inner_shell_renders = Rc::new(Cell::new(0));
+        let outer_shell_renders = Rc::new(Cell::new(0));
+        let outer_surface = cx.new(|_| ListSurface {
+            list_state: outer_list.clone(),
+            row_view: outer_row,
+            anim_view: outer_anim,
+            scroll_action: None,
+            grow_row_four: false,
+            renders: outer_surface_renders.clone(),
+        });
+        let inner_surface = cx.new(|_| ListSurface {
+            list_state: inner_list.clone(),
+            row_view: inner_row,
+            anim_view: inner_anim.clone(),
+            scroll_action: None,
+            grow_row_four: false,
+            renders: inner_surface_renders.clone(),
+        });
+        let inner_scroll = ScrollHandle::new();
+        let inner_setter = cx.new(|_| PrepaintSetter {
+            scroll: inner_scroll.clone(),
+            value: 0,
+            prepaints: Rc::new(Cell::new(0)),
+        });
+        let inner_reader = cx.new(|_| Reader {
+            scroll: inner_scroll,
+        });
+        let inner_shell = cx.new(|_| InnerNestedShell {
+            surface: inner_surface.clone(),
+            setter: inner_setter.clone(),
+            reader: inner_reader,
+            renders: inner_shell_renders.clone(),
+        });
+        let outer_scroll = ScrollHandle::new();
+        let outer_setter = cx.new(|_| PrepaintSetter {
+            scroll: outer_scroll.clone(),
+            value: 0,
+            prepaints: Rc::new(Cell::new(0)),
+        });
+        let outer_reader = cx.new(|_| Reader {
+            scroll: outer_scroll,
+        });
+        let (outer_shell, cx) = cx.add_window_view(|_, _| OuterNestedShell {
+            outer_surface: outer_surface.clone(),
+            inner_shell: inner_shell.clone(),
+            outer_setter: outer_setter.clone(),
+            outer_reader,
+            renders: outer_shell_renders.clone(),
+        });
+        draw(cx);
+        // Promote both lists into layers.
+        for y in [40., 160.] {
+            for _ in 0..3 {
+                cx.update(|window, cx| {
+                    let frame = window.fast_layers.frame;
+                    window.dispatch_event(
+                        crate::PlatformInput::Scroll(crate::ScrollEvent {
+                            position: point(px(40.), px(y)),
+                            delta: crate::ScrollDelta::Pixels(point(px(0.), px(-8.))),
+                            modifiers: Default::default(),
+                            touch_phase: crate::TouchPhase::Moved,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    if window.fast_layers.frame == frame {
+                        window.draw(cx).clear(cx);
+                    }
+                });
+            }
+        }
+        cx.update(|window, _| {
+            assert_eq!(window.fast_layers.layers.len(), 2);
+            assert!(
+                window
+                    .fast_layers
+                    .layers
+                    .values()
+                    .all(|layer| layer.record.is_some()),
+                "both lists promoted to layers"
+            );
+        });
+
+        // Case 1: Inner retryable splice succeeds, then outer retryable splice
+        // rolls back. Outer's rollback must also clear inner's layer frame
+        // (higher splice token) and restore inner's item_count change.
+        let outer_shell_before = outer_shell_renders.get();
+        let inner_shell_before = inner_shell_renders.get();
+        let inner_surface_before = inner_surface_renders.get();
+        let drawn = draw_after(cx, |_, cx| {
+            inner_list.splice(0..0, 1);
+            outer_surface.update(cx, |_, cx| cx.notify());
+            inner_surface.update(cx, |_, cx| cx.notify());
+            outer_setter.update(cx, |setter, cx| {
+                setter.value = 9;
+                cx.notify();
+            });
+        });
+        assert_eq!(
+            outer_shell_renders.get(),
+            outer_shell_before + 1,
+            "outer splice rolled back and retried"
+        );
+        assert_eq!(
+            inner_shell_renders.get(),
+            inner_shell_before,
+            "inner shell stayed spliced during outer's speculative pass and retry"
+        );
+        assert_eq!(
+            inner_surface_renders.get(),
+            inner_surface_before + 2,
+            "inner list ran in the rolled-back nested splice and again on outer retry"
+        );
+        assert!(painted(&drawn, 0x0044ff));
+        assert!(painted(&drawn, 0x0066ff));
+        assert!(painted(&drawn, 0x109));
+        cx.update(|window, _| {
+            let decisions: Vec<_> = window
+                .fast_layers
+                .layers
+                .keys()
+                .filter_map(|id| last_decision(window, id))
+                .collect();
+            assert!(
+                decisions.contains(&Decision::Repaint),
+                "inner list item_count change survived outer rollback: {decisions:?}"
+            );
+        });
+        let next = draw_after(cx, |_, cx| {
+            outer_shell.update(cx, |_, cx| cx.notify());
+        });
+        assert!(painted(&next, 0x0044ff));
+        assert!(painted(&next, 0x0066ff));
+        assert!(painted(&next, 0x109));
+        assert_eq!(next, redraw(cx));
+
+        // Case 2: Inner retryable splice rolls back while outer retryable
+        // splice succeeds. Outer's layer frame (lower splice token) must
+        // survive inner's rollback, while inner's stale Repaint frame and
+        // animation request are cleared before inner retries.
+        let outer_shell_before = outer_shell_renders.get();
+        let outer_surface_before = outer_surface_renders.get();
+        let inner_shell_before = inner_shell_renders.get();
+        let inner_surface_before = inner_surface_renders.get();
+        let drawn = draw_after(cx, |_, cx| {
+            outer_surface.update(cx, |_, cx| cx.notify());
+            inner_surface.update(cx, |surface, cx| {
+                surface.grow_row_four = true;
+                cx.notify();
+            });
+            inner_anim.update(cx, |anim, cx| {
+                anim.animate = true;
+                cx.notify();
+            });
+            inner_setter.update(cx, |setter, cx| {
+                setter.value = 5;
+                cx.notify();
+            });
+        });
+        assert_eq!(
+            outer_shell_renders.get(),
+            outer_shell_before,
+            "outer splice succeeded without retrying"
+        );
+        assert_eq!(
+            outer_surface_renders.get(),
+            outer_surface_before + 1,
+            "outer list painted once"
+        );
+        assert_eq!(
+            inner_shell_renders.get(),
+            inner_shell_before + 1,
+            "inner splice rolled back and retried"
+        );
+        assert_eq!(
+            inner_surface_renders.get(),
+            inner_surface_before + 2,
+            "inner list prepainted speculatively and retried"
+        );
+        assert!(painted(&drawn, 0x0044ff));
+        assert!(painted(&drawn, 0x0066ff));
+        assert!(painted(&drawn, 0x105));
+        assert_eq!(drawn, redraw(cx));
+
+        // Reuse both surfaces on the next frame to ensure neither layer kept
+        // a stale RowsFrame across inner's rollback.
+        let reused = draw_after(cx, |_, cx| {
+            outer_shell.update(cx, |_, cx| cx.notify());
+        });
+        assert!(painted(&reused, 0x0044ff));
+        assert!(painted(&reused, 0x0066ff));
+        assert_eq!(reused, redraw(cx));
+    }
 }
 
 /// A view drawn from last frame around the views built again in it copies

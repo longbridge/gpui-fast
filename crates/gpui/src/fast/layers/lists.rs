@@ -138,8 +138,27 @@ impl LayerRows {
         }
     }
 
+    pub(crate) fn item_count(&self) -> Option<usize> {
+        self.item_count
+    }
+
+    pub(crate) fn set_item_count(&mut self, item_count: usize, items_changed: bool) {
+        self.item_count = Some(item_count);
+        self.items_changed = items_changed;
+    }
+
     pub(crate) fn item_count_state(&self) -> (Option<usize>, bool) {
         (self.item_count, self.items_changed)
+    }
+
+    pub(crate) fn visible_state(&self) -> Option<(u64, usize, usize)> {
+        self.visible
+            .as_ref()
+            .map(|(frame, range)| (*frame, range.start, range.end))
+    }
+
+    pub(crate) fn set_visible(&mut self, frame: u64, visible: Range<usize>) {
+        self.visible = Some((frame, visible));
     }
 
     pub(crate) fn restore_scalars(
@@ -147,10 +166,12 @@ impl LayerRows {
         rerendered: bool,
         item_count: Option<usize>,
         items_changed: bool,
+        visible: Option<(u64, Range<usize>)>,
     ) {
         self.rerendered = rerendered;
         self.item_count = item_count;
         self.items_changed = items_changed;
+        self.visible = visible;
     }
 
     pub(crate) fn restore_carried_prepaints(
@@ -343,11 +364,10 @@ impl Row {
 
 /// A uniform list's measured item, and what it was measured with besides
 /// the item itself.
-#[derive(PartialEq)]
 pub(crate) struct Measured {
     size: Size<Pixels>,
     rem_size: Pixels,
-    text_style: TextStyle,
+    text_style: Rc<TextStyle>,
 }
 
 /// The rows a list renders into its layer this frame.
@@ -887,24 +907,28 @@ pub(crate) fn measure_item(
     }
     let size = measure(window, cx);
     let rem_size = window.rem_size();
-    let text_style = window.text_style();
-    let measured = Measured {
-        size,
-        rem_size,
-        text_style,
-    };
-    if let Some(layer) = window.fast_layers.layers.get_mut(id)
-        && layer.rows.measured.as_ref() != Some(&measured)
-    {
-        let previous = layer.rows.measured.replace(measured);
-        if window.retained_state.retryable_splice {
-            window
-                .retained_state
-                .splice_layer_undo
-                .push(reuse::UndoPrepaint::Measured {
-                    id: id.clone(),
-                    previous: previous.map(Box::new),
-                });
+    if let Some(layer) = window.fast_layers.layers.get_mut(id) {
+        let text_style = window.text_style_stack.resolve();
+        let unchanged = layer.rows.measured.as_ref().is_some_and(|existing| {
+            existing.size == size
+                && existing.rem_size == rem_size
+                && (Rc::ptr_eq(&existing.text_style, &text_style)
+                    || *existing.text_style == *text_style)
+        });
+        if !unchanged {
+            let key = layer.key;
+            let previous = layer.rows.measured.replace(Measured {
+                size,
+                rem_size,
+                text_style,
+            });
+            if window.retained_state.retryable_splice {
+                reuse::record_measured_undo(
+                    &mut window.retained_state.splice_layer_undo,
+                    key,
+                    previous,
+                );
+            }
         }
     }
     size
@@ -919,9 +943,10 @@ fn kept_item_size(window: &Window, cx: &App, id: &GlobalElementId) -> Option<Siz
     let layer = window.fast_layers.layers.get(id)?;
     let record = layer.record.as_ref()?;
     let measured = layer.rows.measured.as_ref()?;
+    let text_style = crate::fast::text_style::text_style(window);
     if !layer.rows.list
         || measured.rem_size != window.rem_size()
-        || measured.text_style != window.text_style()
+        || (!Rc::ptr_eq(&measured.text_style, &text_style) && *measured.text_style != *text_style)
     {
         return None;
     }
@@ -971,16 +996,16 @@ pub(crate) fn begin_uniform_list(
     }
     let viewport = window.content_mask().bounds;
     let content_size = size(padded_bounds.size.width, item_height * item_count);
-    reuse::begin_container_undo(window, id);
-    let decision = policy::decide(window, cx, id, padded_bounds, content_size, scroll_offset);
-    let decision = input::decide(window, id, decision);
+    let decision = policy::decide(
+        window,
+        cx,
+        id,
+        padded_bounds,
+        content_size,
+        scroll_offset,
+        policy::ContainerKind::UniformList { visible },
+    );
     if decision == Decision::Bypass {
-        let frame = window.fast_layers.frame;
-        if let Some(layer) = window.fast_layers.layers.get_mut(id) {
-            layer.rows.frame = None;
-            let previous = layer.rows.visible.replace((frame, visible.clone()));
-            reuse::record_rows_visible_undo(window, id, previous);
-        }
         return Rows(None);
     }
     let overscan = (viewport.size.height * paint::OVERSCAN_VIEWPORTS / item_height)
@@ -1274,6 +1299,7 @@ fn carry_prepaint_rows(window: &mut Window, id: &GlobalElementId, carried: &[usi
     let Some(layer) = window.fast_layers.layers.get_mut(id) else {
         return;
     };
+    let layer_key = layer.key;
     let Some(frame) = layer.rows.frame.as_ref() else {
         return;
     };
@@ -1292,7 +1318,11 @@ fn carry_prepaint_rows(window: &mut Window, id: &GlobalElementId, carried: &[usi
         );
         let end = window.retained_state.splice_row_prepaints.len();
         if start < end {
-            reuse::record_carried_rows_undo(window, id, start..end);
+            reuse::record_carried_rows_undo(
+                &mut window.retained_state.splice_layer_undo,
+                layer_key,
+                start..end,
+            );
         }
     }
     for ix in carried {
@@ -2093,29 +2123,25 @@ pub(crate) fn begin_list(
     let scroll_top = state.scroll_top(&state.logical_scroll_top());
     let scroll_offset = paint::snap_scroll_offset(window, point(px(0.), -scroll_top));
     invalidate::note_list_at_end(window, &version, scrolled_to_end(state));
-    reuse::begin_container_undo(window, &id);
     // A view rendering again and splicing its list moves its rows to other
     // indices: they are not only rendered again, but painted afresh.
-    if !window.fast_layers.layers.is_empty() {
-        let item_count = state.items.summary().count;
-        if let Some(layer) = window.fast_layers.layers.get_mut(&id) {
-            layer.rows.items_changed =
-                layer.rows.item_count.replace(item_count) != Some(item_count);
-        }
-    }
     // A list lays out its rows itself, and is not taken for changed when a
     // row is measured for the first time: its rows are checked where they
     // are placed.
-    let decision = policy::decide(window, cx, &id, bounds, bounds.size, scroll_offset);
-    let decision = input::decide(window, &id, decision);
+    let decision = policy::decide(
+        window,
+        cx,
+        &id,
+        bounds,
+        bounds.size,
+        scroll_offset,
+        policy::ContainerKind::List {
+            item_count: state.items.summary().count,
+        },
+    );
     // Remembered as painted, for its scrolls to be told apart.
     invalidate::painted_list(window, &id, &version);
     if decision == Decision::Bypass {
-        if !window.fast_layers.layers.is_empty()
-            && let Some(layer) = window.fast_layers.layers.get_mut(&id)
-        {
-            layer.rows.frame = None;
-        }
         return;
     }
     let splice_token = window.retained_state.active_splice_token;
@@ -2841,7 +2867,14 @@ fn note_shown_without_layer(
         cursor.next();
     }
     let previous = layer.rows.visible.replace((frame, top.item_ix..end));
-    reuse::record_rows_visible_undo(window, &id, previous);
+    if layer.policy.last_seen_frame() != frame && window.retained_state.retryable_splice {
+        let key = layer.key;
+        reuse::record_rows_visible_undo(
+            &mut window.retained_state.splice_layer_undo,
+            key,
+            previous,
+        );
+    }
 }
 
 /// Starts painting the rows of the `list` of `state`.

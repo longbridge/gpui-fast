@@ -206,9 +206,15 @@ fn begin_scrolling_children(
         return bypass;
     }
     let viewport = window.content_mask().bounds;
-    crate::fast::layers::reuse::begin_container_undo(window, id);
-    let decision = policy::decide(window, cx, id, bounds, content_size, scroll_offset);
-    let mut decision = crate::fast::layers::input::decide(window, id, decision);
+    let mut decision = policy::decide(
+        window,
+        cx,
+        id,
+        bounds,
+        content_size,
+        scroll_offset,
+        policy::ContainerKind::Div,
+    );
     if decision == Decision::Composite
         && window.fast_layers.layers.get(id).is_none_or(|layer| {
             layer.record.as_ref().is_none_or(|record| {
@@ -220,11 +226,6 @@ fn begin_scrolling_children(
     }
     match decision {
         Decision::Bypass => {
-            if !window.fast_layers.layers.is_empty()
-                && let Some(layer) = window.fast_layers.layers.get_mut(id)
-            {
-                layer.prepainted = None;
-            }
             return Children {
                 without_layer: true,
                 ..bypass
@@ -1014,10 +1015,7 @@ pub(crate) fn layer_mut<'a>(window: &'a mut Window, id: &GlobalElementId) -> &'a
         );
         if window.retained_state.retryable_splice {
             window.retained_state.splice_layer_undo.push(
-                crate::fast::layers::reuse::UndoPrepaint::CreatedLayer {
-                    id: id.clone(),
-                    prev_next_key,
-                },
+                crate::fast::layers::reuse::UndoPrepaint::CreatedLayer { key, prev_next_key },
             );
         }
     }
