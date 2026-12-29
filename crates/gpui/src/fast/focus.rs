@@ -34,7 +34,7 @@ const MOST_VIEWS: usize = 8;
 /// The views that asked whether a focus handle is focused as they were drawn.
 #[derive(Default)]
 pub(crate) struct FocusReads {
-    views: RefCell<SecondaryMap<FocusId, SmallVec<[EntityId; 2]>>>,
+    views: RefCell<SecondaryMap<FocusId, Views>>,
     /// How many views `views` holds over all handles.
     noted: Cell<usize>,
     /// How many of them to [`sweep`] at, or 0 to sweep before the next frame.
@@ -44,30 +44,60 @@ pub(crate) struct FocusReads {
     moved_mid_frame: bool,
 }
 
-impl FocusReads {
-    #[inline(always)]
-    fn note(&self, id: FocusId, view: EntityId) {
-        // Most handles are asked about by one view, frame after frame.
-        let known = matches!(self.views.borrow().get(id), Some(views) if views[0] == view);
-        if !known {
-            self.note_slowly(id, view);
-        }
+/// The views that asked about one handle. Never empty in [`FocusReads`].
+struct Views {
+    /// The first of them: most handles are asked about by one view, frame
+    /// after frame.
+    first: EntityId,
+    /// Whether there are [`MOST_VIEWS`], and no more are noted.
+    shared: bool,
+    others: SmallVec<[EntityId; 1]>,
+}
+
+impl Views {
+    fn len(&self) -> usize {
+        1 + self.others.len()
     }
 
-    #[cold]
-    fn note_slowly(&self, id: FocusId, view: EntityId) {
+    /// Keeps the views `keep` returns true for, and returns whether any is.
+    fn retain(&mut self, keep: impl Fn(&EntityId) -> bool) -> bool {
+        self.others.retain(|view| keep(view));
+        if !keep(&self.first) {
+            let Some(view) = self.others.pop() else {
+                return false;
+            };
+            self.first = view;
+        }
+        true
+    }
+}
+
+impl FocusReads {
+    #[inline(always)]
+    fn knows(&self, id: FocusId, view: EntityId) -> bool {
+        let views = self.views.borrow();
+        matches!(views.get(id), Some(views) if views.first == view || views.shared)
+    }
+
+    fn note(&self, id: FocusId, view: EntityId) {
         let mut views = self.views.borrow_mut();
         match views.get_mut(id) {
-            Some(views) if views.contains(&view) || views.len() == MOST_VIEWS => return,
+            Some(views) if views.others.contains(&view) => return,
             Some(views) => {
-                views.push(view);
+                views.others.push(view);
+                views.shared = views.len() == MOST_VIEWS;
                 // Views no longer drawn must not add up to `MOST_VIEWS`.
                 if views.len() > MOST_VIEWS / 2 {
                     self.sweep_at.set(0);
                 }
             }
             None => {
-                views.insert(id, SmallVec::from_slice(&[view]));
+                let views_of_id = Views {
+                    first: view,
+                    shared: false,
+                    others: SmallVec::new(),
+                };
+                views.insert(id, views_of_id);
             }
         }
         self.noted.set(self.noted.get() + 1);
@@ -77,7 +107,7 @@ impl FocusReads {
     /// window is about to be refreshed, and those still drawn ask again.
     fn forget_if_shared(&mut self, id: FocusId) -> bool {
         let views = self.views.get_mut();
-        let shared = views.get(id).is_some_and(|views| views.len() == MOST_VIEWS);
+        let shared = views.get(id).is_some_and(|views| views.shared);
         if shared {
             views.remove(id);
             self.noted.set(self.noted.get() - MOST_VIEWS);
@@ -97,9 +127,19 @@ pub(crate) fn is_focused(handle: &FocusHandle, window: &Window) -> bool {
 pub(crate) fn read_is_focused(handle: &FocusHandle, window: &Window) -> bool {
     if window.retained_state.view_retention
         && let Some(view) = window.rendered_entity_stack.last()
+        && !window.retained_state.focus_reads.knows(handle.id, *view)
     {
-        window.retained_state.focus_reads.note(handle.id, *view);
+        return note_and_answer(handle, window, *view);
     }
+    is_focused(handle, window)
+}
+
+/// Out of line and returned from, so that [`read_is_focused`] keeps nothing
+/// across a call.
+#[cold]
+#[inline(never)]
+fn note_and_answer(handle: &FocusHandle, window: &Window, view: EntityId) -> bool {
+    window.retained_state.focus_reads.note(handle.id, view);
     is_focused(handle, window)
 }
 
@@ -184,7 +224,8 @@ pub(crate) fn draw_again(window: &Window) {
 /// an element that tracks it.
 fn add_views_reading(window: &Window, id: FocusId, views: &mut SmallVec<[EntityId; 8]>) {
     if let Some(asked) = window.retained_state.focus_reads.views.borrow().get(id) {
-        views.extend_from_slice(asked);
+        views.push(asked.first);
+        views.extend_from_slice(&asked.others);
     }
     let tree = &window.rendered_frame.dispatch_tree;
     for node in tree.nodes.iter().filter(|node| node.focus_id == Some(id)) {
@@ -212,10 +253,8 @@ fn sweep_noted(window: &mut Window, cx: &App) {
     let handles = cx.focus_handles.read();
     let drawn = &window.rendered_frame.dispatch_tree.view_node_ids;
     views.retain(|id, views| {
-        if views.len() < MOST_VIEWS {
-            views.retain(|view| drawn.contains_key(view));
-        }
-        !views.is_empty() && handles.handles.contains_key(id)
+        handles.handles.contains_key(id)
+            && (views.shared || views.retain(|view| drawn.contains_key(view)))
     });
     let noted = views.values().map(|views| views.len()).sum();
     reads.noted.set(noted);

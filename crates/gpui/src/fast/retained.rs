@@ -271,6 +271,9 @@ pub(crate) struct RetainedState {
     /// For each retained subtree being painted, innermost last, the stretches
     /// of `hover_dependencies` its nested subtrees added.
     pub(crate) open_paints: Vec<OpenPaint>,
+    /// What a subtree painted by no hover records, so that it allocates
+    /// nothing.
+    no_hovers: Rc<[(HitboxId, bool)]>,
     /// Views built for a splice that did not happen, for their elements to
     /// take over. See [`Window::take_prebuilt`].
     pub(crate) prebuilt: FxHashMap<GlobalElementId, crate::fast::splice::PrebuiltGap>,
@@ -333,6 +336,7 @@ impl RetainedState {
             hover_dependencies: Vec::new(),
             hover_reads: RefCell::new(Vec::new()),
             open_paints: Vec::new(),
+            no_hovers: Rc::new([]),
             prebuilt: FxHashMap::default(),
             notified_entities: FxHashSet::default(),
             view_retention: std::env::var("GPUI_VIEW_RETENTION").map_or(true, |value| value != "0"),
@@ -1033,8 +1037,8 @@ impl Window {
                 own_dependencies: RenderDependencies::default(),
                 render_offset_reads: None,
                 render_dependencies: None,
-                hover_dependencies: Rc::new([]),
-                own_hovers: Rc::new([]),
+                hover_dependencies: self.retained_state.no_hovers.clone(),
+                own_hovers: self.retained_state.no_hovers.clone(),
                 layout_keys: Rc::new([]),
                 layout: None,
                 rebuild: None,
@@ -1184,7 +1188,16 @@ impl Window {
         if hovers_end > cursor {
             own.extend_from_slice(&self.retained_state.hover_dependencies[cursor..hovers_end]);
         }
-        let hovers: Rc<[(HitboxId, bool)]> = all.into();
+        let hovers: Rc<[(HitboxId, bool)]> = if all.is_empty() {
+            self.retained_state.no_hovers.clone()
+        } else {
+            all.into()
+        };
+        let own = if own.is_empty() {
+            self.retained_state.no_hovers.clone()
+        } else {
+            own.into()
+        };
         let record = &mut self.next_frame.retained.records[index];
         record.paint_range = recording.start..end;
         record.paint = PaintStatus::Painted { source: None };
@@ -1197,7 +1210,7 @@ impl Window {
             Rc::make_mut(&mut record.context).opacity = opacity;
         }
         record.hover_dependencies = hovers;
-        record.own_hovers = own.into();
+        record.own_hovers = own;
         record.dependencies = record.dependencies.union(&dependencies.all);
         record.own_dependencies = record.own_dependencies.union(&dependencies.own);
     }
@@ -1398,7 +1411,12 @@ pub(crate) fn note_hover_read(window: &Window, hitbox: HitboxId) -> Option<bool>
     {
         return None;
     }
-    let hovered = hitbox.hovered_now(window);
+    // What `hides_hover` answers in paint, asked last: most hitboxes are not
+    // under the pointer, and the clock is read for a freeze.
+    let hovered = window.captured_hitbox == Some(hitbox)
+        || !crate::fast::input_modality::is_keyboard(window)
+            && hitbox.hit_test(window)
+            && !crate::fast::layers::hover_freeze::frozen(window);
     window
         .retained_state
         .hover_reads
@@ -2328,18 +2346,4 @@ fn paint_component(
             element.paint(window, cx);
         },
     );
-}
-
-impl HitboxId {
-    /// Whether the hitbox is hovered, as [`HitboxId::is_hovered`] answers,
-    /// without noting that it was asked.
-    pub(crate) fn hovered_now(self, window: &Window) -> bool {
-        if window.captured_hitbox == Some(self) {
-            return true;
-        }
-        if crate::fast::layers::hover_freeze::hides_hover(window) {
-            return false;
-        }
-        self.hit_test(window)
-    }
 }

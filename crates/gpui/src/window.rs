@@ -1244,7 +1244,9 @@ impl Frame {
 
     #[inline(never)] // inside `draw`, `fast::focus`'s hooks cost its loop a register
     pub(crate) fn finish(&mut self, prev_frame: &mut Self) {
-        for element_state_key in &self.accessed_element_states {
+        // `fast`: none are left once every view was built, which looked each up.
+        let left = !prev_frame.element_states.is_empty();
+        for element_state_key in self.accessed_element_states.iter().filter(|_| left) {
             if let Some((element_state_key, element_state)) =
                 prev_frame.element_states.remove_entry(element_state_key)
             {
