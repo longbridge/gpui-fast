@@ -436,10 +436,7 @@ mod laid_out_by_last_hover {
             let unhovered = scene.seen.get();
             scene.move_to(10., cx);
             scene.draw(cx);
-            // `group_hover` is prepainted by the group of this frame, which nothing has hit yet.
-            if style != Style::GroupText {
-                assert_ne!(scene.seen.get(), unhovered);
-            }
+            assert_ne!(scene.seen.get(), unhovered);
 
             scene.press_key(cx);
             scene.draw(cx);

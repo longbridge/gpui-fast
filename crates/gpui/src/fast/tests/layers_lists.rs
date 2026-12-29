@@ -4218,6 +4218,100 @@ mod rows {
         assert!(hovers.borrow().is_empty(), "{:?}", hovers.borrow());
     }
 
+    /// A row whose hover colours its text is laid out hovered in the frame a wheel hides its
+    /// hover, which the next mouse move corrects. One scrolled out of view by then is held, with
+    /// its listeners, as it was: it has the list drawn once, not on every move, and shows its own
+    /// colour when it comes back.
+    #[crate::test]
+    fn a_held_row_laid_out_hovered_draws_the_list_once(cx: &mut TestAppContext) {
+        use crate::InteractiveElement as _;
+        use std::cell::Cell;
+
+        struct TextHoverPage {
+            state: ListState,
+            renders: Rc<Cell<usize>>,
+            first_row_color: Rc<Cell<crate::Hsla>>,
+        }
+
+        impl Render for TextHoverPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let color = self.first_row_color.clone();
+                div().size_full().bg(rgb(0xffffff)).child(
+                    crate::list(self.state.clone(), move |ix, _, _| {
+                        let color = color.clone();
+                        div()
+                            .id(("row", ix))
+                            .w(px(VIEWPORT_WIDTH))
+                            .h(px(40.))
+                            .text_color(crate::black())
+                            .hover(|style| style.text_color(crate::red()))
+                            .child(crate::canvas(
+                                move |_, window, _| {
+                                    if ix == 0 {
+                                        color.set(window.text_style().color);
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            ))
+                            .into_any_element()
+                    })
+                    .w(px(VIEWPORT_WIDTH))
+                    .h(px(VIEWPORT_HEIGHT)),
+                )
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let first_row_color = Rc::new(Cell::new(crate::black()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let (renders, first_row_color) = (renders.clone(), first_row_color.clone());
+                move |_, _| TextHoverPage {
+                    state: ListState::new(300, ListAlignment::Top, px(0.)).measure_all(),
+                    renders,
+                    first_row_color,
+                }
+            })
+            .into();
+        let move_to = |cx: &mut TestAppContext, x: f32, y: f32| {
+            with_window(cx, window, |window, cx| {
+                window.simulate_mouse_move(crate::point(px(x), px(y)), cx);
+            });
+            cx.run_until_parked();
+        };
+        open_at(cx, window, 1.);
+        with_window(cx, window, |window, _| window.set_hover_freeze(true));
+        for _ in 0..3 {
+            wheel(cx, window, -4.);
+        }
+        for _ in 0..3 {
+            wheel(cx, window, 4.);
+        }
+        with_window(cx, window, |window, _| {
+            window.fast_layers.hover_freeze.end_for_test()
+        });
+        move_to(cx, 20., 20.);
+        assert_eq!(first_row_color.get(), crate::red());
+
+        wheel(cx, window, -10.);
+        wheel(cx, window, -50.);
+        assert!(held_rows(cx, window).contains(&0), "held out of view");
+        for step in 0..3 {
+            move_to(cx, 400., 400. + step as f32);
+        }
+        let settled = renders.get();
+        for step in 0..5 {
+            move_to(cx, 400., 410. + step as f32);
+        }
+        assert_eq!(renders.get(), settled, "nothing under the pointer changes");
+
+        wheel(cx, window, 30.);
+        wheel(cx, window, 30.);
+        draw(cx, window);
+        assert_eq!(first_row_color.get(), crate::black());
+    }
+
     /// A hovered element that is pressed and then removed before the press is
     /// released is no longer there to see the release, so its pending press is
     /// never cleared. Its hover listener still hears its hover end, and is not

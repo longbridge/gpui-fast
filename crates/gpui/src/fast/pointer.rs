@@ -126,8 +126,11 @@ fn note_laid_out_hover(
 
     let current_view = window.current_view();
     let subtrees = crate::fast::retained::enclosing_retained_subtrees(window);
+    // Once: a list layer carries the listeners of a row it holds out of view without building the
+    // row again. It is built again before it shows.
+    let mut asked = false;
     window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-        if phase == DispatchPhase::Capture {
+        if phase == DispatchPhase::Capture && !std::mem::replace(&mut asked, true) {
             crate::fast::retained::invalidate_retained_subtrees(window, &subtrees);
             cx.notify(current_view);
         }
