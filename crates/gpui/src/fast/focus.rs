@@ -72,6 +72,18 @@ impl FocusReads {
         }
         self.noted.set(self.noted.get() + 1);
     }
+
+    /// Whether `id` is asked about by [`MOST_VIEWS`], which are forgotten: the
+    /// window is about to be refreshed, and those still drawn ask again.
+    fn forget_if_shared(&mut self, id: FocusId) -> bool {
+        let views = self.views.get_mut();
+        let shared = views.get(id).is_some_and(|views| views.len() == MOST_VIEWS);
+        if shared {
+            views.remove(id);
+            self.noted.set(self.noted.get() - MOST_VIEWS);
+        }
+        shared
+    }
 }
 
 /// Whether `handle` is focused, for an element that tracks it.
@@ -109,11 +121,10 @@ pub(crate) fn moved(window: &mut Window, from: Option<FocusId>, cx: &mut App) {
     }
     let to = window.focus;
     let handles = [from, to.filter(|_| to != from)];
-    let shared = {
-        let views = window.retained_state.focus_reads.views.borrow();
-        let many = |id| views.get(id).is_some_and(|views| views.len() == MOST_VIEWS);
-        handles.into_iter().flatten().any(many)
-    };
+    let mut shared = false;
+    for id in handles.into_iter().flatten() {
+        shared |= window.retained_state.focus_reads.forget_if_shared(id);
+    }
     if shared {
         window.refresh();
     }

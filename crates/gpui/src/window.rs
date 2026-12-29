@@ -1242,7 +1242,7 @@ impl Frame {
             .unwrap_or_default()
     }
 
-    #[inline(never)] // its loop over every element state spills registers inside `draw`
+    #[inline(never)] // inside `draw`, `fast::focus`'s hooks cost its loop a register
     pub(crate) fn finish(&mut self, prev_frame: &mut Self) {
         for element_state_key in &self.accessed_element_states {
             if let Some((element_state_key, element_state)) =

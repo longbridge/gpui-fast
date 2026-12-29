@@ -14,6 +14,8 @@ use crate::{
     green, point, prelude::FluentBuilder as _, px, red, white, yellow,
 };
 
+crate::actions!(focus_test, [Act]);
+
 /// What a pane's `render` asks the window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Asks {
@@ -541,4 +543,253 @@ fn a_handle_many_views_ask_about_draws_all_of_them() {
     assert_eq!(renders.get(), 20);
     let noted = cx.update(|window, _| crate::fast::focus::noted(window));
     assert!(noted <= 8, "{noted} views noted");
+
+    // With one of them left, the move that draws the window again is the last.
+    let bystander = view.update(cx, |view, cx| {
+        view.0.truncate(1);
+        let row = cx.new(|cx| Row(cx.focus_handle(), Rc::new(Cell::new(0))));
+        view.0.push(row.clone());
+        cx.notify();
+        row.read(cx).1.clone()
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.blur(cx));
+    cx.run_until_parked();
+    bystander.set(0);
+    renders.set(0);
+    cx.update(|window, cx| window.focus(&handle, cx));
+    cx.run_until_parked();
+    assert_eq!((renders.get(), bystander.get()), (1, 0));
+}
+
+/// Views that asked about a handle one after the other, each gone before the
+/// next, do not add up to a handle many ask about.
+#[test]
+fn views_no_longer_drawn_do_not_make_a_handle_shared() {
+    struct Row(FocusHandle, Rc<Cell<usize>>);
+    impl Render for Row {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.1.set(self.1.get() + 1);
+            let focused = self.0.is_focused(window);
+            div()
+                .size(px(10.))
+                .bg(if focused { red() } else { yellow() })
+        }
+    }
+    struct Rows(Vec<Entity<Row>>);
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().children(self.0.iter().cloned())
+        }
+    }
+
+    let mut cx = TestAppContext::single();
+    let bystander = Rc::new(Cell::new(0));
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let (shared, other) = (cx.focus_handle(), cx.focus_handle());
+        Rows(vec![
+            cx.new(|_| Row(shared, Rc::default())),
+            cx.new(|_| Row(other, bystander.clone())),
+        ])
+    });
+    let handle = view.read_with(cx, |view, cx| view.0[0].read(cx).0.clone());
+    for _ in 0..40 {
+        view.update(cx, |view, cx| {
+            view.0[0] = cx.new(|_| Row(handle.clone(), Rc::default()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+    bystander.set(0);
+    cx.update(|window, cx| window.focus(&handle, cx));
+    cx.run_until_parked();
+    assert_eq!(bystander.get(), 0);
+}
+
+/// A view that asked about a handle, or for a binding, before either was drawn
+/// learns of it with the next move of the focus, as when that refreshed the
+/// window.
+#[test]
+fn what_was_not_drawn_yet_is_asked_about_again() {
+    struct Asker(FocusHandle, Rc<Cell<bool>>);
+    impl Render for Asker {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.1.set(window.is_action_available_in(&Act, &self.0, cx));
+            div().size(px(10.))
+        }
+    }
+    struct Target {
+        handle: FocusHandle,
+        shown: bool,
+    }
+    impl Render for Target {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(10.)).when(self.shown, |this| {
+                this.child(
+                    div()
+                        .size_full()
+                        .track_focus(&self.handle)
+                        .on_action(|_: &Act, _, _| {}),
+                )
+            })
+        }
+    }
+    struct Both(Entity<Asker>, Entity<Target>);
+    impl Render for Both {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().child(self.0.clone()).child(self.1.clone())
+        }
+    }
+
+    let mut cx = TestAppContext::single();
+    let available = Rc::new(Cell::new(false));
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let handle = cx.focus_handle();
+        Both(
+            cx.new(|_| Asker(handle.clone(), available.clone())),
+            cx.new(|_| Target {
+                handle,
+                shown: false,
+            }),
+        )
+    });
+    cx.run_until_parked();
+    let target = view.read_with(cx, |view, _| view.1.clone());
+    target.update(cx, |target, cx| {
+        target.shown = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!available.get());
+    let handle = target.read_with(cx, |target, _| target.handle.clone());
+    cx.update(|window, cx| window.focus(&handle, cx));
+    cx.run_until_parked();
+    assert!(available.get());
+}
+
+/// A view drawn in two places has one entry in the dispatch tree; the views
+/// around both of them are drawn again.
+#[test]
+fn a_view_drawn_twice_is_drawn_again_in_both_places() {
+    struct Shared(FocusHandle);
+    impl Render for Shared {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let focused = self.0.is_focused(window);
+            div()
+                .size(px(10.))
+                .bg(if focused { red() } else { yellow() })
+        }
+    }
+    struct Holder(Entity<Shared>);
+    impl Render for Holder {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(20.)).child(self.0.clone())
+        }
+    }
+    struct Holders(Entity<Holder>, Entity<Holder>);
+    impl Render for Holders {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().child(self.0.clone()).child(self.1.clone())
+        }
+    }
+
+    let mut cx = TestAppContext::single();
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let shared = cx.new(|cx| Shared(cx.focus_handle()));
+        let other = shared.clone();
+        Holders(cx.new(|_| Holder(shared)), cx.new(|_| Holder(other)))
+    });
+    cx.run_until_parked();
+    let handle = view.read_with(cx, |view, cx| view.0.read(cx).0.read(cx).0.clone());
+    cx.update(|window, cx| window.focus(&handle, cx));
+    cx.run_until_parked();
+    let fills = cx.update(|window, _| {
+        let quads = window.rendered_frame.scene.quads.iter();
+        quads.map(|quad| quad.background.solid).collect::<Vec<_>>()
+    });
+    assert_eq!(fills, [red(), red()]);
+}
+
+/// Keys that start a longer binding no longer show as pending once the focus
+/// moves.
+#[test]
+fn pending_keys_are_asked_for_again() {
+    struct Pending(FocusHandle, Rc<Cell<usize>>);
+    impl Render for Pending {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let keys = window.pending_input_keystrokes().map_or(0, <[_]>::len);
+            self.1.set(keys);
+            div().size(px(10.))
+        }
+    }
+
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| cx.bind_keys([crate::KeyBinding::new("a b", Act, None)]));
+    let pending = Rc::new(Cell::new(0));
+    let (view, cx) = cx.add_window_view(|_, cx| Pending(cx.focus_handle(), pending.clone()));
+    cx.simulate_keystrokes("a");
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(pending.get(), 1);
+    let handle = view.read_with(cx, |view, _| view.0.clone());
+    cx.update(|window, cx| window.focus(&handle, cx));
+    cx.run_until_parked();
+    assert_eq!(pending.get(), 0);
+}
+
+/// A hover read outside paint, of a hitbox of the last frame, is hidden by
+/// typing like one an element painted.
+#[test]
+fn a_hover_read_before_paint_is_hidden_by_typing() {
+    #[derive(Clone, Copy)]
+    enum At {
+        Render,
+        Prepaint,
+    }
+    struct Reader {
+        at: At,
+        hitbox: Rc<Cell<Option<crate::HitboxId>>>,
+        hovered: Rc<Cell<bool>>,
+    }
+    impl Render for Reader {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (at, hitbox, hovered) = (self.at, self.hitbox.clone(), self.hovered.clone());
+            let read = move |window: &Window| {
+                hovered.set(hitbox.get().is_some_and(|id| id.is_hovered(window)));
+            };
+            if matches!(at, At::Render) {
+                read(window);
+            }
+            let hitbox = self.hitbox.clone();
+            crate::canvas(
+                move |bounds, window, _| {
+                    if matches!(at, At::Prepaint) {
+                        read(window);
+                    }
+                    let inserted = window.insert_hitbox(bounds, crate::HitboxBehavior::Normal);
+                    hitbox.set(Some(inserted.id));
+                },
+                |_, _, _, _| {},
+            )
+            .size(px(20.))
+        }
+    }
+
+    for at in [At::Render, At::Prepaint] {
+        let mut cx = TestAppContext::single();
+        let hovered = Rc::new(Cell::new(false));
+        let (view, cx) = cx.add_window_view(|_, _| Reader {
+            at,
+            hitbox: Rc::default(),
+            hovered: hovered.clone(),
+        });
+        cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::default());
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(hovered.get());
+        cx.simulate_keystrokes("a");
+        assert!(!hovered.get());
+        cx.simulate_mouse_move(point(px(6.), px(5.)), None, Modifiers::default());
+        assert!(hovered.get());
+    }
 }
