@@ -39,6 +39,10 @@ use parking_lot::Mutex;
 
 #[path = "composition_capture.rs"]
 mod capture;
+#[path = "composition_window_move.rs"]
+mod window_move;
+
+pub(crate) use window_move::start as start_window_move;
 
 use capture::{
     PointerCapture, PointerOwner, PointerPhase, PointerRoute, lost_releases, route_pointer_event,
@@ -670,22 +674,6 @@ pub(crate) fn clear_pointer_capture(state: &Rc<Mutex<MacWindowState>>) {
 pub(crate) fn window_activation_changed(state: &Rc<Mutex<MacWindowState>>, active: bool) {
     if !active {
         clear_pointer_capture(state);
-    }
-}
-
-pub(crate) fn start_window_move(state: &Rc<Mutex<MacWindowState>>) {
-    let window = {
-        let state = state.lock();
-        if state.simple_fullscreen_state.is_some() {
-            return;
-        }
-        state.native_window
-    };
-    clear_pointer_capture(state);
-    unsafe {
-        let app: Id = msg_send![class!(NSApplication), sharedApplication];
-        let event: Id = msg_send![app, currentEvent];
-        let _: () = msg_send![window, performWindowDragWithEvent: event];
     }
 }
 
