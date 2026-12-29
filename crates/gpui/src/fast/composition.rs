@@ -657,7 +657,11 @@ pub(crate) fn finish_input(window: &mut Window) {
         });
         input.order.push((surface, native));
     }
-    for hitbox in &window.next_frame.hitboxes {
+    let hitboxes = crate::fast::beyond_window::bands::stacked_hitboxes(
+        &window.next_frame.hitboxes,
+        &window.next_frame.scene.fast_popups.hitboxes,
+    );
+    for hitbox in hitboxes {
         let surface = input
             .owners
             .get(&hitbox.id)

@@ -1213,7 +1213,12 @@ impl Frame {
         }
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
-        for hitbox in self.hitboxes.iter().rev() {
+        for hitbox in crate::fast::beyond_window::bands::stacked_hitboxes(
+            &self.hitboxes,
+            &self.scene.fast_popups.hitboxes,
+        )
+        .rev()
+        {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
             if bounds.contains(&position) {
                 hit_test.ids.push(hitbox.id);

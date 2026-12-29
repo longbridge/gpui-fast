@@ -17,7 +17,7 @@
 use std::ops::Range;
 
 use crate::{
-    Bounds, DrawOrder, MonochromeSprite, PaintSurface, PaintedPath, PolychromeSprite, Quad,
+    Bounds, DrawOrder, Hitbox, MonochromeSprite, PaintSurface, PaintedPath, PolychromeSprite, Quad,
     ScaledPixels, Scene, Shadow, SubpixelSprite, Underline, Window,
     window::{DrawPhase, PaintIndex, PrepaintStateIndex},
 };
@@ -238,6 +238,23 @@ pub(crate) fn switch_prepaint_to(window: &mut Window, band: u32) -> u32 {
 /// The band what is prepainted now goes in.
 pub(crate) fn prepaint_band(window: &Window) -> u32 {
     window.next_frame.scene.fast_popups.hitboxes.current()
+}
+
+/// A frame's hitboxes from the bottom one to the top one: the window's, then its popups'. The
+/// platform shows a popup above everything the window draws, so a layer the window defers at a
+/// higher priority, prepainted after the popup, is still under it.
+pub(crate) fn stacked_hitboxes<'a>(
+    hitboxes: &'a [Hitbox],
+    bands: &'a Starts,
+) -> impl DoubleEndedIterator<Item = &'a Hitbox> {
+    let drawn = move |in_popup: bool| {
+        hitboxes
+            .iter()
+            .enumerate()
+            .filter(move |(index, _)| (bands.band_at(*index) != 0) == in_popup)
+            .map(|(_, hitbox)| hitbox)
+    };
+    drawn(false).chain(drawn(true))
 }
 
 /// What [`enter_gap`] puts back.

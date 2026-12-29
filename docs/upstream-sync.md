@@ -322,7 +322,8 @@ No application-specific timeline policy belongs here.
   stays in the window's element tree, and its layout, hit testing, focus,
   actions and accessibility stay the window's; it paints into a band of the
   window's scene, which is handed to the platform to draw above the
-  window. A `deferred(..).beyond_window()`
+  window, so `Frame::hit_test` tries its hitboxes before the window's own
+  (one call), whatever their priorities. A `deferred(..).beyond_window()`
   inside such a layer is shown above it on a surface of its own; a plain
   `deferred` inside it stays in it. For the platform side, `gpui` exports
   `PlatformPopupHost` (whose `popup_room` takes the point a popup is
