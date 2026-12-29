@@ -80,23 +80,29 @@ impl Starts {
         }
     }
 
+    /// The first `len` items as the stretches each band holds, as
+    /// `(band, range)` in order.
+    pub(crate) fn ranges(
+        &self,
+        len: usize,
+    ) -> impl DoubleEndedIterator<Item = (u32, Range<usize>)> + '_ {
+        (0..=self.0.len()).filter_map(move |index| {
+            let (start, band) = match index.checked_sub(1) {
+                Some(switch) => self.0[switch],
+                None => (0, 0),
+            };
+            let end = self.0.get(index).map_or(len, |(next, _)| *next).min(len);
+            (start < end).then_some((band, start..end))
+        })
+    }
+
     /// Each stretch of the first `len` items that a popup's band holds, as
     /// `(band, range)` in order.
     pub(crate) fn popup_ranges(
         &self,
         len: usize,
     ) -> impl Iterator<Item = (u32, Range<usize>)> + '_ {
-        self.0
-            .iter()
-            .enumerate()
-            .filter_map(move |(index, (start, band))| {
-                let end = self
-                    .0
-                    .get(index + 1)
-                    .map_or(len, |(next, _)| *next)
-                    .min(len);
-                (*band != 0 && *start < end).then_some((*band, *start..end))
-            })
+        self.ranges(len).filter(|(band, _)| *band != 0)
     }
 
     /// Takes in the switches `previous` made within `range`, which the frame
@@ -243,18 +249,20 @@ pub(crate) fn prepaint_band(window: &Window) -> u32 {
 /// A frame's hitboxes from the bottom one to the top one: the window's, then its popups'. The
 /// platform shows a popup above everything the window draws, so a layer the window defers at a
 /// higher priority, prepainted after the popup, is still under it.
+///
+/// Every hit test walks all of them, so this goes by the stretches of the bands instead of
+/// looking up the band of each hitbox.
 pub(crate) fn stacked_hitboxes<'a>(
     hitboxes: &'a [Hitbox],
     bands: &'a Starts,
 ) -> impl DoubleEndedIterator<Item = &'a Hitbox> {
     let drawn = move |in_popup: bool| {
-        hitboxes
-            .iter()
-            .enumerate()
-            .filter(move |(index, _)| (bands.band_at(*index) != 0) == in_popup)
-            .map(|(_, hitbox)| hitbox)
+        bands
+            .ranges(hitboxes.len())
+            .filter(move |(band, _)| (*band != 0) == in_popup)
+            .map(move |(_, range)| &hitboxes[range])
     };
-    drawn(false).chain(drawn(true))
+    drawn(false).chain(drawn(true)).flatten()
 }
 
 /// What [`enter_gap`] puts back.
@@ -378,6 +386,16 @@ mod tests {
         assert_eq!(starts.band_at(4), 2);
         assert_eq!(starts.band_at(5), 0);
         assert_eq!(starts.popup_ranges(9).collect::<Vec<_>>(), vec![(2, 3..5)]);
+        assert_eq!(
+            starts.ranges(9).collect::<Vec<_>>(),
+            vec![(0, 0..3), (2, 3..5), (0, 5..9)]
+        );
+        // The switches past the end hold nothing.
+        assert_eq!(starts.ranges(3).collect::<Vec<_>>(), vec![(0, 0..3)]);
+        assert_eq!(
+            Starts::default().ranges(9).collect::<Vec<_>>(),
+            vec![(0, 0..9)]
+        );
     }
 
     #[test]
