@@ -18,7 +18,8 @@
 
 use std::cell::{Cell, RefCell};
 
-use slotmap::SecondaryMap;
+use gpui_util::collections::FxHashMap;
+use slotmap::{Key as _, SecondaryMap};
 use smallvec::SmallVec;
 
 use crate::{App, EntityId, FocusHandle, FocusId, Window, window::DrawPhase};
@@ -34,8 +35,13 @@ const MOST_VIEWS: usize = 8;
 /// The views that asked whether a focus handle is focused as they were drawn.
 #[derive(Default)]
 pub(crate) struct FocusReads {
-    views: RefCell<SecondaryMap<FocusId, Views>>,
-    /// How many views `views` holds over all handles.
+    /// The first view that asked about each handle: most are asked about by
+    /// one, frame after frame. A null id once [`MOST_VIEWS`] did, and no more
+    /// are noted.
+    first: RefCell<SecondaryMap<FocusId, EntityId>>,
+    /// The other views, for the few handles that have any.
+    others: RefCell<FxHashMap<FocusId, Vec<EntityId>>>,
+    /// How many views are held over all handles.
     noted: Cell<usize>,
     /// How many of them to [`sweep`] at, or 0 to sweep before the next frame.
     sweep_at: Cell<usize>,
@@ -44,73 +50,49 @@ pub(crate) struct FocusReads {
     moved_mid_frame: bool,
 }
 
-/// The views that asked about one handle. Never empty in [`FocusReads`].
-struct Views {
-    /// The first of them: most handles are asked about by one view, frame
-    /// after frame.
-    first: EntityId,
-    /// Whether there are [`MOST_VIEWS`], and no more are noted.
-    shared: bool,
-    others: SmallVec<[EntityId; 1]>,
-}
-
-impl Views {
-    fn len(&self) -> usize {
-        1 + self.others.len()
-    }
-
-    /// Keeps the views `keep` returns true for, and returns whether any is.
-    fn retain(&mut self, keep: impl Fn(&EntityId) -> bool) -> bool {
-        self.others.retain(|view| keep(view));
-        if !keep(&self.first) {
-            let Some(view) = self.others.pop() else {
-                return false;
-            };
-            self.first = view;
-        }
-        true
-    }
-}
-
 impl FocusReads {
     #[inline(always)]
     fn knows(&self, id: FocusId, view: EntityId) -> bool {
-        let views = self.views.borrow();
-        matches!(views.get(id), Some(views) if views.first == view || views.shared)
+        let first = self.first.borrow();
+        matches!(first.get(id), Some(first) if *first == view || first.is_null())
     }
 
+    /// Notes a view that [`Self::knows`] does not know, which may be one of
+    /// the others.
     fn note(&self, id: FocusId, view: EntityId) {
-        let mut views = self.views.borrow_mut();
-        match views.get_mut(id) {
-            Some(views) if views.others.contains(&view) => return,
-            Some(views) => {
-                views.others.push(view);
-                views.shared = views.len() == MOST_VIEWS;
-                // Views no longer drawn must not add up to `MOST_VIEWS`.
-                if views.len() > MOST_VIEWS / 2 {
-                    self.sweep_at.set(0);
-                }
+        let mut first = self.first.borrow_mut();
+        if let Some(first) = first.get_mut(id) {
+            let mut all_others = self.others.borrow_mut();
+            let others = all_others.entry(id).or_default();
+            if others.contains(&view) {
+                return;
             }
-            None => {
-                let views_of_id = Views {
-                    first: view,
-                    shared: false,
-                    others: SmallVec::new(),
-                };
-                views.insert(id, views_of_id);
+            others.push(view);
+            let views = 1 + others.len();
+            if views == MOST_VIEWS {
+                *first = EntityId::null();
+                all_others.remove(&id);
+                self.noted.set(self.noted.get() + 2 - MOST_VIEWS);
+                return;
             }
+            // Views no longer drawn must not add up to `MOST_VIEWS`.
+            if views > MOST_VIEWS / 2 {
+                self.sweep_at.set(0);
+            }
+        } else {
+            first.insert(id, view);
         }
         self.noted.set(self.noted.get() + 1);
     }
 
-    /// Whether `id` is asked about by [`MOST_VIEWS`], which are forgotten: the
+    /// Whether `id` is asked about by [`MOST_VIEWS`], which is forgotten: the
     /// window is about to be refreshed, and those still drawn ask again.
     fn forget_if_shared(&mut self, id: FocusId) -> bool {
-        let views = self.views.get_mut();
-        let shared = views.get(id).is_some_and(|views| views.shared);
+        let first = self.first.get_mut();
+        let shared = first.get(id).is_some_and(|first| first.is_null());
         if shared {
-            views.remove(id);
-            self.noted.set(self.noted.get() - MOST_VIEWS);
+            first.remove(id);
+            self.noted.set(self.noted.get() - 1);
         }
         shared
     }
@@ -223,9 +205,10 @@ pub(crate) fn draw_again(window: &Window) {
 /// Adds to `views` those that asked whether `id` is focused, and those holding
 /// an element that tracks it.
 fn add_views_reading(window: &Window, id: FocusId, views: &mut SmallVec<[EntityId; 8]>) {
-    if let Some(asked) = window.retained_state.focus_reads.views.borrow().get(id) {
-        views.push(asked.first);
-        views.extend_from_slice(&asked.others);
+    let reads = &window.retained_state.focus_reads;
+    views.extend(reads.first.borrow().get(id).copied());
+    if let Some(others) = reads.others.borrow().get(&id) {
+        views.extend_from_slice(others);
     }
     let tree = &window.rendered_frame.dispatch_tree;
     for node in tree.nodes.iter().filter(|node| node.focus_id == Some(id)) {
@@ -249,14 +232,27 @@ pub(crate) fn sweep(window: &mut Window, cx: &App) {
 #[inline(never)]
 fn sweep_noted(window: &mut Window, cx: &App) {
     let reads = &mut window.retained_state.focus_reads;
-    let views = reads.views.get_mut();
+    let (first, others) = (reads.first.get_mut(), reads.others.get_mut());
     let handles = cx.focus_handles.read();
     let drawn = &window.rendered_frame.dispatch_tree.view_node_ids;
-    views.retain(|id, views| {
-        handles.handles.contains_key(id)
-            && (views.shared || views.retain(|view| drawn.contains_key(view)))
+    others.retain(|id, views| {
+        views.retain(|view| drawn.contains_key(view));
+        handles.handles.contains_key(*id)
     });
-    let noted = views.values().map(|views| views.len()).sum();
+    first.retain(|id, first| {
+        if !handles.handles.contains_key(id) {
+            return false;
+        }
+        if !first.is_null() && !drawn.contains_key(first) {
+            let Some(view) = others.get_mut(&id).and_then(Vec::pop) else {
+                return false;
+            };
+            *first = view;
+        }
+        true
+    });
+    others.retain(|_, views| !views.is_empty());
+    let noted = first.len() + others.values().map(Vec::len).sum::<usize>();
     reads.noted.set(noted);
     reads.sweep_at.set((noted * 2).max(SWEEP_AT_LEAST));
 }

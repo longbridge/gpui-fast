@@ -1177,26 +1177,16 @@ impl Window {
         };
         let end = self.paint_index();
         let all = &self.retained_state.hover_dependencies[recording.hovers_start..hovers_end];
-        let mut own = Vec::new();
-        let mut cursor = recording.hovers_start;
-        for range in &nested {
-            if range.start > cursor {
-                own.extend_from_slice(&self.retained_state.hover_dependencies[cursor..range.start]);
-            }
-            cursor = cursor.max(range.end);
-        }
-        if hovers_end > cursor {
-            own.extend_from_slice(&self.retained_state.hover_dependencies[cursor..hovers_end]);
-        }
         let hovers: Rc<[(HitboxId, bool)]> = if all.is_empty() {
             self.retained_state.no_hovers.clone()
         } else {
             all.into()
         };
-        let own = if own.is_empty() {
-            self.retained_state.no_hovers.clone()
+        // With nothing nested in it, the subtree asked about all of them itself.
+        let own = if nested.is_empty() {
+            hovers.clone()
         } else {
-            own.into()
+            self.hovers_outside(&nested, recording.hovers_start..hovers_end)
         };
         let record = &mut self.next_frame.retained.records[index];
         record.paint_range = recording.start..end;
@@ -1213,6 +1203,31 @@ impl Window {
         record.own_hovers = own;
         record.dependencies = record.dependencies.union(&dependencies.all);
         record.own_dependencies = record.own_dependencies.union(&dependencies.own);
+    }
+
+    /// The hovers in `range` of `hover_dependencies` that none of `nested`,
+    /// which are in order, holds.
+    fn hovers_outside(
+        &self,
+        nested: &[Range<usize>],
+        range: Range<usize>,
+    ) -> Rc<[(HitboxId, bool)]> {
+        let hovers = &self.retained_state.hover_dependencies;
+        let mut own = Vec::new();
+        let mut cursor = range.start;
+        for nested in nested {
+            if nested.start > cursor {
+                own.extend_from_slice(&hovers[cursor..nested.start]);
+            }
+            cursor = cursor.max(nested.end);
+        }
+        if range.end > cursor {
+            own.extend_from_slice(&hovers[cursor..range.end]);
+        }
+        if own.is_empty() {
+            return self.retained_state.no_hovers.clone();
+        }
+        own.into()
     }
 
     /// Takes the hovers read since the last call into `hover_dependencies`,
