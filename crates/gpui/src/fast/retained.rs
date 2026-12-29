@@ -287,9 +287,18 @@ pub(crate) struct RetainedState {
     pub(crate) splice_keys: FxHashSet<u64>,
     /// A splice may retry prepaint, so its replay must leave the source intact.
     pub(crate) retryable_splice: bool,
+    /// Monotonic id for speculative `splice_prepaint` attempts in this window.
+    pub(crate) splice_token: u64,
+    /// Active speculative splice token (`0` outside `splice_prepaint`), stamped
+    /// onto newly created layer prepaint frames so rollback can drop them
+    /// without per-frame undo bookkeeping.
+    pub(crate) active_splice_token: u64,
     /// Layer changes in retryable prepaint, in order. A nested splice
     /// checkpoints the same log so its caller can undo a successful carry.
     pub(crate) splice_layer_undo: Vec<crate::fast::layers::reuse::UndoPrepaint>,
+    /// Saved per-row prepaint ranges referenced by `splice_layer_undo` entries,
+    /// reused across frames to avoid per-frame heap allocations.
+    pub(crate) splice_row_prepaints: Vec<(usize, Range<PrepaintStateIndex>)>,
     /// Where in the write generation each view rendered this frame began to
     /// render: what it writes from then on is part of building it, not a
     /// change of what it read. See [`note_rendering`].
@@ -323,7 +332,10 @@ impl RetainedState {
             view_retention: std::env::var("GPUI_VIEW_RETENTION").map_or(true, |value| value != "0"),
             splice_keys: FxHashSet::default(),
             retryable_splice: false,
+            splice_token: 0,
+            active_splice_token: 0,
             splice_layer_undo: Vec::new(),
+            splice_row_prepaints: Vec::new(),
             rendering_since: FxHashMap::default(),
             render_writes: FxHashMap::default(),
             installed_input_focus: None,
