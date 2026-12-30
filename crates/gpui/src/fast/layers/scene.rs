@@ -445,6 +445,9 @@ fn move_with_clip(
             mv(&mut sprite.bounds);
             mask(&mut sprite.content_mask.bounds);
             translate_transformation(&mut sprite.transformation, delta);
+            // It names an animation of the scene it leaves, which in another
+            // scene would be a different one.
+            sprite.animation = crate::scene::SpriteAnimationId::NONE;
         }
         Primitive::SubpixelSprite(sprite) => {
             mv(&mut sprite.bounds);

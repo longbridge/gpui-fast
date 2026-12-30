@@ -1107,15 +1107,11 @@ pub struct MonochromeSprite {
 /// instance layout unchanged on every backend; renderers ignore it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct SpriteAnimationId(u32);
+pub struct SpriteAnimationId(pub(crate) u32);
 
 impl SpriteAnimationId {
     /// No animation.
     pub const NONE: Self = Self(u32::MAX);
-
-    pub(crate) fn index(self) -> usize {
-        self.0 as usize
-    }
 }
 
 impl Default for SpriteAnimationId {

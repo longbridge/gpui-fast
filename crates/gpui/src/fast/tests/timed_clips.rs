@@ -5,9 +5,9 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use crate::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Scene,
-    StyleRefinement, Styled as _, TestAppContext, TimedTransformation, Transformation,
-    VisualTestContext, Window, div, px, red, svg,
+    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Scene, ScrollDelta,
+    ScrollWheelEvent, StyleRefinement, Styled as _, TestAppContext, TimedTransformation,
+    Transformation, VisualTestContext, Window, div, point, px, red, svg, uniform_list, white,
 };
 
 const SQUARE_SVG: &[u8] =
@@ -206,5 +206,90 @@ fn a_replayed_view_keeps_its_timed_transformations(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
         check(cx, seconds, &periods);
+    }
+}
+
+/// A spinner above a list whose row has one of its own, with a clip around
+/// the list or beside it.
+struct Listed {
+    clipped: bool,
+}
+
+impl Render for Listed {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let rows = uniform_list("rows", 40, |range, _, _| {
+            range
+                .map(|row| {
+                    let line = div().h(px(20.)).bg(red());
+                    if row == 2 {
+                        line.child(spinner(18., 8))
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .size(px(100.));
+        let page = div().size_full().bg(white()).child(spinner(16., 4));
+        if self.clipped {
+            page.child(div().rounded(px(12.)).overflow_hidden().child(rows))
+        } else {
+            page.child(rows).child(clip().child(still(20.)))
+        }
+    }
+}
+
+/// The rows of a scrolled list are painted into scenes of their own, whose
+/// animations are numbered apart from the window's.
+#[crate::test]
+fn a_spinner_in_a_list_row_does_not_take_the_place_of_another(cx: &mut TestAppContext) {
+    if !crate::fast::layers::COMPILED {
+        return;
+    }
+    for clipped in [false, true] {
+        let (_, cx) = cx.add_window_view(|_, _| Listed { clipped });
+        cx.run_until_parked();
+        let start = cx.update(|_, cx| cx.background_executor().now() - cx.synced_animation_epoch);
+        let mut seconds = start.as_secs_f32();
+        for _ in 0..5 {
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(px(20.), px(50.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-2.))),
+                ..Default::default()
+            });
+            cx.executor().advance_clock(Duration::from_millis(500));
+            seconds += 0.5;
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.advance_scene_animations(cx);
+                let scene = &window.rendered_frame.scene;
+                let (width, [sin, cos]) = turns(scene)[0];
+                assert_eq!(width, 16. * window.scale_factor());
+                let angle = seconds * FRAC_PI_2;
+                assert!((sin - angle.sin()).abs() < 1e-4, "clipped: {clipped}");
+                assert!((cos - angle.cos()).abs() < 1e-4, "clipped: {clipped}");
+                check_centers(scene);
+            });
+        }
+        cx.update(|window, _| {
+            let mut layers = window.fast_layers.layers.values();
+            assert!(layers.any(|layer| layer.rows.list && layer.record.is_some()));
+        });
+    }
+}
+
+/// Checks that every sprite `scene` draws turns about its own center.
+fn check_centers(scene: &Scene) {
+    for sprite in &scene.monochrome_sprites {
+        let center = sprite.bounds.center();
+        let [[a, b], [c, d]] = sprite.transformation.rotation_scale;
+        let [x, y] = sprite.transformation.translation;
+        assert!((a * center.x.0 + b * center.y.0 + x - center.x.0).abs() < 1e-2);
+        assert!((c * center.x.0 + d * center.y.0 + y - center.y.0).abs() < 1e-2);
+    }
+    for frame in &scene.layers.frames {
+        if let Some(clip) = frame.content.scene() {
+            check_centers(clip);
+        }
     }
 }

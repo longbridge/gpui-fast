@@ -141,7 +141,7 @@ pub(crate) fn compile(scene: &mut Scene) {
             }
             PaintOperation::Primitive(Primitive::MonochromeSprite(sprite))
                 if stack.len() > 1
-                    && let Some(animation) = animations.get(sprite.animation.index()) =>
+                    && let Some(animation) = animations.get(sprite.animation.0 as usize) =>
             {
                 // Each clip scene moves the sprites it draws.
                 scene.fast_rounded_clip.animated = true;
