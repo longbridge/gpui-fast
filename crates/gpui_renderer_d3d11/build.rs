@@ -2,6 +2,9 @@
 
 #[path = "src/fast/rounded_clip_shader_build.rs"]
 mod fast_rounded_clip_shader;
+#[cfg(not(windows))]
+#[path = "src/fast/shader_build.rs"]
+mod fast_shader_build;
 
 use std::{
     env, fs,
@@ -55,7 +58,7 @@ fn main() {
         #[cfg(not(windows))]
         if debug_assertions {
             write_placeholder_shaders(&out_dir);
-        } else {
+        } else if !crate::fast_shader_build::compile_shaders(&out_dir) {
             panic!(
                 "Release builds for Windows compile shaders with fxc.exe, which only runs on Windows. \
                  Set GPUI_SHADERS_DIR to a directory containing the .cso files from gpui_renderer_d3d11's \
