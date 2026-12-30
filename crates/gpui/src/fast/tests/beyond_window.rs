@@ -1622,3 +1622,110 @@ fn where_the_platform_places_popups_a_moved_frame_stays_on_device_pixels(cx: &mu
         assert!(on_device_pixels(bounds), "moved {moved}: {bounds:?}");
     }
 }
+
+/// A menu under a toast: both deferred, over the same place, the toast at a
+/// higher priority.
+struct MenuUnderToast {
+    menu_clicks: Rc<Cell<usize>>,
+    toast_clicks: Rc<Cell<usize>>,
+}
+
+impl Render for MenuUnderToast {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let menu_clicks = self.menu_clicks.clone();
+        let toast_clicks = self.toast_clicks.clone();
+        let menu = div()
+            .id("menu")
+            .size(px(100.))
+            .bg(rgb(MENU))
+            .occlude()
+            .on_click(move |_, _, _| menu_clicks.set(menu_clicks.get() + 1));
+        let toast = div()
+            .id("toast")
+            .w(px(200.))
+            .h(px(60.))
+            .bg(rgb(BACKDROP))
+            .occlude()
+            .on_click(move |_, _, _| toast_clicks.set(toast_clicks.get() + 1));
+        div()
+            .size_full()
+            .child(
+                deferred(anchored().position(point(px(20.), px(20.))).child(menu))
+                    .with_priority(1)
+                    .beyond_window(),
+            )
+            .child(
+                deferred(anchored().position(point(px(20.), px(20.))).child(toast))
+                    .with_priority(2),
+            )
+    }
+}
+
+/// Clicks at `at` with the menu shown beyond the window or in it, and gives
+/// how many clicks the menu and the toast got.
+fn click_menu_under_toast(
+    cx: &mut TestAppContext,
+    beyond: bool,
+    at: crate::Point<Pixels>,
+) -> (usize, usize) {
+    let menu_clicks = Rc::new(Cell::new(0));
+    let toast_clicks = Rc::new(Cell::new(0));
+    let window = cx.add_window({
+        let menu_clicks = menu_clicks.clone();
+        let toast_clicks = toast_clicks.clone();
+        move |window, _| {
+            window.simulate_popup_room(beyond.then(room));
+            MenuUnderToast {
+                menu_clicks,
+                toast_clicks,
+            }
+        }
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        crate::fast::composition::present(window);
+        assert_eq!(
+            with_host(window, |host| host.shown.len()),
+            usize::from(beyond)
+        );
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: at,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(crate::MouseUpEvent {
+                button: MouseButton::Left,
+                position: at,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    (menu_clicks.get(), toast_clicks.get())
+}
+
+#[crate::test]
+fn a_popup_beyond_the_window_is_hit_before_a_layer_of_higher_priority(cx: &mut TestAppContext) {
+    let over_both = point(px(40.), px(40.));
+    // The platform shows the popup above the whole window, the toast included.
+    assert_eq!(click_menu_under_toast(cx, true, over_both), (1, 0));
+    // Beside the popup, the toast still gets its clicks.
+    let toast_only = point(px(160.), px(40.));
+    assert_eq!(click_menu_under_toast(cx, true, toast_only), (0, 1));
+    // Drawn in the window, the menu is under the toast.
+    assert_eq!(click_menu_under_toast(cx, false, over_both), (0, 1));
+}

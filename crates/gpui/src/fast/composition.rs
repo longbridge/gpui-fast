@@ -657,33 +657,39 @@ pub(crate) fn finish_input(window: &mut Window) {
         });
         input.order.push((surface, native));
     }
-    for hitbox in &window.next_frame.hitboxes {
-        let surface = input
-            .owners
-            .get(&hitbox.id)
-            .or_else(|| {
-                window
-                    .rendered_frame
-                    .fast_composition_input
-                    .owners
-                    .get(&hitbox.id)
-            })
-            .copied()
-            .unwrap_or(state.base_surface);
-        if !matches!(state.tree.kind(surface), Ok(CompositionSurfaceKind::Gpui)) {
-            continue;
-        }
-        if surface != state.base_surface {
-            input.owners.insert(hitbox.id, surface);
-        }
-        let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-        let Some(bounds) = input_bounds(&state, surface, bounds, scale) else {
-            continue;
-        };
-        if !bounds.is_empty() {
-            let mut clipped = hitbox.clone();
-            clipped.bounds = bounds;
-            input.hitboxes.entry(surface).or_default().push(clipped);
+    let stacked = crate::fast::beyond_window::bands::stacked_slices(
+        &window.next_frame.hitboxes,
+        &window.next_frame.scene.fast_popups.hitboxes,
+    );
+    for hitboxes in stacked {
+        for hitbox in hitboxes {
+            let surface = input
+                .owners
+                .get(&hitbox.id)
+                .or_else(|| {
+                    window
+                        .rendered_frame
+                        .fast_composition_input
+                        .owners
+                        .get(&hitbox.id)
+                })
+                .copied()
+                .unwrap_or(state.base_surface);
+            if !matches!(state.tree.kind(surface), Ok(CompositionSurfaceKind::Gpui)) {
+                continue;
+            }
+            if surface != state.base_surface {
+                input.owners.insert(hitbox.id, surface);
+            }
+            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+            let Some(bounds) = input_bounds(&state, surface, bounds, scale) else {
+                continue;
+            };
+            if !bounds.is_empty() {
+                let mut clipped = hitbox.clone();
+                clipped.bounds = bounds;
+                input.hitboxes.entry(surface).or_default().push(clipped);
+            }
         }
     }
 }
