@@ -221,6 +221,14 @@ impl LayerContent {
         }
     }
 
+    /// [`Self::scene`], to change it, while nothing else shares it.
+    pub(crate) fn scene_mut(&mut self) -> Option<&mut Scene> {
+        match Rc::get_mut(&mut self.parts)? {
+            [LayerPart::Scene { scene, .. }] => Rc::get_mut(scene),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn parts(&self) -> &[LayerPart] {
         &self.parts

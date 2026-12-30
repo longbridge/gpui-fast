@@ -8,12 +8,12 @@
 //! Renderers evaluate the independent padding edges in colour fragments;
 //! rounded groups do not allocate intermediate render targets.
 
-use std::mem;
+use std::{mem, time::Duration};
 
 use crate::fast::rounded_clip::{ClipOperation, Shape};
 use crate::{
     AtlasTextureId, AtlasTextureKind, AtlasTile, ContentMask, LayerContent, LayerFrame, LayerKey,
-    PolychromeSprite, Rgba, ScaledPixels, Scene, TileId, bounds_tree::BoundsTree,
+    PolychromeSprite, Primitive, Rgba, ScaledPixels, Scene, TileId, bounds_tree::BoundsTree,
     scene::PaintOperation,
 };
 
@@ -31,6 +31,13 @@ pub(crate) fn compile(scene: &mut Scene) {
     scene.native_views.sort_by_key(|view| view.order);
     scene.keep_first_painted_native_views();
     let operations = mem::take(&mut scene.paint_operations);
+    // The operations name animations by their place in this list, and are
+    // replayed from the compiled scene, so the root keeps the list whole. The
+    // places of the root's own sprites are found again when it is finished.
+    let mut animations = mem::take(&mut scene.animations);
+    for animation in &mut animations {
+        animation.sprite_index = usize::MAX;
+    }
     let layers: Vec<LayerFrame> = scene
         .layers
         .frames
@@ -121,7 +128,7 @@ pub(crate) fn compile(scene: &mut Scene) {
                     },
                 });
             }
-            PaintOperation::Primitive(crate::Primitive::NativeView(view)) => {
+            PaintOperation::Primitive(Primitive::NativeView(view)) => {
                 // AppKit hosts one occurrence of each view. Keep its first paint
                 // across sibling clip groups as well as within any one scene.
                 if scene
@@ -131,6 +138,20 @@ pub(crate) fn compile(scene: &mut Scene) {
                 {
                     stack.last_mut().unwrap().insert_primitive(*view);
                 }
+            }
+            PaintOperation::Primitive(Primitive::MonochromeSprite(sprite))
+                if stack.len() > 1
+                    && let Some(animation) = animations.get(sprite.animation.index()) =>
+            {
+                // Each clip scene moves the sprites it draws.
+                scene.fast_rounded_clip.animated = true;
+                for clip in &mut stack[1..] {
+                    clip.fast_rounded_clip.animated = true;
+                }
+                stack
+                    .last_mut()
+                    .unwrap()
+                    .insert_animated_sprite(*sprite, *animation);
             }
             PaintOperation::Primitive(primitive) => stack
                 .last_mut()
@@ -150,6 +171,7 @@ pub(crate) fn compile(scene: &mut Scene) {
     let mut replayed = mem::replace(&mut compiled.paint_operations, operations);
     replayed.clear();
     compiled.fast_popups = popups;
+    compiled.animations = animations;
     compiled.fast_rounded_clip = mem::take(&mut scene.fast_rounded_clip);
     // The scene keeps the tree it was painted with, for the next paint.
     let root = mem::replace(
@@ -183,6 +205,24 @@ pub(crate) fn compile(scene: &mut Scene) {
     compiled.fast_rounded_clip.compiled = true;
     compiled.sort_scratch = mem::take(&mut scene.sort_scratch);
     *scene = compiled;
+}
+
+/// Moves the animated sprites in the clip groups of `scene`, as
+/// [`Scene::advance_animations`] moves the ones it draws itself.
+pub(crate) fn advance_animations(scene: &mut Scene, elapsed: Duration) {
+    if !scene.fast_rounded_clip.animated {
+        return;
+    }
+    for frame in &mut scene.layers.frames {
+        if frame.tile_size != 0 || frame.key == GEOMETRY_KEY {
+            continue;
+        }
+        let clip = frame.content.scene_mut();
+        debug_assert!(clip.is_some(), "a clip group is only held by its scene");
+        if let Some(clip) = clip {
+            clip.advance_animations(elapsed);
+        }
+    }
 }
 
 /// Give `root` the primitive vectors of `scene`, emptied. The window clears
