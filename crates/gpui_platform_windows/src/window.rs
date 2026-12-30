@@ -605,6 +605,7 @@ impl WindowsWindow {
             restore_bounds,
             fullscreen: fullscreen.then_some(windowed),
         };
+        let _creating = unsafe { crate::fast::creation::Creating::from(&raw mut context) };
         let creation_result = unsafe {
             CreateWindowExW(
                 dwexstyle,
@@ -1676,9 +1677,10 @@ unsafe extern "system" fn window_procedure(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        let window_params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
-        let window_creation_context = window_params.lpCreateParams as *mut WindowCreateContext;
-        let window_creation_context = unsafe { &mut *window_creation_context };
+        let context = unsafe { crate::fast::creation::take_context(hwnd) };
+        let Some(window_creation_context): Option<&mut WindowCreateContext> = context else {
+            return LRESULT(0);
+        };
         return match WindowsWindowInner::new(window_creation_context, hwnd) {
             Ok(window_state) => {
                 let weak = Box::new(Rc::downgrade(&window_state));

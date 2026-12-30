@@ -12,6 +12,7 @@ pub(crate) mod backdrop;
 pub(crate) mod caption_buttons;
 pub(crate) mod class_names;
 pub(crate) mod composition;
+pub(crate) mod creation;
 pub(crate) mod device_recovery;
 pub(crate) mod device_wake;
 pub(crate) mod drop_target_helper;
