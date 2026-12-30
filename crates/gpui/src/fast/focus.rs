@@ -22,7 +22,9 @@ use gpui_util::collections::FxHashMap;
 use slotmap::{Key as _, SecondaryMap};
 use smallvec::SmallVec;
 
-use crate::{App, EntityId, FocusHandle, FocusId, Window, window::DrawPhase};
+use crate::{
+    App, EntityId, FocusHandle, FocusId, Window, fast::retained::PaintStatus, window::DrawPhase,
+};
 
 /// How many views are noted before those no longer drawn are dropped.
 const SWEEP_AT_LEAST: usize = 256;
@@ -48,10 +50,10 @@ pub(crate) struct FocusReads {
     /// Whether the focus moved in the middle of a frame, which then holds
     /// elements drawn for either focus. The next move refreshes the window.
     moved_mid_frame: bool,
-    /// The most views that asked about the handles of one move of the focus since
-    /// the last frame, or `None` when neither the focus nor the modality changed.
-    /// See [`refresh_if_most_changed`].
-    pub(crate) asked_anew: Option<usize>,
+    /// The views to draw again for the moves of the focus since the last frame,
+    /// or `None` when neither the focus nor the modality changed. See
+    /// [`refresh_if_most_changed`].
+    pub(crate) asked_anew: Option<SmallVec<[EntityId; 8]>>,
 }
 
 impl FocusReads {
@@ -163,18 +165,14 @@ pub(crate) fn moved(window: &mut Window, from: Option<FocusId>, cx: &mut App) {
     }
     // The focus also moves when the view that held it is released.
     views.retain(|view| cx.entities.is_alive(*view));
-    // One that tracks both handles is one view.
-    views.sort_unstable();
-    views.dedup();
     crate::fast::dependencies::views_changed(&views, cx);
-    let asked = views.len();
+    draw_again(window, &views);
     window
         .invalidator
         .inner
         .borrow_mut()
         .dirty_views
         .extend(views);
-    draw_again(window, asked);
 }
 
 /// Notes that focus-lost listeners moved the focus away from `from`, which the
@@ -201,11 +199,12 @@ pub(crate) fn refresh_if_untold(window: &mut Window) -> bool {
     untold
 }
 
-/// Schedules a frame that draws again only the views that changed, `views` of
-/// them known already.
-pub(crate) fn draw_again(window: &mut Window, views: usize) {
-    let asked_anew = &mut window.retained_state.focus_reads.asked_anew;
-    *asked_anew = Some(asked_anew.unwrap_or(0).max(views));
+/// Schedules a frame that draws again only the views that changed, `views` and
+/// those found as it starts.
+pub(crate) fn draw_again(window: &mut Window, views: &[EntityId]) {
+    let reads = &mut window.retained_state.focus_reads;
+    let asked_anew = reads.asked_anew.get_or_insert_default();
+    asked_anew.extend_from_slice(views);
     window.invalidator.set_dirty(
         true,
         #[cfg(feature = "profiler")]
@@ -214,14 +213,50 @@ pub(crate) fn draw_again(window: &mut Window, views: usize) {
 }
 
 /// Refreshes the window for a frame that a move of the focus or a change of
-/// modality has build `changed` views again, when those are nearly all of them:
-/// fitting each into the last frame then costs more than what is kept of it
-/// saves. With 50 views of 20 buttons the two are even at nine in ten.
+/// modality has build views again, those in `asked` and `changed`, when they
+/// painted nearly all of the last frame: fitting each into it then costs more
+/// than what is kept of it saves. With 50 views of 20 buttons the two are even
+/// at nine in ten.
 #[cold]
 #[inline(never)]
-pub(crate) fn refresh_if_most_changed(window: &mut Window, changed: usize) {
-    let drawn = window.rendered_frame.dispatch_tree.view_node_ids.len();
-    if changed * 10 >= drawn * 9 {
+pub(crate) fn refresh_if_most_changed(
+    window: &mut Window,
+    mut asked: SmallVec<[EntityId; 8]>,
+    changed: &[EntityId],
+) {
+    asked.extend_from_slice(changed);
+    asked.sort_unstable();
+    let records = &window.rendered_frame.retained.records;
+    let painted = |index: usize| {
+        let record = &records[index];
+        if matches!(record.paint, PaintStatus::Unpainted) {
+            return 0;
+        }
+        record.paint_range.end.scene_index - record.paint_range.start.scene_index
+    };
+    let mut again = 0usize;
+    // Until where each view the walk is in reaches, innermost last, and
+    // whether it is built again.
+    let mut open = SmallVec::<[(usize, bool); 8]>::new();
+    for (index, record) in records.iter().enumerate() {
+        let Some(view) = crate::fast::splice::view_entity(&record.id) else {
+            continue;
+        };
+        while open.last().is_some_and(|(until, _)| index > *until) {
+            open.pop();
+        }
+        // What a view paints is not painted by the view around it, whose range
+        // holds it unless it is in a deferred draw.
+        let around = open.last().is_some_and(|(_, again)| *again);
+        let itself = asked.binary_search(&view).is_ok();
+        match (around, itself) {
+            (false, true) => again += painted(index),
+            (true, false) => again = again.saturating_sub(painted(index)),
+            _ => {}
+        }
+        open.push((index + record.nested, itself));
+    }
+    if again * 10 >= window.rendered_frame.scene.len() * 9 {
         window.refreshing = true;
     }
 }

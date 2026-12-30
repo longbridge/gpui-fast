@@ -1339,7 +1339,7 @@ impl Window {
             changed.push(entity);
         }
         if let Some(asked) = asked_anew {
-            crate::fast::focus::refresh_if_most_changed(self, asked.max(changed.len()));
+            crate::fast::focus::refresh_if_most_changed(self, asked, &changed);
         }
         // As a notification marks a view and the views around it.
         for entity in changed {

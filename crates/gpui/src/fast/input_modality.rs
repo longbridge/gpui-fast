@@ -42,7 +42,7 @@ pub(crate) fn changed(window: &mut Window, from: InputModality, cx: &mut App) {
         return;
     }
     window.retained_state.modality_changed = true;
-    crate::fast::focus::draw_again(window, 0);
+    crate::fast::focus::draw_again(window, &[]);
 }
 
 #[cfg(test)]
