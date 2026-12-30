@@ -45,8 +45,8 @@ jobs:
       - name: Test gpui
         run: cargo test -p gpui --features test-support
 
-      - name: Test scheduler's clock
-        run: cargo test -p gpui_scheduler fast::clock
+      - name: Test scheduler
+        run: cargo test -p gpui_scheduler
 
       - name: Test composition on WGPU
         if: runner.os == 'Linux'
