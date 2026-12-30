@@ -17,9 +17,9 @@
 use std::ops::Range;
 
 use crate::{
-    Bounds, DrawOrder, Hitbox, MonochromeSprite, PaintSurface, PaintedPath, PolychromeSprite, Quad,
-    ScaledPixels, Scene, Shadow, SubpixelSprite, Underline, Window,
-    window::{DrawPhase, PaintIndex, PrepaintStateIndex},
+    Bounds, DrawOrder, Hitbox, HitboxBehavior, MonochromeSprite, PaintSurface, PaintedPath, Pixels,
+    Point, PolychromeSprite, Quad, ScaledPixels, Scene, Shadow, SubpixelSprite, Underline, Window,
+    window::{DrawPhase, Frame, HitTest, PaintIndex, PrepaintStateIndex},
 };
 
 /// How far a band's draw orders are shifted: the window's own orders stay
@@ -246,23 +246,51 @@ pub(crate) fn prepaint_band(window: &Window) -> u32 {
     window.next_frame.scene.fast_popups.hitboxes.current()
 }
 
-/// A frame's hitboxes from the bottom one to the top one: the window's, then its popups'. The
-/// platform shows a popup above everything the window draws, so a layer the window defers at a
-/// higher priority, prepainted after the popup, is still under it.
-///
-/// Every hit test walks all of them, so this goes by the stretches of the bands instead of
-/// looking up the band of each hitbox.
-pub(crate) fn stacked_hitboxes<'a>(
+/// A frame's hitboxes from the bottom one to the top one, as the stretches of the bands: the
+/// window's, then its popups'. The platform shows a popup above everything the window draws, so
+/// a layer the window defers at a higher priority, prepainted after the popup, is still under it.
+pub(crate) fn stacked_slices<'a>(
     hitboxes: &'a [Hitbox],
     bands: &'a Starts,
-) -> impl DoubleEndedIterator<Item = &'a Hitbox> {
+) -> impl DoubleEndedIterator<Item = &'a [Hitbox]> {
     let drawn = move |in_popup: bool| {
         bands
             .ranges(hitboxes.len())
             .filter(move |(band, _)| (*band != 0) == in_popup)
             .map(move |(_, range)| &hitboxes[range])
     };
-    drawn(false).chain(drawn(true)).flatten()
+    drawn(false).chain(drawn(true))
+}
+
+/// What `Frame::hit_test` finds when the frame shows popups, trying theirs before the window's
+/// own hitboxes; `None` without popups, when the order of the hitboxes is the one drawn. Each
+/// hitbox is treated as `Frame::hit_test` treats it.
+///
+/// This runs on every mouse move, so it loops over slices: a flattened iterator checks for the
+/// end of its slice at every hitbox.
+pub(crate) fn hit_test(frame: &Frame, position: Point<Pixels>) -> Option<HitTest> {
+    let bands = &frame.scene.fast_popups.hitboxes;
+    if bands.is_empty() {
+        return None;
+    }
+    let mut result = HitTest::default();
+    let mut hover = None;
+    'slices: for hitboxes in stacked_slices(&frame.hitboxes, bands).rev() {
+        for hitbox in hitboxes.iter().rev() {
+            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+            if bounds.contains(&position) {
+                result.ids.push(hitbox.id);
+                if hover.is_none() && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll {
+                    hover = Some(result.ids.len());
+                }
+                if hitbox.behavior == HitboxBehavior::BlockMouse {
+                    break 'slices;
+                }
+            }
+        }
+    }
+    result.hover_hitbox_count = hover.unwrap_or(result.ids.len());
+    Some(result)
 }
 
 /// What [`enter_gap`] puts back.
@@ -367,7 +395,59 @@ pub(crate) fn restore_tails(scene: &mut Scene, mut tails: Tails) {
 
 #[cfg(test)]
 mod tests {
+    use rand::{Rng as _, rngs::StdRng};
+
     use super::Starts;
+    use crate::{
+        Bounds, ContentMask, Hitbox, HitboxBehavior, HitboxId, TestAppContext,
+        key_dispatch::DispatchTree, point, px, size, window::Frame,
+    };
+
+    /// The popups' path of a hit test against `Frame::hit_test`'s own loop, given the same
+    /// hitboxes in the order they are stacked in.
+    #[crate::test(iterations = 200)]
+    fn popups_are_hit_as_if_prepainted_last(cx: &mut TestAppContext, mut rng: StdRng) {
+        let new_frame =
+            || cx.update(|cx| Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())));
+        let (mut frame, mut stacked) = (new_frame(), new_frame());
+        let mut in_popups = Vec::new();
+        let mut id = HitboxId::placeholder();
+        for _ in 0..rng.random_range(1..8) {
+            let band = rng.random_range(0..3);
+            let starts = &mut frame.scene.fast_popups.hitboxes;
+            starts.switch_to(frame.hitboxes.len(), band);
+            for _ in 0..rng.random_range(0..4) {
+                id = id.next();
+                let mut bounds = || Bounds {
+                    origin: point(px(rng.random_range(0..3) as f32), px(0.)),
+                    size: size(px(rng.random_range(1..4) as f32), px(1.)),
+                };
+                let hitbox = Hitbox {
+                    id,
+                    bounds: bounds(),
+                    content_mask: ContentMask { bounds: bounds() },
+                    behavior: match rng.random_range(0..6) {
+                        0 => HitboxBehavior::BlockMouse,
+                        1 => HitboxBehavior::BlockMouseExceptScroll,
+                        _ => HitboxBehavior::Normal,
+                    },
+                };
+                frame.hitboxes.push(hitbox.clone());
+                if band == 0 {
+                    stacked.hitboxes.push(hitbox);
+                } else {
+                    in_popups.push(hitbox);
+                }
+            }
+        }
+        stacked.hitboxes.append(&mut in_popups);
+        for x in 0..6 {
+            let position = point(px(x as f32 + 0.5), px(0.5));
+            let (hit, expected) = (frame.hit_test(position), stacked.hit_test(position));
+            assert_eq!(hit.ids, expected.ids);
+            assert_eq!(hit.hover_hitbox_count, expected.hover_hitbox_count);
+        }
+    }
 
     #[test]
     fn starts_record_switches_and_collapse_empty_bands() {

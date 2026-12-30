@@ -1211,14 +1211,12 @@ impl Frame {
         if let Some(hit_test) = crate::fast::composition::hit_test(self, position) {
             return hit_test;
         }
+        if let Some(hit_test) = crate::fast::beyond_window::bands::hit_test(self, position) {
+            return hit_test;
+        }
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
-        for hitbox in crate::fast::beyond_window::bands::stacked_hitboxes(
-            &self.hitboxes,
-            &self.scene.fast_popups.hitboxes,
-        )
-        .rev()
-        {
+        for hitbox in self.hitboxes.iter().rev() {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
             if bounds.contains(&position) {
                 hit_test.ids.push(hitbox.id);
