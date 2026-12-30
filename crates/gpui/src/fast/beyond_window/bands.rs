@@ -105,6 +105,18 @@ impl Starts {
         self.ranges(len).filter(|(band, _)| *band != 0)
     }
 
+    /// The stretches of the first `len` items that popups hold, or, without
+    /// `in_popup`, that the window does, in order.
+    pub(crate) fn ranges_drawn(
+        &self,
+        len: usize,
+        in_popup: bool,
+    ) -> impl DoubleEndedIterator<Item = Range<usize>> + '_ {
+        self.ranges(len)
+            .filter(move |(band, _)| (*band != 0) == in_popup)
+            .map(|(_, range)| range)
+    }
+
     /// Takes in the switches `previous` made within `range`, which the frame
     /// draws again from `offset` on, and goes back to the current band after
     /// them.
@@ -253,13 +265,10 @@ pub(crate) fn stacked_slices<'a>(
     hitboxes: &'a [Hitbox],
     bands: &'a Starts,
 ) -> impl DoubleEndedIterator<Item = &'a [Hitbox]> {
-    let drawn = move |in_popup: bool| {
-        bands
-            .ranges(hitboxes.len())
-            .filter(move |(band, _)| (*band != 0) == in_popup)
-            .map(move |(_, range)| &hitboxes[range])
-    };
-    drawn(false).chain(drawn(true))
+    let drawn = |in_popup| bands.ranges_drawn(hitboxes.len(), in_popup);
+    drawn(false)
+        .chain(drawn(true))
+        .map(move |range| &hitboxes[range])
 }
 
 /// What `Frame::hit_test` finds when the frame shows popups, trying theirs before the window's
