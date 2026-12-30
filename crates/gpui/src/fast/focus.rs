@@ -48,6 +48,10 @@ pub(crate) struct FocusReads {
     /// Whether the focus moved in the middle of a frame, which then holds
     /// elements drawn for either focus. The next move refreshes the window.
     moved_mid_frame: bool,
+    /// The most views that asked about the handles of one move of the focus since
+    /// the last frame, or `None` when neither the focus nor the modality changed.
+    /// See [`refresh_if_most_changed`].
+    pub(crate) asked_anew: Option<usize>,
 }
 
 impl FocusReads {
@@ -153,20 +157,24 @@ pub(crate) fn moved(window: &mut Window, from: Option<FocusId>, cx: &mut App) {
     if refresh_if_untold(window) || shared {
         return;
     }
-    let mut views = SmallVec::new();
+    let mut views = SmallVec::<[EntityId; 8]>::new();
     for id in handles.into_iter().flatten() {
         add_views_reading(window, id, &mut views);
     }
     // The focus also moves when the view that held it is released.
     views.retain(|view| cx.entities.is_alive(*view));
+    // One that tracks both handles is one view.
+    views.sort_unstable();
+    views.dedup();
     crate::fast::dependencies::views_changed(&views, cx);
+    let asked = views.len();
     window
         .invalidator
         .inner
         .borrow_mut()
         .dirty_views
         .extend(views);
-    draw_again(window);
+    draw_again(window, asked);
 }
 
 /// Notes that focus-lost listeners moved the focus away from `from`, which the
@@ -193,13 +201,29 @@ pub(crate) fn refresh_if_untold(window: &mut Window) -> bool {
     untold
 }
 
-/// Schedules a frame that draws again only the views that changed.
-pub(crate) fn draw_again(window: &Window) {
+/// Schedules a frame that draws again only the views that changed, `views` of
+/// them known already.
+pub(crate) fn draw_again(window: &mut Window, views: usize) {
+    let asked_anew = &mut window.retained_state.focus_reads.asked_anew;
+    *asked_anew = Some(asked_anew.unwrap_or(0).max(views));
     window.invalidator.set_dirty(
         true,
         #[cfg(feature = "profiler")]
         || window.window_profiler.now(),
     );
+}
+
+/// Refreshes the window for a frame that a move of the focus or a change of
+/// modality has build `changed` views again, when those are nearly all of them:
+/// fitting each into the last frame then costs more than what is kept of it
+/// saves. With 50 views of 20 buttons the two are even at nine in ten.
+#[cold]
+#[inline(never)]
+pub(crate) fn refresh_if_most_changed(window: &mut Window, changed: usize) {
+    let drawn = window.rendered_frame.dispatch_tree.view_node_ids.len();
+    if changed * 10 >= drawn * 9 {
+        window.refreshing = true;
+    }
 }
 
 /// Adds to `views` those that asked whether `id` is focused, and those holding

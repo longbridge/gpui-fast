@@ -1286,6 +1286,7 @@ impl Window {
     /// something nested in them changed.
     pub(crate) fn mark_changed_retained_views_dirty(&mut self, cx: &App) {
         let modality_changed = mem::take(&mut self.retained_state.modality_changed);
+        let asked_anew = self.retained_state.focus_reads.asked_anew.take();
         if !self.retained_state.view_retention || self.refreshing {
             return;
         }
@@ -1336,6 +1337,9 @@ impl Window {
                 continue;
             }
             changed.push(entity);
+        }
+        if let Some(asked) = asked_anew {
+            crate::fast::focus::refresh_if_most_changed(self, asked.max(changed.len()));
         }
         // As a notification marks a view and the views around it.
         for entity in changed {

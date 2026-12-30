@@ -562,6 +562,54 @@ fn a_handle_many_views_ask_about_draws_all_of_them() {
     assert_eq!((renders.get(), bystander.get()), (1, 0));
 }
 
+/// A move of the focus that nearly every view asked about refreshes the window,
+/// which costs less than fitting each of them into the last frame. One that
+/// fewer asked about keeps the others.
+#[test]
+fn a_move_nearly_every_view_asked_about_refreshes_the_window() {
+    struct Row(FocusHandle, bool);
+    impl Render for Row {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let focused = self.1 && self.0.contains_focused(window, cx);
+            div()
+                .track_focus(&self.0)
+                .size(px(10.))
+                .bg(if focused { red() } else { yellow() })
+        }
+    }
+    struct Rows(Vec<Entity<Row>>, Rc<Cell<usize>>);
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.1.set(self.1.get() + 1);
+            div().children(self.0.iter().cloned())
+        }
+    }
+
+    for (asking, refreshed) in [(20, 1), (10, 0)] {
+        let mut cx = TestAppContext::single();
+        let renders = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let row = |ix| cx.new(|cx| Row(cx.focus_handle(), ix < asking));
+            Rows((0..20).map(row).collect(), renders.clone())
+        });
+        cx.run_until_parked();
+        let handle = view.read_with(cx, |view, cx| view.0[3].read(cx).0.clone());
+        renders.set(0);
+        cx.update(|window, cx| window.focus(&handle, cx));
+        cx.run_until_parked();
+        // The view around the rows asked about nothing.
+        assert_eq!(renders.get(), refreshed, "{asking} of 20 rows asked");
+        let reds = cx.update(|window, _| {
+            let quads = &window.rendered_frame.scene.quads;
+            quads
+                .iter()
+                .filter(|quad| quad.background.solid == red())
+                .count()
+        });
+        assert_eq!(reds, 1);
+    }
+}
+
 /// Views that asked about a handle one after the other, each gone before the
 /// next, do not add up to a handle many ask about.
 #[test]
