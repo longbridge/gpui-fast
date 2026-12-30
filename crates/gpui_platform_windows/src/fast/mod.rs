@@ -21,6 +21,7 @@ pub(crate) mod initial_placement;
 pub(crate) mod minimize_restore;
 #[cfg(test)]
 pub(crate) mod native_tests;
+pub(crate) mod non_rude;
 pub(crate) mod page_wheel;
 pub(crate) mod pointer_exit;
 pub(crate) mod popup_host;

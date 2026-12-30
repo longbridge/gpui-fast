@@ -4571,6 +4571,60 @@ mod rows {
         }
     }
 
+    /// A [`RowsPage`] in a menu beyond the window, and over the menu's first
+    /// rows a toast, deferred at a higher priority but staying in the window.
+    struct MenuUnderToast {
+        rows: Entity<RowsPage>,
+    }
+
+    impl Render for MenuUnderToast {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::InteractiveElement as _;
+            let corner = || div().absolute().top_0().left_0().w(px(VIEWPORT_WIDTH));
+            let menu = corner().h(px(VIEWPORT_HEIGHT)).child(self.rows.clone());
+            div()
+                .size_full()
+                .child(crate::deferred(menu).with_priority(1).beyond_window())
+                .child(crate::deferred(corner().h(px(60.)).occlude()).with_priority(2))
+        }
+    }
+
+    /// The rows of a list in a popup hover where the popup is hit before a
+    /// toast prepainted after it: the list foretells their hover in the order
+    /// the frame is hit tested in, so it renders the right rows again and
+    /// keeps its layer.
+    #[crate::test]
+    fn a_list_in_a_popup_under_a_toast_foretells_its_hover(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        for uniform in [false, true] {
+            let open = |cx: &mut TestAppContext| -> AnyWindowHandle {
+                let window = cx.add_window(|window, cx| {
+                    let origin = crate::point(px(-500.), px(-500.));
+                    let room = Bounds::new(origin, crate::size(px(4000.), px(4000.)));
+                    window.simulate_popup_room(Some(room));
+                    MenuUnderToast {
+                        rows: cx.new(|_| RowsPage {
+                            kind: RowKind::Hover,
+                            uniform,
+                            state: ListState::new(300, ListAlignment::Top, px(0.)).measure_all(),
+                        }),
+                    }
+                });
+                open_at(cx, window.into(), 1.);
+                window.into()
+            };
+            let (with_layers, without_layers) = (open(cx), open(cx));
+            let for_hover = crate::fast::layers::lists::rows_rendered_for_hover();
+            let composited =
+                compare_with_layers_off(cx, with_layers, without_layers, &[-5.; 80], "scroll");
+            let for_hover = crate::fast::layers::lists::rows_rendered_for_hover() - for_hover;
+            assert!(composited >= 75, "uniform {uniform}: {composited}");
+            assert!(for_hover > 0, "uniform {uniform}: no row changed its hover");
+        }
+    }
+
     /// The rows a list shows are laid out before the first of them is
     /// prepainted, and the layer lays out a row before it prepaints it: the
     /// layout keys each row it holds keeps are those laying that row out

@@ -823,6 +823,7 @@ struct ForetoldHitTest {
 
 impl ForetoldHitTest {
     /// Takes in `hitbox`, the next one down.
+    #[inline(always)]
     fn visit(&mut self, hitbox: &Hitbox, position: Point<Pixels>) {
         if self.blocked {
             return;
@@ -865,6 +866,11 @@ fn foretold_hit_test(
     let scale_factor = window.scale_factor();
     let hitboxes = &window.rendered_frame.hitboxes;
     let rows_at = rows_at.start.min(hitboxes.len())..rows_at.end.min(hitboxes.len());
+    // The list may be in a popup the last frame did not show yet.
+    let list_in_popup = crate::fast::beyond_window::bands::prepaint_band(window) != 0;
+    if list_in_popup || !window.rendered_frame.scene.fast_popups.hitboxes.is_empty() {
+        return foretold_hit_test_with_popups(window, rows, rows_at, translation, viewport);
+    }
     let mut hit = ForetoldHitTest::default();
     for hitbox in hitboxes[rows_at.end..].iter().rev() {
         hit.visit(hitbox, position);
@@ -881,6 +887,48 @@ fn foretold_hit_test(
     }
     for hitbox in hitboxes[..rows_at.start].iter().rev() {
         hit.visit(hitbox, position);
+    }
+    hit
+}
+
+/// [`foretold_hit_test`] when popups show: they are hit before the window,
+/// whatever was prepainted last. Kept out of line, so that a list without
+/// popups does not pay for it.
+#[inline(never)]
+fn foretold_hit_test_with_popups(
+    window: &Window,
+    rows: &BTreeMap<usize, Row>,
+    rows_at: Range<usize>,
+    translation: Point<ScaledPixels>,
+    viewport: Bounds<Pixels>,
+) -> ForetoldHitTest {
+    let scale_factor = window.scale_factor();
+    let rows = rows.values().flat_map(|row| {
+        let delta = row.delta(translation, scale_factor);
+        input::LayerInput::hitboxes_at(&row.hitboxes, delta, viewport)
+    });
+    let rows = rows.collect::<SmallVec<[Hitbox; 16]>>();
+    let hitboxes = &window.rendered_frame.hitboxes;
+    let bands = &window.rendered_frame.scene.fast_popups.hitboxes;
+    let list_in_popup = crate::fast::beyond_window::bands::prepaint_band(window) != 0;
+    let mut hit = ForetoldHitTest::default();
+    let mut visit = |hitboxes: &[Hitbox]| {
+        for hitbox in hitboxes.iter().rev() {
+            hit.visit(hitbox, window.mouse_position);
+        }
+    };
+    for in_popup in [true, false] {
+        for range in bands.ranges_drawn(hitboxes.len(), in_popup).rev() {
+            let above = range.start.max(rows_at.end)..range.end;
+            visit(hitboxes.get(above).unwrap_or(&[]));
+        }
+        if in_popup == list_in_popup {
+            visit(&rows);
+        }
+        for range in bands.ranges_drawn(hitboxes.len(), in_popup).rev() {
+            let below = range.start..range.end.min(rows_at.start);
+            visit(hitboxes.get(below).unwrap_or(&[]));
+        }
     }
     hit
 }
