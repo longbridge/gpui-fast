@@ -90,6 +90,10 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test -p gpui_platform_windows fast::creation::tests -- --nocapture
 
+      - name: Test nested message pumps on Windows
+        if: runner.os == 'Windows'
+        run: cargo test -p gpui_platform_windows fast::app_borrow::tests -- --ignored --test-threads=1 --nocapture
+
       - name: Test the Windows text system
         if: runner.os == 'Windows'
         run: cargo test -p gpui_platform --test text_system -- --nocapture
