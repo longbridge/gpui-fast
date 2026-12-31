@@ -24,17 +24,25 @@
 //! `WM_GPUI_CLOSE_ONE_WINDOW` and `WM_GPUI_GPU_DEVICE_LOST` only touch
 //! platform state, never the app, so they are handled at once even while the
 //! app is borrowed.
+//!
+//! While a window is moved or resized, its own timer runs foreground tasks
+//! too, without a `WM_GPUI_*` message. A nested pump dispatches that timer as
+//! well, so [`run_tasks_in_move_loop`] leaves the tasks queued while the app
+//! is borrowed. They run later: the timer keeps ticking, and the message
+//! posted for them is still in the thread's queue or in the one here, or
+//! `run_foreground_task` is on the stack and takes them when it resumes.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
+use gpui::{PriorityQueueReceiver, RunnableVariant};
 use gpui_util::ResultExt;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use crate::{
     WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
-    WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
+    WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD, WindowsDispatcher,
 };
 
 /// `WM_TIMER` id, on the platform window, of the timer that drains the queue.
@@ -156,6 +164,18 @@ pub(crate) fn handle_timer(
     Some(0)
 }
 
+/// Runs the queued foreground tasks from the timer of a window's move or
+/// resize loop, unless the app is borrowed.
+pub(crate) fn run_tasks_in_move_loop(receiver: &PriorityQueueReceiver<RunnableVariant>) {
+    if gpui::app_is_borrowed() {
+        return;
+    }
+    let mut runnables = receiver.clone().try_iter();
+    while let Some(Ok(runnable)) = runnables.next() {
+        WindowsDispatcher::execute_runnable(runnable);
+    }
+}
+
 /// Handles deferred events oldest first, until the queue empties or the app is borrowed again.
 pub(crate) fn drain(platform: &crate::platform::WindowsPlatformInner) {
     let platform_window = platform.dispatcher.platform_window_handle.as_raw();
@@ -168,12 +188,18 @@ pub(crate) fn drain(platform: &crate::platform::WindowsPlatformInner) {
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
     use std::time::{Duration, Instant};
 
-    use gpui::{App, Application, AsyncApp, QuitMode};
+    use gpui::{
+        App, AppContext, Application, AsyncApp, Bounds, Empty, QuitMode, WindowBounds,
+        WindowOptions, point, px, size,
+    };
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, KillTimer, MSG, PM_REMOVE, PeekMessageW, SetTimer, TranslateMessage,
+        DispatchMessageW, KillTimer, MSG, PM_REMOVE, PeekMessageW, SendMessageW, SetTimer,
+        TranslateMessage, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
     };
 
     thread_local! {
@@ -209,6 +235,18 @@ mod tests {
         ran
     }
 
+    /// Ends the process if the returned sender still lives after a minute.
+    fn watchdog(test: &'static str) -> Sender<()> {
+        let (finished, wait) = channel();
+        std::thread::spawn(move || {
+            if wait.recv_timeout(Duration::from_secs(60)) == Err(RecvTimeoutError::Timeout) {
+                eprintln!("{test}: timed out");
+                std::process::exit(90);
+            }
+        });
+        finished
+    }
+
     fn fail(reason: &'static str) {
         if FAILURE.get().is_none() {
             FAILURE.set(Some(reason));
@@ -242,13 +280,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "runs the Windows message loop: cargo test -p gpui_windows -- --ignored nested_pump"]
+    #[ignore = "runs the Windows message loop: cargo test -p gpui_platform_windows -- --ignored nested_pump"]
     fn nested_pump_while_app_borrowed() {
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(60));
-            eprintln!("nested_pump_while_app_borrowed: timed out");
-            std::process::exit(90);
-        });
+        let _watchdog = watchdog("nested_pump_while_app_borrowed");
         Application::with_platform(Rc::new(crate::WindowsPlatform::new(false).unwrap())).run(
             |cx| {
                 cx.set_quit_mode(QuitMode::Explicit);
@@ -267,5 +301,77 @@ mod tests {
             },
         );
         assert_eq!(FAILURE.get(), None);
+    }
+
+    /// Puts a window in its move loop and pumps messages with the app
+    /// borrowed, then without.
+    fn check_move_loop(is_resizable: bool) {
+        let _watchdog = watchdog("check_move_loop");
+        Application::with_platform(Rc::new(crate::WindowsPlatform::new(false).unwrap())).run(
+            move |cx| {
+                cx.set_quit_mode(QuitMode::Explicit);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(120.), px(120.)),
+                        size(px(320.), px(200.)),
+                    ))),
+                    is_resizable,
+                    focus: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| Empty));
+                cx.spawn(async move |cx| {
+                    let hwnd = window
+                        .await
+                        .unwrap()
+                        .update(cx, |_, window, _| {
+                            let RawWindowHandle::Win32(handle) =
+                                HasWindowHandle::window_handle(window).unwrap().as_raw()
+                            else {
+                                unreachable!()
+                            };
+                            HWND(handle.hwnd.get() as *mut _)
+                        })
+                        .unwrap();
+                    // SAFETY: the window is live and owned by this thread.
+                    unsafe { SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None) };
+                    move_loop_timer_waits_for_the_app(cx);
+                    // SAFETY: as above.
+                    unsafe { SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None) };
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            },
+        );
+        assert_eq!(FAILURE.get(), None);
+    }
+
+    /// The timer of the move loop used to run tasks inside the borrow, and
+    /// their `update` panicked.
+    fn move_loop_timer_waits_for_the_app(cx: &mut AsyncApp) {
+        let ran = cx.update(|cx| {
+            let ran = spawn_update(cx);
+            pump(200, || false);
+            ran
+        });
+        if ran.get() {
+            fail("a task ran inside the app borrow");
+        }
+        pump(2_000, || ran.get());
+        if !ran.get() {
+            fail("a task held back in a move loop did not run inside it");
+        }
+    }
+
+    #[test]
+    #[ignore = "opens a window: cargo test -p gpui_platform_windows -- --ignored move_loop"]
+    fn move_loop_of_a_resizable_window() {
+        check_move_loop(true);
+    }
+
+    #[test]
+    #[ignore = "opens a window: cargo test -p gpui_platform_windows -- --ignored move_loop"]
+    fn move_loop_of_a_fixed_size_window() {
+        check_move_loop(false);
     }
 }

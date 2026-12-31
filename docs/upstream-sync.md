@@ -203,7 +203,9 @@ unchanged, and a new entry needs as good a reason.
   handlers call into the app and handles them, oldest first, once the
   borrow is released: from its own message loop, before the next
   `WM_GPUI_*` message, and from a timer on the platform window, which
-  also fires inside OS modal loops. `app_is_borrowed` lives in `fast::app_borrow`, which also records the running app's
+  also fires inside OS modal loops. The timer that runs foreground tasks
+  while a window is moved or resized leaves them queued in the same case.
+  `app_is_borrowed` lives in `fast::app_borrow`, which also records the running app's
   `AppCell` per thread from `Application::run`/`run_embedded`.
 
 - `ViewElement`'s `Element::RequestLayoutState` and `PrepaintState` are
