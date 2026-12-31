@@ -140,6 +140,9 @@ jobs:
       - name: Check that upstream files only hold hooks
         run: script/check-upstream
 
+      - name: Check Windows release shaders built from Linux
+        run: script/check-cross-shaders
+
       - name: Rustfmt
         run: cargo fmt -p gpui -p gpui_perf -- --check
 

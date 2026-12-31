@@ -432,7 +432,7 @@ commit holding that copy unchanged. To take a newer GPUI:
    the hand, while its clicks still go through upstream's code; port the
    change into it, or the hand and the clicks part. Nothing conflicts there
    either.
-6. Run `script/check-upstream`, the tests and clippy.
+6. Run `script/check-upstream`, `script/check-cross-shaders`, the tests and clippy.
 7. Check that `window/a11y.rs` still keeps the tree it last sent in
    `A11yDebug::last_tree_update` in every build: `fast/a11y.rs` reads the
    nodes it draws again from there

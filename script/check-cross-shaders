@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Checks that a release build for Windows started on another host compiles its
+# shaders with the compiler in `GPUI_FXC_PATH`.
+#
+# Runs the real build script of gpui_renderer_d3d11 with a stand-in for fxc, so
+# it takes about a second and needs no Windows SDK. An upstream sync dropped
+# this path once without any build failing.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+crate="$PWD/crates/gpui_renderer_d3d11"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+rustc --edition 2024 -A warnings "$crate/build.rs" -o "$work/build-script"
+
+# Like fxc under Wine, it takes `/name` as an option: an absolute Unix path
+# passed as a file would be misread, so files must be relative.
+cat >"$work/fxc" <<'FXC'
+#!/usr/bin/env bash
+set -euo pipefail
+while [ $# -gt 0 ]; do
+  case "$1" in
+    /nologo | /O3) shift ;;
+    /T) profile="$2"; shift 2 ;;
+    /E) entry="$2"; shift 2 ;;
+    /Fo) output="$2"; shift 2 ;;
+    /*) echo "unknown option $1" >&2; exit 1 ;;
+    *) input="$1"; shift ;;
+  esac
+done
+grep -q fast_clip_coverage "$input"
+grep -qE "[[:space:]]$entry\(" "$input" || { echo "no entry point $entry" >&2; exit 1; }
+case "$entry $profile" in
+  *"_vertex vs_4_1" | *"_fragment ps_4_1") ;;
+  *) echo "wrong profile $profile for $entry" >&2; exit 1 ;;
+esac
+echo compiled >"$output"
+FXC
+chmod +x "$work/fxc"
+
+build() { # <out dir> [NAME=value...]
+  local out="$work/$1"
+  shift
+  mkdir -p "$out"
+  (cd "$crate" && env -u GPUI_FXC_PATH -u GPUI_SHADERS_DIR -u CARGO_CFG_DEBUG_ASSERTIONS \
+    CARGO_CFG_TARGET_OS=windows CARGO_CFG_TARGET_ARCH=x86_64 \
+    CARGO_MANIFEST_DIR="$crate" OUT_DIR="$out" "$@" "$work/build-script") >"$out/log" 2>&1
+}
+
+fail() {
+  echo "check-cross-shaders: $1" >&2
+  cat "$work/$2/log" >&2
+  exit 1
+}
+
+build with-fxc GPUI_FXC_PATH="$work/fxc" || fail "GPUI_FXC_PATH was not used" with-fxc
+[ "$(grep -lx compiled "$work"/with-fxc/*.cso | wc -l)" -eq 16 ] ||
+  fail "GPUI_FXC_PATH did not compile all 16 shaders" with-fxc
+
+build precompiled GPUI_SHADERS_DIR="$work/with-fxc" || fail "GPUI_SHADERS_DIR was not used" precompiled
+
+for path in "" "$work/missing"; do
+  if build no-fxc ${path:+GPUI_FXC_PATH="$path"}; then
+    fail "a release build without a shader compiler passed" no-fxc
+  fi
+  grep -q "cargo::error=GPUI_FXC_PATH" "$work/no-fxc/log" || fail "the error does not name GPUI_FXC_PATH" no-fxc
+done
+
+build debug CARGO_CFG_DEBUG_ASSERTIONS= || fail "a debug build needs a shader compiler" debug
+echo "check-cross-shaders: ok"
