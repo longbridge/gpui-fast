@@ -3,6 +3,7 @@
 
 pub mod chat;
 pub mod chat_patterns;
+pub mod focus;
 pub mod focusable;
 pub mod form;
 pub mod layout;

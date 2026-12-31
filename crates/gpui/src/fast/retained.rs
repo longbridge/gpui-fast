@@ -20,7 +20,7 @@ use crate::fast::dependencies::{
     DependencyRecording, RecordedDependencies, RenderDependencies, StateReadSpan,
 };
 use crate::fast::splice::{Prebuilt, Rebuild, Splice, SplicedPrepaint};
-use crate::window::{PaintIndex, PrepaintStateIndex};
+use crate::window::{DrawPhase, PaintIndex, PrepaintStateIndex};
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, ElementId, EntityId, GlobalElementId,
     HitboxId, LayoutId, Pixels, PlatformInputHandler, Size, Style, TextStyle, View, ViewElement,
@@ -47,6 +47,7 @@ pub(crate) fn begin_frame(window: &mut Window, cx: &App) {
         window.refreshing = true;
         window.fast_layers.layers.clear();
     }
+    crate::fast::focus::sweep(window, cx);
     window.mark_changed_retained_views_dirty(cx);
 }
 
@@ -270,6 +271,9 @@ pub(crate) struct RetainedState {
     /// For each retained subtree being painted, innermost last, the stretches
     /// of `hover_dependencies` its nested subtrees added.
     pub(crate) open_paints: Vec<OpenPaint>,
+    /// What a subtree painted by no hover records, so that it allocates
+    /// nothing.
+    no_hovers: Rc<[(HitboxId, bool)]>,
     /// Views built for a splice that did not happen, for their elements to
     /// take over. See [`Window::take_prebuilt`].
     pub(crate) prebuilt: FxHashMap<GlobalElementId, crate::fast::splice::PrebuiltGap>,
@@ -283,8 +287,9 @@ pub(crate) struct RetainedState {
     /// Records reads of the pointer and modifier keys while views are drawn.
     pub(crate) ambient_reads: crate::fast::dependencies::AmbientReads,
     /// Room to sort out the layout keys a spliced view keeps, kept from one
-    /// splice to the next. See [`crate::fast::splice`].
-    pub(crate) splice_keys: FxHashSet<u64>,
+    /// splice to the next. See [`crate::fast::splice`]. Boxed, like
+    /// [`Self::focus_reads`].
+    pub(crate) splice_keys: Box<FxHashSet<u64>>,
     /// A splice may retry prepaint, so its replay must leave the source intact.
     pub(crate) retryable_splice: bool,
     /// Monotonic id for speculative `splice_prepaint` attempts in this window.
@@ -315,6 +320,12 @@ pub(crate) struct RetainedState {
     /// When [`crate::TextSystem::add_fonts`] bumps it, retained subtrees and
     /// scroll layers cannot be reused from earlier frames.
     pub(crate) font_generation: Option<usize>,
+    /// The views that asked whether a focus handle is focused. Boxed: this is
+    /// held in [`Window`], and growing it moves the fields every element reads.
+    pub(crate) focus_reads: Box<crate::fast::focus::FocusReads>,
+    /// Whether the input modality changed since the last frame was drawn, so
+    /// that views may be hovered differently without the pointer moving.
+    pub(crate) modality_changed: bool,
 }
 
 impl RetainedState {
@@ -327,10 +338,11 @@ impl RetainedState {
             hover_dependencies: Vec::new(),
             hover_reads: RefCell::new(Vec::new()),
             open_paints: Vec::new(),
+            no_hovers: Rc::new([]),
             prebuilt: FxHashMap::default(),
             notified_entities: FxHashSet::default(),
             view_retention: std::env::var("GPUI_VIEW_RETENTION").map_or(true, |value| value != "0"),
-            splice_keys: FxHashSet::default(),
+            splice_keys: Default::default(),
             retryable_splice: false,
             splice_token: 0,
             active_splice_token: 0,
@@ -340,6 +352,8 @@ impl RetainedState {
             render_writes: FxHashMap::default(),
             installed_input_focus: None,
             font_generation: None,
+            focus_reads: Default::default(),
+            modality_changed: false,
         }
     }
 
@@ -1025,8 +1039,8 @@ impl Window {
                 own_dependencies: RenderDependencies::default(),
                 render_offset_reads: None,
                 render_dependencies: None,
-                hover_dependencies: Rc::new([]),
-                own_hovers: Rc::new([]),
+                hover_dependencies: self.retained_state.no_hovers.clone(),
+                own_hovers: self.retained_state.no_hovers.clone(),
                 layout_keys: Rc::new([]),
                 layout: None,
                 rebuild: None,
@@ -1165,18 +1179,17 @@ impl Window {
         };
         let end = self.paint_index();
         let all = &self.retained_state.hover_dependencies[recording.hovers_start..hovers_end];
-        let mut own = Vec::new();
-        let mut cursor = recording.hovers_start;
-        for range in &nested {
-            if range.start > cursor {
-                own.extend_from_slice(&self.retained_state.hover_dependencies[cursor..range.start]);
-            }
-            cursor = cursor.max(range.end);
-        }
-        if hovers_end > cursor {
-            own.extend_from_slice(&self.retained_state.hover_dependencies[cursor..hovers_end]);
-        }
-        let hovers: Rc<[(HitboxId, bool)]> = all.into();
+        let hovers: Rc<[(HitboxId, bool)]> = if all.is_empty() {
+            self.retained_state.no_hovers.clone()
+        } else {
+            all.into()
+        };
+        // With nothing nested in it, the subtree asked about all of them itself.
+        let own = if nested.is_empty() {
+            hovers.clone()
+        } else {
+            self.hovers_outside(&nested, recording.hovers_start..hovers_end)
+        };
         let record = &mut self.next_frame.retained.records[index];
         record.paint_range = recording.start..end;
         record.paint = PaintStatus::Painted { source: None };
@@ -1189,9 +1202,34 @@ impl Window {
             Rc::make_mut(&mut record.context).opacity = opacity;
         }
         record.hover_dependencies = hovers;
-        record.own_hovers = own.into();
+        record.own_hovers = own;
         record.dependencies = record.dependencies.union(&dependencies.all);
         record.own_dependencies = record.own_dependencies.union(&dependencies.own);
+    }
+
+    /// The hovers in `range` of `hover_dependencies` that none of `nested`,
+    /// which are in order, holds.
+    fn hovers_outside(
+        &self,
+        nested: &[Range<usize>],
+        range: Range<usize>,
+    ) -> Rc<[(HitboxId, bool)]> {
+        let hovers = &self.retained_state.hover_dependencies;
+        let mut own = Vec::new();
+        let mut cursor = range.start;
+        for nested in nested {
+            if nested.start > cursor {
+                own.extend_from_slice(&hovers[cursor..nested.start]);
+            }
+            cursor = cursor.max(nested.end);
+        }
+        if range.end > cursor {
+            own.extend_from_slice(&hovers[cursor..range.end]);
+        }
+        if own.is_empty() {
+            return self.retained_state.no_hovers.clone();
+        }
+        own.into()
     }
 
     /// Takes the hovers read since the last call into `hover_dependencies`,
@@ -1224,10 +1262,19 @@ impl Window {
 
     /// Whether every hover in `dependencies`, recorded while a reusable
     /// subtree was painted, is still as it was.
+    #[inline(always)]
     pub(crate) fn hovers_unchanged(&self, dependencies: &[(HitboxId, bool)]) -> bool {
-        dependencies
-            .iter()
-            .all(|(hitbox, hovered)| hitbox.hovered_now(self) == *hovered)
+        dependencies.is_empty() || self.hovers_still_as_noted(dependencies)
+    }
+
+    #[inline(never)]
+    fn hovers_still_as_noted(&self, dependencies: &[(HitboxId, bool)]) -> bool {
+        // The same answer for every hitbox, so asked once.
+        let hidden = crate::fast::layers::hover_freeze::hides_hover(self);
+        dependencies.iter().all(|(hitbox, hovered)| {
+            let now = self.captured_hitbox == Some(*hitbox) || !hidden && hitbox.hit_test(self);
+            now == *hovered
+        })
     }
 
     /// Marks dirty, as if notified, every view that last frame read something
@@ -1238,12 +1285,18 @@ impl Window {
     /// [`crate::fast::splice`]) instead of being built again because
     /// something nested in them changed.
     pub(crate) fn mark_changed_retained_views_dirty(&mut self, cx: &App) {
+        let modality_changed = mem::take(&mut self.retained_state.modality_changed);
+        let asked_anew = self.retained_state.focus_reads.asked_anew.take();
         if !self.retained_state.view_retention || self.refreshing {
             return;
         }
         let notified = &self.retained_state.notified_entities;
         let records = &self.rendered_frame.retained.records;
-        let mut changed = SmallVec::<[EntityId; 8]>::new();
+        let mut changed = if modality_changed {
+            self.views_hovered_differently()
+        } else {
+            SmallVec::<[EntityId; 8]>::new()
+        };
         // The last record inside each cached view the walk is in, innermost
         // last.
         let mut cached = SmallVec::<[usize; 4]>::new();
@@ -1285,6 +1338,9 @@ impl Window {
             }
             changed.push(entity);
         }
+        if let Some(asked) = asked_anew {
+            crate::fast::focus::refresh_if_most_changed(self, asked, &changed);
+        }
         // As a notification marks a view and the views around it.
         for entity in changed {
             for view in self.rendered_frame.dispatch_tree.view_path_reversed(entity) {
@@ -1293,6 +1349,18 @@ impl Window {
                 }
             }
         }
+    }
+
+    /// The views painted with an element hovered that no longer is, or the
+    /// other way round, themselves rather than in a view nested in them.
+    #[cold]
+    #[inline(never)]
+    fn views_hovered_differently(&self) -> SmallVec<[EntityId; 8]> {
+        let records = self.rendered_frame.retained.records.iter();
+        records
+            .filter(|record| !self.hovers_unchanged(&record.own_hovers))
+            .filter_map(|record| crate::fast::splice::view_entity(&record.id))
+            .collect()
     }
 
     /// Whether the view being drawn, or one around it, was notified since
@@ -1357,13 +1425,22 @@ pub(crate) fn enclosing_retained_subtrees(window: &Window) -> SmallVec<[GlobalEl
 /// that asked whether it is, a hover style or an element of its own.
 ///
 /// Returns the answer when it is noted, having worked it out to note it,
-/// and `None` when nothing is being drawn to note it for.
+/// and `None` when nothing is being painted to note it for. A hitbox asked
+/// about before paint is one of the last frame, whose answer cannot be asked
+/// for again; see [`crate::fast::layers::hover_freeze::read_hides_hover`].
 #[inline(always)]
 pub(crate) fn note_hover_read(window: &Window, hitbox: HitboxId) -> Option<bool> {
-    if window.retained_state.subtree_stack.is_empty() {
+    if window.retained_state.subtree_stack.is_empty()
+        || window.invalidator.inner.borrow().draw_phase != DrawPhase::Paint
+    {
         return None;
     }
-    let hovered = hitbox.hovered_now(window);
+    // What `hides_hover` answers in paint, asked last: most hitboxes are not
+    // under the pointer, and the clock is read for a freeze.
+    let hovered = window.captured_hitbox == Some(hitbox)
+        || !crate::fast::input_modality::is_keyboard(window)
+            && hitbox.hit_test(window)
+            && !crate::fast::layers::hover_freeze::frozen(window);
     window
         .retained_state
         .hover_reads
@@ -2305,18 +2382,4 @@ fn paint_component(
             element.paint(window, cx);
         },
     );
-}
-
-impl HitboxId {
-    /// Whether the hitbox is hovered, as [`HitboxId::is_hovered`] answers,
-    /// without noting that it was asked.
-    pub(crate) fn hovered_now(self, window: &Window) -> bool {
-        if window.captured_hitbox == Some(self) {
-            return true;
-        }
-        if crate::fast::layers::hover_freeze::hides_hover(window) {
-            return false;
-        }
-        self.hit_test(window)
-    }
 }

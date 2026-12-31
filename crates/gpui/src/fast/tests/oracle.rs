@@ -984,18 +984,24 @@ fn run(seed: u64, steps: usize, a11y: bool) -> (u64, usize) {
         }
     }
     let mut rng = StdRng::seed_from_u64(seed);
+    // Typing draws from its own numbers, so the other changes stay the ones
+    // they were before it was added.
+    let mut typing = StdRng::seed_from_u64(!seed);
     let mut history: Vec<Vec<Change>> = Vec::new();
     let mut reused = 0;
     let mut frames_reusing_subtrees = 0;
 
     for step in 0..steps {
-        let changes: Vec<Change> = if step == 0 {
+        let mut changes: Vec<Change> = if step == 0 {
             Vec::new()
         } else {
             (0..rng.random_range(1..=3))
                 .map(|_| Change::random(&mut rng))
                 .collect()
         };
+        if typing.random_bool(0.1) {
+            changes.push(Change::Key);
+        }
         for change in &changes {
             apply(&mut cx, incremental, change);
             apply(&mut cx, from_scratch, change);

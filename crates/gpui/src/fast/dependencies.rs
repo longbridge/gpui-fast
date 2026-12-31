@@ -166,6 +166,12 @@ pub(crate) mod ambient {
     /// The modifier keys and caps lock: [`crate::Window::modifiers`] and
     /// [`crate::Window::capslock`].
     pub(crate) struct Keys;
+    /// Where the focus is: [`crate::Window::focused`]. Whether one handle is
+    /// focused is noted by [`crate::fast::focus`] instead.
+    pub(crate) struct Focus;
+    /// Whether the last input was the keyboard:
+    /// [`crate::Window::last_input_was_keyboard`].
+    pub(crate) struct Modality;
 }
 
 /// A window's handle on the app's dependency recording, so that reading the
@@ -203,6 +209,43 @@ pub(crate) fn read_pointer(window: &crate::Window) {
 #[inline(always)]
 pub(crate) fn read_keys(window: &crate::Window) {
     window.retained_state.ambient_reads.note::<ambient::Keys>();
+}
+
+/// Notes, for any recording that is open, that where `window`'s focus is was
+/// read.
+#[inline(always)]
+pub(crate) fn read_focus(window: &crate::Window) {
+    window.retained_state.ambient_reads.note::<ambient::Focus>();
+}
+
+/// Notes, for any recording that is open, that whether `window`'s last input
+/// was the keyboard was read.
+#[inline(always)]
+pub(crate) fn read_modality(window: &crate::Window) {
+    window
+        .retained_state
+        .ambient_reads
+        .note::<ambient::Modality>();
+}
+
+/// Notes, for any recording that is open, that the dispatch tree of `window`'s
+/// last frame was read: a key binding shown for an action, or whether one
+/// handle contains another. A view may ask before what it asks about was drawn,
+/// so it asks again whenever the focus or the modality changes, as when either
+/// refreshed the window.
+#[inline(always)]
+pub(crate) fn read_dispatch_tree(window: &crate::Window) {
+    read_focus(window);
+    read_modality(window);
+}
+
+/// Marks what each of `views` shows as changed, as notifying it does. A view
+/// drawn in several places is one entry of the dispatch tree, and the views
+/// around the others only learn from this that they hold it.
+pub(crate) fn views_changed(views: &[EntityId], cx: &mut App) {
+    for view in views {
+        cx.entities.access_log.stamp_changed(*view);
+    }
 }
 
 /// The pointer and modifier keys before a window handled an input event, to
