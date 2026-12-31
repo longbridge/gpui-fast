@@ -93,7 +93,7 @@ pub(crate) struct WindowsWindowState {
     pub(crate) display: Cell<WindowsDisplay>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
-    fullscreen: Cell<Option<StyleAndBounds>>,
+    pub(crate) fullscreen: Cell<Option<StyleAndBounds>>,
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
@@ -250,7 +250,10 @@ impl WindowsWindowState {
         };
         (
             calculate_client_rect(
-                placement.rcNormalPosition,
+                crate::fast::backdrop::effective_normal_rect(
+                    &self.fast_backdrop,
+                    placement.rcNormalPosition,
+                ),
                 &crate::fast::backdrop::windowed_border_offset(
                     &self.fast_backdrop,
                     &self.border_offset,
@@ -409,6 +412,7 @@ impl WindowsWindowInner {
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
         }
+        let _ = crate::fast::backdrop::flush_pending_normal_rect(self);
     }
 
     pub(crate) fn system_settings(&self) -> &WindowsSystemSettings {
@@ -1582,12 +1586,12 @@ const FRAME_STYLE: WINDOW_STYLE = WINDOW_STYLE(
 const WINDOWED_STYLE: WINDOW_STYLE = WINDOW_STYLE(FRAME_STYLE.0 | WS_POPUP.0);
 
 #[derive(Copy, Clone)]
-struct StyleAndBounds {
-    style: WINDOW_STYLE,
-    x: i32,
-    y: i32,
-    cx: i32,
-    cy: i32,
+pub(crate) struct StyleAndBounds {
+    pub(crate) style: WINDOW_STYLE,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) cx: i32,
+    pub(crate) cy: i32,
 }
 
 #[repr(C)]

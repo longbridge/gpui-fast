@@ -46,13 +46,14 @@ use windows::Win32::{
         WindowsAndMessaging::{
             GetClientRect, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
             HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
-            IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_NOZORDER, SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT,
+            IsWindowVisible, IsZoomed, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPlacement, SetWindowPos,
+            WINDOWPLACEMENT,
         },
     },
 };
 
-use crate::{HiLoWord, WindowBorderOffset, WindowsWindowInner};
+use crate::{HiLoWord, StyleAndBounds, WindowBorderOffset, WindowsWindowInner};
 
 /// The first Windows 10 build with `ACCENT_ENABLE_ACRYLICBLURBEHIND`.
 const ACRYLIC_ACCENT_MIN_BUILD: u32 = 17763;
@@ -68,6 +69,13 @@ const INTERIOR_RESIZE_BAND_PX: f32 = 6.0;
 #[derive(Debug, Default)]
 pub(crate) struct BackdropFrame {
     borderless_frame: Cell<bool>,
+    /// Deferred inset `(left, top, right, bottom)` to apply to
+    /// `WINDOWPLACEMENT::rcNormalPosition` once a hidden maximized/minimized
+    /// window becomes visible (or leaves fullscreen). Keeping it here avoids
+    /// calling `SetWindowPlacement` on a hidden window — which would show it
+    /// early — while letting `calculate_window_bounds` report the exact
+    /// restored bounds immediately.
+    pending_normal_rect_inset: Cell<(i32, i32, i32, i32)>,
 }
 
 /// Blurs what is behind the window: acrylic where the system backdrop exists,
@@ -116,6 +124,10 @@ pub(crate) fn sync_frame(
         window.hide_title_bar,
         background_appearance,
     );
+    sync_frame_mode(window, next_borderless);
+}
+
+fn sync_frame_mode(window: &WindowsWindowInner, next_borderless: bool) {
     let prev_borderless = window.state.fast_backdrop.borderless_frame.get();
     if prev_borderless == next_borderless {
         return;
@@ -123,7 +135,8 @@ pub(crate) fn sync_frame(
 
     let hwnd = window.hwnd;
     let is_fullscreen = window.state.is_fullscreen();
-    let is_maximized = window.state.is_maximized();
+    let is_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+    let is_maximized = !is_fullscreen && is_zoomed;
     let is_iconic = unsafe { IsIconic(hwnd) }.as_bool();
     let old_sides = sides_for_mode(prev_borderless, &window.state.border_offset);
     let new_sides = sides_for_mode(next_borderless, &window.state.border_offset);
@@ -158,6 +171,13 @@ pub(crate) fn sync_frame(
     unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) }.log_err();
 
     if let Some((origin, client_rect)) = preserved_client {
+        // Any deferred normal-rect inset is superseded once the live windowed
+        // HWND is positioned explicitly from its current client rect.
+        window
+            .state
+            .fast_backdrop
+            .pending_normal_rect_inset
+            .set((0, 0, 0, 0));
         let target = outer_rect_for_client(origin, client_rect, new_sides);
         unsafe {
             SetWindowPos(
@@ -172,23 +192,29 @@ pub(crate) fn sync_frame(
         }
         .log_err();
     } else {
-        // Keep the saved normal rect aligned with the new border thickness so
-        // restoring a visible maximized or minimized window preserves its
-        // client bounds without accidentally showing a hidden window.
-        if (is_maximized || is_iconic) && unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            let mut placement = WINDOWPLACEMENT {
-                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_ok() {
-                placement.rcNormalPosition = adjust_rect_for_border_transition(
-                    placement.rcNormalPosition,
-                    old_sides,
-                    new_sides,
-                );
-                unsafe { SetWindowPlacement(hwnd, &placement) }.log_err();
+        if is_fullscreen {
+            if let Some(saved) = window.state.fullscreen.get() {
+                if !is_zoomed {
+                    // Opened or entered fullscreen from a windowed state:
+                    // `saved` holds the windowed outer rect that leaving
+                    // fullscreen will put back.
+                    window
+                        .state
+                        .fullscreen
+                        .set(Some(adjust_style_and_bounds(saved, old_sides, new_sides)));
+                } else {
+                    // Entered fullscreen from a maximized window: `saved` holds
+                    // the maximized overhang rect (which stays inset by the
+                    // native frame), while the underlying `rcNormalPosition`
+                    // still tracks the windowed outer rect.
+                    queue_normal_rect_inset(&window.state.fast_backdrop, old_sides, new_sides);
+                }
             }
+        } else if is_maximized || is_iconic {
+            queue_normal_rect_inset(&window.state.fast_backdrop, old_sides, new_sides);
+            let _ = flush_pending_normal_rect(window);
         }
+
         unsafe {
             SetWindowPos(
                 hwnd,
@@ -202,6 +228,76 @@ pub(crate) fn sync_frame(
         }
         .log_err();
     }
+}
+
+/// Applies any deferred `rcNormalPosition` inset once the window is visible and
+/// out of fullscreen.
+///
+/// Returns `true` if a hidden maximized/minimized window transitioned straight
+/// to a restored state and had its live outer rect resized synchronously (which
+/// delivers a fresh `WM_SIZE` with the final client dimensions).
+pub(crate) fn flush_pending_normal_rect(window: &WindowsWindowInner) -> bool {
+    if window.destroyed.get() || window.state.is_fullscreen() {
+        return false;
+    }
+    let inset = window.state.fast_backdrop.pending_normal_rect_inset.get();
+    if inset == (0, 0, 0, 0) {
+        return false;
+    }
+    let hwnd = window.hwnd;
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return false;
+    }
+
+    window
+        .state
+        .fast_backdrop
+        .pending_normal_rect_inset
+        .set((0, 0, 0, 0));
+
+    let is_maximized = window.state.is_maximized();
+    let is_iconic = unsafe { IsIconic(hwnd) }.as_bool();
+    if is_maximized || is_iconic {
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_ok() {
+            placement.rcNormalPosition = apply_inset(placement.rcNormalPosition, inset);
+            if is_iconic && placement.showCmd == SW_SHOWMINIMIZED.0 as u32 {
+                placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+            }
+            unsafe { SetWindowPlacement(hwnd, &placement) }.log_err();
+        }
+        false
+    } else {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+            let target = apply_inset(rect, inset);
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    target.left,
+                    target.top,
+                    target.right - target.left,
+                    target.bottom - target.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+            }
+            .log_err();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Applies any deferred `rcNormalPosition` inset to `rect` so
+/// `calculate_window_bounds` reports the exact restored bounds even before a
+/// hidden maximized window is shown.
+pub(crate) fn effective_normal_rect(frame: &BackdropFrame, rect: RECT) -> RECT {
+    apply_inset(rect, frame.pending_normal_rect_inset.get())
 }
 
 /// Returns the effective windowed border offset between the outer HWND rect and
@@ -265,6 +361,37 @@ pub(crate) fn hit_test_resize_border(
     }
 }
 
+fn queue_normal_rect_inset(
+    frame: &BackdropFrame,
+    old_sides: (i32, i32, i32, i32),
+    new_sides: (i32, i32, i32, i32),
+) {
+    let next = accumulate_inset(frame.pending_normal_rect_inset.get(), old_sides, new_sides);
+    frame.pending_normal_rect_inset.set(next);
+}
+
+fn accumulate_inset(
+    current: (i32, i32, i32, i32),
+    old_sides: (i32, i32, i32, i32),
+    new_sides: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    (
+        current.0 + (old_sides.0 - new_sides.0),
+        current.1 + (old_sides.1 - new_sides.1),
+        current.2 + (old_sides.2 - new_sides.2),
+        current.3 + (old_sides.3 - new_sides.3),
+    )
+}
+
+fn apply_inset(rect: RECT, inset: (i32, i32, i32, i32)) -> RECT {
+    RECT {
+        left: rect.left + inset.0,
+        top: rect.top + inset.1,
+        right: rect.right - inset.2,
+        bottom: rect.bottom - inset.3,
+    }
+}
+
 fn sides_for_mode(borderless: bool, native_offset: &WindowBorderOffset) -> (i32, i32, i32, i32) {
     if borderless {
         (0, 0, 0, 0)
@@ -322,11 +449,27 @@ fn adjust_rect_for_border_transition(
     old_sides: (i32, i32, i32, i32),
     new_sides: (i32, i32, i32, i32),
 ) -> RECT {
-    RECT {
-        left: rect.left + (old_sides.0 - new_sides.0),
-        top: rect.top + (old_sides.1 - new_sides.1),
-        right: rect.right - (old_sides.2 - new_sides.2),
-        bottom: rect.bottom - (old_sides.3 - new_sides.3),
+    apply_inset(rect, accumulate_inset((0, 0, 0, 0), old_sides, new_sides))
+}
+
+fn adjust_style_and_bounds(
+    saved: StyleAndBounds,
+    old_sides: (i32, i32, i32, i32),
+    new_sides: (i32, i32, i32, i32),
+) -> StyleAndBounds {
+    let rect = RECT {
+        left: saved.x,
+        top: saved.y,
+        right: saved.x + saved.cx,
+        bottom: saved.y + saved.cy,
+    };
+    let adjusted = adjust_rect_for_border_transition(rect, old_sides, new_sides);
+    StyleAndBounds {
+        style: saved.style,
+        x: adjusted.left,
+        y: adjusted.top,
+        cx: adjusted.right - adjusted.left,
+        cy: adjusted.bottom - adjusted.top,
     }
 }
 
@@ -365,15 +508,17 @@ mod tests {
         Foundation::{POINT, RECT},
         UI::WindowsAndMessaging::{
             HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+            WINDOW_STYLE,
         },
     };
 
     use super::{
         ACRYLIC_ACCENT_MIN_BUILD, BackdropFrame, SYSTEM_BACKDROP_BUILD,
-        adjust_rect_for_border_transition, hit_test_interior_resize, outer_rect_for_client,
+        adjust_rect_for_border_transition, adjust_style_and_bounds, effective_normal_rect,
+        hit_test_interior_resize, outer_rect_for_client, queue_normal_rect_inset,
         resize_border_band, uses_borderless_accent_blur, windowed_border_offset,
     };
-    use crate::WindowBorderOffset;
+    use crate::{StyleAndBounds, WindowBorderOffset};
 
     #[test]
     fn borderless_accent_blur_targets_only_pre_22621_custom_titlebar_blurred_windows() {
@@ -553,6 +698,477 @@ mod tests {
                 opaque_outer.right,
                 opaque_outer.bottom,
             )
+        );
+    }
+
+    #[test]
+    fn hidden_maximized_pending_normal_rect_inset_preserves_bounds_and_cancels_on_toggle() {
+        let frame = BackdropFrame::default();
+        let native_sides = (9, 0, 9, 9);
+        let borderless_sides = (0, 0, 0, 0);
+        // 750x500 client at (250, 188) stored in Win32 placement with 9 px borders.
+        let raw_normal = RECT {
+            left: 241,
+            top: 188,
+            right: 1009,
+            bottom: 697,
+        };
+
+        queue_normal_rect_inset(&frame, native_sides, borderless_sides);
+        let adjusted = effective_normal_rect(&frame, raw_normal);
+        assert_eq!(
+            (
+                adjusted.left,
+                adjusted.top,
+                adjusted.right - adjusted.left,
+                adjusted.bottom - adjusted.top,
+            ),
+            (250, 188, 750, 500)
+        );
+
+        // Toggling back while still hidden cancels the pending inset cleanly.
+        queue_normal_rect_inset(&frame, borderless_sides, native_sides);
+        let restored = effective_normal_rect(&frame, raw_normal);
+        assert_eq!(
+            (restored.left, restored.top, restored.right, restored.bottom),
+            (
+                raw_normal.left,
+                raw_normal.top,
+                raw_normal.right,
+                raw_normal.bottom
+            )
+        );
+    }
+
+    #[test]
+    fn fullscreen_saved_bounds_adjust_in_both_directions() {
+        let native_sides = (9, 0, 9, 9);
+        let borderless_sides = (0, 0, 0, 0);
+
+        // Window opened fullscreen with native borders, then switched to Blurred.
+        let opened_opaque = StyleAndBounds {
+            style: WINDOW_STYLE(0),
+            x: 241,
+            y: 188,
+            cx: 768,
+            cy: 509,
+        };
+        let to_blurred = adjust_style_and_bounds(opened_opaque, native_sides, borderless_sides);
+        assert_eq!(
+            (to_blurred.x, to_blurred.y, to_blurred.cx, to_blurred.cy),
+            (250, 188, 750, 500)
+        );
+
+        // Windowed Blurred (625x375) enters fullscreen, switches to Opaque, then leaves.
+        let saved_blurred = StyleAndBounds {
+            style: WINDOW_STYLE(0),
+            x: 250,
+            y: 188,
+            cx: 625,
+            cy: 375,
+        };
+        let to_opaque = adjust_style_and_bounds(saved_blurred, borderless_sides, native_sides);
+        assert_eq!(
+            (to_opaque.x, to_opaque.y, to_opaque.cx, to_opaque.cy),
+            (241, 188, 643, 384)
+        );
+        // Switching back to Blurred while still fullscreen returns to exact saved rect.
+        let back_to_blurred = adjust_style_and_bounds(to_opaque, native_sides, borderless_sides);
+        assert_eq!(
+            (
+                back_to_blurred.x,
+                back_to_blurred.y,
+                back_to_blurred.cx,
+                back_to_blurred.cy,
+            ),
+            (250, 188, 625, 375)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "d3d11"))]
+mod native_window_tests {
+    use std::{
+        cell::RefCell,
+        future::Future,
+        pin::Pin,
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    use gpui::{
+        AnyWindowHandle, AppContext, Application, AsyncApp, Bounds, Context, IntoElement, Render,
+        Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, px, rgb, size,
+    };
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{
+        Foundation::{HWND, POINT, RECT},
+        Graphics::Gdi::ClientToScreen,
+        UI::WindowsAndMessaging::{
+            GetClientRect, IsWindow, IsWindowVisible, PostQuitMessage, SW_RESTORE, SW_SHOWNA,
+            ShowWindow,
+        },
+    };
+
+    use super::{flush_pending_normal_rect, sync_frame_mode};
+    use crate::{WindowsPlatform, WindowsWindowInner, window_from_hwnd};
+
+    struct SolidView;
+
+    impl Render for SolidView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(rgb(0x243654))
+        }
+    }
+
+    struct QuitOnDrop;
+
+    impl Drop for QuitOnDrop {
+        fn drop(&mut self) {
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+
+    fn window_hwnd(window: &Window) -> Result<HWND, String> {
+        let handle = HasWindowHandle::window_handle(window)
+            .map_err(|error| format!("window handle failed: {error}"))?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Ok(HWND(win32.hwnd.get() as *mut _)),
+            other => Err(format!("expected Win32 handle, got {other:?}")),
+        }
+    }
+
+    fn client_origin_and_size(hwnd: HWND) -> Result<((i32, i32), (i32, i32)), String> {
+        let mut rect = RECT::default();
+        let mut origin = POINT::default();
+        unsafe {
+            GetClientRect(hwnd, &mut rect)
+                .map_err(|error| format!("GetClientRect failed: {error}"))?;
+            if !ClientToScreen(hwnd, &mut origin).as_bool() {
+                return Err("ClientToScreen failed".to_string());
+            }
+        }
+        Ok((
+            (origin.x, origin.y),
+            (rect.right - rect.left, rect.bottom - rect.top),
+        ))
+    }
+
+    fn assert_bounds_close(
+        actual: Bounds<gpui::Pixels>,
+        expected: Bounds<gpui::Pixels>,
+        context: &str,
+    ) -> Result<(), String> {
+        let close = |a: gpui::Pixels, b: gpui::Pixels| (f32::from(a) - f32::from(b)).abs() <= 1.0;
+        if close(actual.origin.x, expected.origin.x)
+            && close(actual.origin.y, expected.origin.y)
+            && close(actual.size.width, expected.size.width)
+            && close(actual.size.height, expected.size.height)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "{context}: actual {actual:?} != expected {expected:?}"
+            ))
+        }
+    }
+
+    async fn wait_until(
+        cx: &AsyncApp,
+        description: &str,
+        predicate: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !predicate() {
+            if Instant::now() >= deadline {
+                return Err(format!("timed out waiting for {description}"));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+        }
+        Ok(())
+    }
+
+    fn run_with_window<F>(options: WindowOptions, body: F)
+    where
+        F: FnOnce(
+                AnyWindowHandle,
+                HWND,
+                Rc<WindowsWindowInner>,
+                AsyncApp,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>>>>
+            + 'static,
+    {
+        let result: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+        let platform = Rc::new(WindowsPlatform::new(false).expect("WindowsPlatform::new"));
+        Application::with_platform(platform).run({
+            let result = result.clone();
+            move |cx| {
+                let window_task = cx.open_window(options, |_, cx| cx.new(|_| SolidView));
+                cx.spawn(async move |cx| {
+                    let _quit = QuitOnDrop;
+                    let outcome = async {
+                        let window = window_task
+                            .await
+                            .map_err(|error| format!("open_window failed: {error:#}"))?;
+                        let hwnd = window
+                            .update(cx, |_, window, _| window_hwnd(window))
+                            .map_err(|error| format!("window update failed: {error:#}"))??;
+                        let inner = window_from_hwnd(hwnd)
+                            .ok_or_else(|| "window_from_hwnd returned None".to_string())?;
+
+                        let body_result = body(window.into(), hwnd, inner, cx.clone()).await;
+
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                        let teardown_deadline = Instant::now() + Duration::from_secs(5);
+                        while unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                            if Instant::now() >= teardown_deadline {
+                                return Err("test window HWND was not destroyed".to_string());
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                        }
+                        body_result
+                    }
+                    .await;
+                    *result.borrow_mut() = Some(outcome);
+                })
+                .detach();
+            }
+        });
+
+        match result.borrow_mut().take() {
+            Some(Ok(())) => {}
+            Some(Err(message)) => panic!("{message}"),
+            None => panic!("backdrop native test exited without producing a result"),
+        }
+    }
+
+    fn custom_titlebar_options(bounds: WindowBounds, show: bool) -> WindowOptions {
+        WindowOptions {
+            window_bounds: Some(bounds),
+            titlebar: Some(TitlebarOptions {
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            show,
+            focus: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hidden_maximized_window_preserves_bounds_and_restored_size() {
+        let requested = Bounds::new(point(px(120.), px(100.)), size(px(480.), px(320.)));
+        run_with_window(
+            custom_titlebar_options(WindowBounds::Maximized(requested), false),
+            move |window, hwnd, inner, mut cx| {
+                Box::pin(async move {
+                    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                        return Err("window opened with show=false should start hidden".to_string());
+                    }
+                    if !inner.state.is_maximized() {
+                        return Err(
+                            "window opened maximized should report is_maximized".to_string()
+                        );
+                    }
+
+                    let baseline_bounds = window
+                        .update(&mut cx, |_, window, _| window.window_bounds())
+                        .map_err(|error| format!("baseline window_bounds failed: {error:#}"))?;
+                    let WindowBounds::Maximized(expected_rect) = baseline_bounds else {
+                        return Err(format!(
+                            "expected Maximized bounds, got {baseline_bounds:?}"
+                        ));
+                    };
+
+                    // Simulate `set_background_appearance(Blurred)` on a pre-22621 build while hidden.
+                    sync_frame_mode(&inner, true);
+
+                    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                        return Err("sync_frame_mode must not show a hidden window".to_string());
+                    }
+
+                    let hidden_bounds = window
+                        .update(&mut cx, |_, window, _| window.window_bounds())
+                        .map_err(|error| format!("hidden window_bounds failed: {error:#}"))?;
+                    let WindowBounds::Maximized(hidden_rect) = hidden_bounds else {
+                        return Err(format!(
+                            "expected Maximized bounds while hidden, got {hidden_bounds:?}"
+                        ));
+                    };
+                    assert_bounds_close(hidden_rect, expected_rect, "hidden maximized bounds")?;
+
+                    // Show the window and flush its deferred `rcNormalPosition` inset.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    }
+                    let _ = flush_pending_normal_rect(&inner);
+                    wait_until(&cx, "maximized window visibility", || {
+                        unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    })
+                    .await?;
+
+                    let visible_bounds = window
+                        .update(&mut cx, |_, window, _| window.window_bounds())
+                        .map_err(|error| format!("visible window_bounds failed: {error:#}"))?;
+                    let WindowBounds::Maximized(visible_rect) = visible_bounds else {
+                        return Err(format!(
+                            "expected Maximized bounds after show, got {visible_bounds:?}"
+                        ));
+                    };
+                    assert_bounds_close(visible_rect, expected_rect, "visible maximized bounds")?;
+
+                    // Restoring from maximized must land on the exact client size.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    wait_until(&cx, "window restore from maximized", || {
+                        !inner.state.is_maximized()
+                    })
+                    .await?;
+
+                    let scale = inner.state.scale_factor.get();
+                    let expected_size = expected_rect.size.to_device_pixels(scale);
+                    let (_, (actual_w, actual_h)) = client_origin_and_size(hwnd)?;
+                    if (actual_w - expected_size.width.0).abs() > 1
+                        || (actual_h - expected_size.height.0).abs() > 1
+                    {
+                        return Err(format!(
+                            "restored client size ({actual_w}x{actual_h}) != expected ({}x{})",
+                            expected_size.width.0, expected_size.height.0
+                        ));
+                    }
+
+                    Ok(())
+                })
+            },
+        );
+    }
+
+    #[test]
+    fn opened_fullscreen_window_preserves_restored_client_size() {
+        let requested = Bounds::new(point(px(120.), px(100.)), size(px(480.), px(320.)));
+        run_with_window(
+            custom_titlebar_options(WindowBounds::Fullscreen(requested), true),
+            move |window, hwnd, inner, mut cx| {
+                Box::pin(async move {
+                    if !inner.state.is_fullscreen() {
+                        return Err(
+                            "window opened fullscreen should report is_fullscreen".to_string()
+                        );
+                    }
+                    let expected_rect = match window
+                        .update(&mut cx, |_, window, _| window.window_bounds())
+                        .map_err(|error| format!("window_bounds failed: {error:#}"))?
+                    {
+                        WindowBounds::Fullscreen(bounds) => bounds,
+                        other => return Err(format!("expected Fullscreen bounds, got {other:?}")),
+                    };
+
+                    // Simulate `set_background_appearance(Blurred)` on a pre-22621 build.
+                    sync_frame_mode(&inner, true);
+                    wait_until(&cx, "fullscreen window visibility", || {
+                        unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    })
+                    .await?;
+
+                    window
+                        .update(&mut cx, |_, window, _| window.toggle_fullscreen())
+                        .map_err(|error| format!("leave fullscreen failed: {error:#}"))?;
+                    wait_until(&cx, "leaving fullscreen", || !inner.state.is_fullscreen()).await?;
+
+                    let scale = inner.state.scale_factor.get();
+                    let expected_size = expected_rect.size.to_device_pixels(scale);
+                    let (_, (actual_w, actual_h)) = client_origin_and_size(hwnd)?;
+                    if (actual_w - expected_size.width.0).abs() > 1
+                        || (actual_h - expected_size.height.0).abs() > 1
+                    {
+                        return Err(format!(
+                            "restored client size ({actual_w}x{actual_h}) != expected ({}x{})",
+                            expected_size.width.0, expected_size.height.0
+                        ));
+                    }
+
+                    Ok(())
+                })
+            },
+        );
+    }
+
+    #[test]
+    fn fullscreen_appearance_toggle_preserves_restored_client_bounds() {
+        let requested = Bounds::new(point(px(120.), px(100.)), size(px(480.), px(320.)));
+        run_with_window(
+            custom_titlebar_options(WindowBounds::Windowed(requested), true),
+            move |window, hwnd, inner, mut cx| {
+                Box::pin(async move {
+                    wait_until(&cx, "windowed visibility", || {
+                        unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    })
+                    .await?;
+
+                    // 1. Blurred -> fullscreen -> Opaque -> leave fullscreen.
+                    sync_frame_mode(&inner, true);
+                    let before_opaque = client_origin_and_size(hwnd)?;
+
+                    window
+                        .update(&mut cx, |_, window, _| window.toggle_fullscreen())
+                        .map_err(|error| format!("enter fullscreen failed: {error:#}"))?;
+                    wait_until(&cx, "entering fullscreen (1)", || {
+                        inner.state.is_fullscreen()
+                    })
+                    .await?;
+
+                    sync_frame_mode(&inner, false);
+
+                    window
+                        .update(&mut cx, |_, window, _| window.toggle_fullscreen())
+                        .map_err(|error| format!("leave fullscreen failed: {error:#}"))?;
+                    wait_until(&cx, "leaving fullscreen (1)", || {
+                        !inner.state.is_fullscreen()
+                    })
+                    .await?;
+
+                    let after_opaque = client_origin_and_size(hwnd)?;
+                    if after_opaque != before_opaque {
+                        return Err(format!(
+                            "Blurred->fullscreen->Opaque->leave drifted: {after_opaque:?} != {before_opaque:?}"
+                        ));
+                    }
+
+                    // 2. Opaque -> fullscreen -> Blurred -> leave fullscreen.
+                    let before_blurred = after_opaque;
+                    window
+                        .update(&mut cx, |_, window, _| window.toggle_fullscreen())
+                        .map_err(|error| format!("enter fullscreen (2) failed: {error:#}"))?;
+                    wait_until(&cx, "entering fullscreen (2)", || {
+                        inner.state.is_fullscreen()
+                    })
+                    .await?;
+
+                    sync_frame_mode(&inner, true);
+
+                    window
+                        .update(&mut cx, |_, window, _| window.toggle_fullscreen())
+                        .map_err(|error| format!("leave fullscreen (2) failed: {error:#}"))?;
+                    wait_until(&cx, "leaving fullscreen (2)", || {
+                        !inner.state.is_fullscreen()
+                    })
+                    .await?;
+
+                    let after_blurred = client_origin_and_size(hwnd)?;
+                    if after_blurred != before_blurred {
+                        return Err(format!(
+                            "Opaque->fullscreen->Blurred->leave drifted: {after_blurred:?} != {before_blurred:?}"
+                        ));
+                    }
+
+                    Ok(())
+                })
+            },
         );
     }
 }

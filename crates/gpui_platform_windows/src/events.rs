@@ -248,6 +248,10 @@ impl WindowsWindowInner {
             return Some(0);
         }
 
+        if crate::fast::backdrop::flush_pending_normal_rect(self) {
+            return Some(0);
+        }
+
         let width = lparam.loword().max(1) as i32;
         let height = lparam.hiword().max(1) as i32;
         let new_size = size(DevicePixels(width), DevicePixels(height));
