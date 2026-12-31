@@ -695,7 +695,7 @@ pub(crate) fn replay_offset_reads(reads: &OffsetReads) -> Range<usize> {
 /// A state read more than one way counts as its offset read, unless every
 /// read only asked whether a list is at its end and got the same answer.
 #[derive(Clone, Default)]
-pub(crate) struct OffsetReads(Option<Rc<[OffsetRead]>>);
+pub(crate) struct OffsetReads(pub(crate) Option<Rc<[OffsetRead]>>);
 
 impl OffsetReads {
     fn of(reads: &[OffsetRead]) -> Self {
@@ -808,10 +808,7 @@ fn without_scroll_state(
         .filter(|read| read.version.id() != *id)
         .cloned()
         .collect();
-    Some(RenderDependencies {
-        states: states.into(),
-        ..dependencies.clone()
-    })
+    Some(dependencies.with_states(states.into()))
 }
 
 /// The view whose element is being prepainted: the one holding the scroll
@@ -902,10 +899,7 @@ pub(crate) fn without_entity(
         .copied()
         .filter(|other| *other != entity)
         .collect();
-    Some(RenderDependencies {
-        entities: entities.into(),
-        ..dependencies.clone()
-    })
+    Some(dependencies.with_entities(entities.into()))
 }
 
 /// The view holding the scroll container being prepainted.
@@ -1294,10 +1288,7 @@ fn owner_change(
     let render_only;
     let own = match &owner.render_offset_reads {
         Some(reads) if owner.render_dependencies.is_none() => {
-            render_only = RenderDependencies {
-                offset_reads: reads.clone(),
-                ..own.clone()
-            };
+            render_only = own.with_offset_reads(reads.clone());
             &render_only
         }
         _ => own,

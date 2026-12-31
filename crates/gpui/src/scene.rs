@@ -560,9 +560,7 @@ impl Primitive {
 
     #[inline] // fast: also read by fast::scene
     pub(crate) fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
-        self.transformation()
-            .transform_bounds(*self.bounds())
-            .intersect(&self.content_mask().bounds)
+        crate::fast::scene::clipped_bounds(self)
     }
 
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {

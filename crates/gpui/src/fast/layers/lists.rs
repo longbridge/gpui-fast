@@ -3134,10 +3134,10 @@ pub(crate) fn paint_row(
 /// shown again for it, and marked the rows held besides to be before they
 /// show.
 fn handed_since(old: &RenderDependencies, now: &RenderDependencies) -> RenderDependencies {
-    RenderDependencies {
-        entities: crate::fast::dependencies::merge_sorted(&old.entities, &now.entities),
-        ..now.clone()
-    }
+    now.with_entities(crate::fast::dependencies::merge_sorted(
+        &old.entities,
+        &now.entities,
+    ))
 }
 
 /// Marks `row`, which the layer holds at `ix` and `frame` kept, rendered

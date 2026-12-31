@@ -486,28 +486,38 @@ impl TaffyLayoutEngine {
 
     /// Takes the node retained under `key` for use in this frame.
     fn claim(&mut self, key: Option<u64>) -> Claim {
+        self.claim_with_info(key).0
+    }
+
+    /// Takes the node retained under `key` for use in this frame, also
+    /// returning whether it was previously a measured node and its stored
+    /// style fingerprint, avoiding redundant `FxHashMap` probes by callers.
+    fn claim_with_info(&mut self, key: Option<u64>) -> (Claim, bool, u64) {
         let Some(key) = key else {
-            return Claim::Unkeyed;
+            return (Claim::Unkeyed, false, 0);
         };
         let retention = &mut self.retention;
         let frame = retention.frame;
         let Some(node) = retention.retained.get_mut(&key) else {
-            return Claim::Vacant(key);
+            return (Claim::Vacant(key), false, 0);
         };
         if node.claimed_in_frame == frame {
             // Two elements resolved to one key. Letting both use the node would
             // corrupt the tree, and retaining the second under the same key
             // would strand the first, so the second goes unkeyed.
-            return Claim::Unkeyed;
+            return (Claim::Unkeyed, false, 0);
         }
         node.claimed_in_frame = frame;
         node.lingers |= retention.list_rows > 0;
+        let id = node.id;
+        let measured = node.measured;
+        let style_fingerprint = node.style_fingerprint;
         retention.claimed_this_frame += 1;
         retention.stats.nodes_reused += 1;
         if retention.open_key_recordings > 0 {
             retention.claimed_key_log.push(key);
         }
-        Claim::Reused(key, node.id)
+        (Claim::Reused(key, id), measured, style_fingerprint)
     }
 
     /// Starts recording the keys of the nodes claimed or allocated from now
@@ -698,21 +708,17 @@ impl TaffyLayoutEngine {
 
     /// Brings a retained node's style up to date with `style`, converting and
     /// comparing it only when it is not the request the node was last given.
-    fn apply_requested_style(
+    fn apply_requested_style_with_fingerprint(
         &mut self,
         key: u64,
         id: LayoutId,
+        previous_fingerprint: u64,
         style: &Style,
         rem_size: Pixels,
         scale_factor: f32,
     ) {
         let fingerprint = layout_fingerprint(style, rem_size, scale_factor);
-        let node = self
-            .retention
-            .retained
-            .get_mut(&key)
-            .expect("a claimed key is always present");
-        if node.style_fingerprint == fingerprint {
+        if previous_fingerprint == fingerprint {
             self.retention.stats.style_compares += 1;
             // A field `layout_fingerprint` fails to read would leave the node
             // with a stale style whenever only that field changed, and nothing
@@ -728,6 +734,11 @@ impl TaffyLayoutEngine {
             );
             return;
         }
+        let node = self
+            .retention
+            .retained
+            .get_mut(&key)
+            .expect("a claimed key is always present");
         node.style_fingerprint = fingerprint;
         self.apply_style(id, style.to_taffy(rem_size, scale_factor));
     }
@@ -1122,17 +1133,19 @@ pub(crate) fn request_retained_layout(
     scale_factor: f32,
     children: &[LayoutId],
 ) -> LayoutId {
-    let key = match engine.claim(key) {
-        Claim::Reused(key, id) => {
-            engine.apply_requested_style(key, id, style, rem_size, scale_factor);
+    let key = match engine.claim_with_info(key) {
+        (Claim::Reused(key, id), was_measured, prev_fingerprint) => {
+            engine.apply_requested_style_with_fingerprint(
+                key,
+                id,
+                prev_fingerprint,
+                style,
+                rem_size,
+                scale_factor,
+            );
             engine.apply_children(id, children);
             // A node that measured itself on an earlier frame no longer does.
-            if engine
-                .retention
-                .retained
-                .get(&key)
-                .is_some_and(|node| node.measured)
-            {
+            if was_measured {
                 let node = engine
                     .retention
                     .retained
@@ -1148,8 +1161,8 @@ pub(crate) fn request_retained_layout(
             }
             return id;
         }
-        Claim::Vacant(key) => Some(key),
-        Claim::Unkeyed => None,
+        (Claim::Vacant(key), _, _) => Some(key),
+        (Claim::Unkeyed, _, _) => None,
     };
 
     engine.retention.stats.nodes_created += 1;
@@ -1237,9 +1250,9 @@ fn request_measured_node(
     #[cfg(feature = "stacker")]
     let measure = crate::taffy::StackSafe::new(measure);
 
-    let (key, id) = match engine.claim(key) {
-        Claim::Reused(key, id) => (key, id),
-        claim => {
+    let (key, id, prev_fingerprint) = match engine.claim_with_info(key) {
+        (Claim::Reused(key, id), _, prev_fingerprint) => (key, id, prev_fingerprint),
+        (claim, _, _) => {
             let key = match claim {
                 Claim::Vacant(key) => Some(key),
                 _ => None,
@@ -1263,7 +1276,14 @@ fn request_measured_node(
         }
     };
 
-    engine.apply_requested_style(key, id, style, rem_size, scale_factor);
+    engine.apply_requested_style_with_fingerprint(
+        key,
+        id,
+        prev_fingerprint,
+        style,
+        rem_size,
+        scale_factor,
+    );
     engine.apply_children(id, &[]);
 
     // Nothing says whether the measurement still stands, and what it

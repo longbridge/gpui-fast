@@ -1234,7 +1234,7 @@ impl Window {
         let mut dependencies = self.rendered_frame.retained.records[previous]
             .dependencies
             .written_up_to(writes_now);
-        dependencies.states = kept_states;
+        dependencies = dependencies.with_states(kept_states);
         // Advance only the aggregate; each view keeps its own read checkpoint.
         dependencies.updates = entity_updates;
         for gap in &gaps {
