@@ -1372,6 +1372,18 @@ pub(crate) fn note_hover_read(window: &Window, hitbox: HitboxId) -> Option<bool>
     Some(hovered)
 }
 
+/// Notes that what is being painted inside a retained subtree looks the way
+/// it does because `hitbox` was `hovered`, whether it still is or not.
+pub(crate) fn note_hover(window: &Window, hitbox: HitboxId, hovered: bool) {
+    if !window.retained_state.subtree_stack.is_empty() {
+        window
+            .retained_state
+            .hover_reads
+            .borrow_mut()
+            .push((hitbox, hovered));
+    }
+}
+
 /// Marks the innermost of the retained subtrees an interaction happened
 /// in to be built again rather than reused on the next frame. Its
 /// listener notifies the view it is in, which marks the views around it
