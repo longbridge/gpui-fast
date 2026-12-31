@@ -14,7 +14,7 @@ const SQUARE_SVG: &[u8] =
     br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="8" height="16"/></svg>"#;
 
 /// An SVG `size` wide that turns once in `seconds`.
-fn spinner(size: f32, seconds: u64) -> impl IntoElement {
+pub(super) fn spinner(size: f32, seconds: u64) -> impl IntoElement {
     svg()
         .data(SQUARE_SVG)
         .size(px(size))
@@ -25,7 +25,7 @@ fn spinner(size: f32, seconds: u64) -> impl IntoElement {
         ))
 }
 
-fn still(size: f32) -> impl IntoElement {
+pub(super) fn still(size: f32) -> impl IntoElement {
     svg().data(SQUARE_SVG).size(px(size)).text_color(red())
 }
 
@@ -90,7 +90,7 @@ fn turns(scene: &Scene) -> Vec<(f32, [f32; 2])> {
 /// `periods` has each one's width and how long it takes to turn once, `None`
 /// for one that stays still.
 #[track_caller]
-fn check(cx: &mut VisualTestContext, seconds: f32, periods: &[(f32, Option<f32>)]) {
+pub(super) fn check(cx: &mut VisualTestContext, seconds: f32, periods: &[(f32, Option<f32>)]) {
     cx.update(|window, cx| {
         window.advance_scene_animations(cx);
         let scene = &window.rendered_frame.scene;
@@ -279,7 +279,7 @@ fn a_spinner_in_a_list_row_does_not_take_the_place_of_another(cx: &mut TestAppCo
 }
 
 /// Checks that every sprite `scene` draws turns about its own center.
-fn check_centers(scene: &Scene) {
+pub(super) fn check_centers(scene: &Scene) {
     for sprite in &scene.monochrome_sprites {
         let center = sprite.bounds.center();
         let [[a, b], [c, d]] = sprite.transformation.rotation_scale;

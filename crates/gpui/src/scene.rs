@@ -71,6 +71,7 @@ pub struct Scene {
     pub(crate) sort_scratch: crate::fast::scene::SortScratch,
     pub(crate) fast_purpose: crate::fast::scene::ScenePurpose,
     pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
+    pub(crate) fast_animated_to: crate::fast::timed_sprites::AnimatedTo,
     pub(crate) fast_quad_pieces: Option<smallvec::SmallVec<[Quad; 5]>>,
     pub layers: crate::fast::layers::scene::SceneLayers,
     pub(crate) fast_popups: crate::fast::beyond_window::bands::ScenePopups,
@@ -107,7 +108,7 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
-        if self.try_insert_primitive(sprite.into()) {
+        if crate::fast::timed_sprites::try_insert(self, sprite, &animation) {
             self.animations.push(animation);
         }
     }
@@ -138,7 +139,7 @@ impl Scene {
             sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
-        crate::fast::rounded_clip_scene::advance_animations(self, elapsed);
+        crate::fast::timed_sprites::advance(self, elapsed);
     }
 
     pub fn len(&self) -> usize {
@@ -235,7 +236,7 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
+    pub(crate) fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -1124,9 +1125,9 @@ impl Default for SpriteAnimationId {
 /// every present, so the scene can be presented again without being redrawn.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct SpriteAnimation {
-    transformation: TimedTransformation,
-    center: Point<Pixels>,
-    scale_factor: f32,
+    pub(crate) transformation: TimedTransformation,
+    pub(crate) center: Point<Pixels>,
+    pub(crate) scale_factor: f32,
     base_color: Hsla,
     pub(crate) sprite_index: usize,
 }

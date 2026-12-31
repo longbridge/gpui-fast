@@ -37,6 +37,7 @@ mod test_draw_release;
 mod text;
 mod text_shaping;
 mod timed_clips;
+mod timed_layers;
 mod tooltip;
 mod tracked_entities;
 mod truncation;

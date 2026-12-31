@@ -6,9 +6,14 @@
 //! odd translation pairs other pixels than the window does, so an edge
 //! pixel can come out one level apart (spec §5.6).
 //!
-//! Instead a layer's content is split in two. The *overlay* is every path,
-//! and every primitive drawn after something in the overlay that it
-//! overlaps; the tiles are rasterized from the rest. Each composited frame
+//! Nor are sprites that move by a timed transformation: they are moved in
+//! the frame's scene right before each present, without the frame being drawn
+//! again, which a tile would not follow. One counts as covering all it can
+//! reach as it moves.
+//!
+//! Instead a layer's content is split in two. The *overlay* is every such
+//! path and sprite, and every primitive drawn after something in the overlay
+//! that it overlaps; the tiles are rasterized from the rest. Each composited frame
 //! draws the overlay over the tiles, in drawing order, at the layer's
 //! translation: that is how the window draws it without a layer, path
 //! rasterization included.
@@ -24,9 +29,12 @@ use std::rc::Rc;
 
 use crate::{
     Bounds, ScaledPixels, Scene,
-    fast::layers::{background::draw_order, scene::visible_bounds},
+    fast::{
+        layers::{background::draw_order, scene::visible_bounds},
+        timed_sprites,
+    },
     point,
-    scene::{PaintOperation, Primitive},
+    scene::{PaintOperation, Primitive, SpriteAnimation},
 };
 
 /// Where `primitive` can change pixels: its visible bounds, and for a path
@@ -63,15 +71,18 @@ fn rank(primitive: &Primitive) -> u8 {
 
 /// `operations`, as a scene recorded them (each primitive holding the draw
 /// order the scene gave it), split into the operations tiles are rasterized
-/// from and the overlay, in drawing order. `None` when they paint no path,
-/// and the tiles hold them all.
+/// from and the overlay, in drawing order. `None` when they paint no path and
+/// no sprite that moves by `animations`, and the tiles hold them all.
 pub(crate) fn split(
     operations: &[PaintOperation],
+    animations: &[SpriteAnimation],
 ) -> Option<(Vec<PaintOperation>, Vec<Primitive>)> {
-    let painted_path = operations
-        .iter()
-        .any(|operation| matches!(operation, PaintOperation::Primitive(Primitive::Path(_))));
-    if !painted_path {
+    let painted_path = || {
+        operations
+            .iter()
+            .any(|operation| matches!(operation, PaintOperation::Primitive(Primitive::Path(_))))
+    };
+    if animations.is_empty() && !painted_path() {
         return None;
     }
     // A lifted primitive cannot carry scope markers. Keep scoped paths in
@@ -100,8 +111,10 @@ pub(crate) fn split(
     let mut union: Option<Bounds<ScaledPixels>> = None;
     let mut overlay = Vec::new();
     for ((_, _, ix), primitive) in sequence {
-        let reach = reach(primitive);
-        if matches!(primitive, Primitive::Path(_))
+        let moving = timed_sprites::reach(primitive, animations);
+        let lifted = moving.is_some() || matches!(primitive, Primitive::Path(_));
+        let reach = moving.unwrap_or_else(|| reach(primitive));
+        if lifted
             || union.is_some_and(|union| union.intersects(&reach))
                 && reaches.iter().any(|earlier| earlier.intersects(&reach))
         {
@@ -132,10 +145,11 @@ impl Clone for PaintOperation {
 }
 
 /// `content`, a layer's finished content scene, split into the finished
-/// scene its tiles are rasterized from and its overlay (see [`split`]).
-pub(crate) fn lift(content: Scene) -> (Scene, Rc<[Primitive]>) {
-    let Some((tiles, overlay)) = split(&content.paint_operations) else {
-        return (content, Rc::from([]));
+/// scene its tiles are rasterized from, its overlay (see [`split`]) and the
+/// animations the overlay's sprites name.
+pub(crate) fn lift(content: Scene) -> (Scene, Rc<[Primitive]>, Vec<SpriteAnimation>) {
+    let Some((tiles, overlay)) = split(&content.paint_operations, &content.animations) else {
+        return (content, Rc::from([]), Vec::new());
     };
     let mut rest = Scene::default();
     for operation in tiles {
@@ -149,5 +163,5 @@ pub(crate) fn lift(content: Scene) -> (Scene, Rc<[Primitive]>) {
         }
     }
     rest.finish();
-    (rest, overlay.into())
+    (rest, overlay.into(), content.animations)
 }

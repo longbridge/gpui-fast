@@ -3,8 +3,9 @@
 //! Each popup's operations are copied out of the frame's scene, moved to
 //! the popup's origin and handed to the platform; a popup drawn entirely
 //! from last frame, with as many operations, is left as the platform shows
-//! it. The window then draws the frame's own scene with the popups' tails
-//! cut off its arrays ([`super::bands::split_tails`]), without copying it.
+//! it, unless sprites in it move by a timed transformation. The window then
+//! draws the frame's own scene with the popups' tails cut off its arrays
+//! ([`super::bands::split_tails`]), without copying it.
 
 use std::{collections::BTreeMap, ops::Range};
 
@@ -37,6 +38,8 @@ struct ShownPopup {
     /// In device pixels, window coordinates.
     frame: Bounds<ScaledPixels>,
     operations: usize,
+    /// Whether sprites in it move without the frame being drawn again.
+    animated: bool,
     scale: f32,
     /// The frame it shows what was drawn in.
     drawn_in: u64,
@@ -107,6 +110,7 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
         // from that frame: left as it is.
         if let Some(shown) = popups.shown.0.get_mut(&band)
             && shown.scale == scale
+            && !shown.animated
             && (shown.drawn_in == popups.frames
                 || shown.drawn_in + 1 == popups.frames
                     && shown.operations == operations
@@ -184,6 +188,7 @@ pub(crate) fn present_popups(window: &mut Window) -> Option<Vec<Range<usize>>> {
                 id,
                 frame,
                 operations,
+                animated: scene.animates(ranges),
                 scale,
                 drawn_in: popups.frames,
                 shift,
@@ -247,9 +252,9 @@ fn moved_copy(
         }
         for operation in &source.paint_operations[range.clone()] {
             match operation {
-                PaintOperation::Primitive(primitive) => target.insert_primitive(
-                    crate::fast::layers::scene::translate_primitive(primitive, delta),
-                ),
+                PaintOperation::Primitive(primitive) => {
+                    crate::fast::timed_sprites::insert_posed(target, primitive, source, delta)
+                }
                 PaintOperation::StartLayer(bounds) => {
                     layers.push(*bounds);
                     target.push_layer(Bounds {
@@ -313,7 +318,8 @@ fn painted_bounds(scene: &Scene, ranges: &[Range<usize>]) -> Option<Bounds<Scale
         .flat_map(|range| &scene.paint_operations[range.clone()])
         .filter_map(|operation| match operation {
             crate::scene::PaintOperation::Primitive(primitive) => {
-                let bounds = primitive.clipped_bounds();
+                let bounds = crate::fast::timed_sprites::reach(primitive, &scene.animations)
+                    .unwrap_or_else(|| primitive.clipped_bounds());
                 (!bounds.is_empty()).then_some(bounds)
             }
             _ => None,

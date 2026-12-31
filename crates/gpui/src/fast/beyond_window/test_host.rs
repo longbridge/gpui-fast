@@ -17,6 +17,8 @@ pub(crate) struct TestPopupHost {
     pub(crate) screens: Vec<Bounds<Pixels>>,
     /// The popups shown, by id, with how many operations each last drew.
     pub(crate) shown: FxHashMap<u64, (PopupFrame, usize)>,
+    /// The monochrome sprites each popup last drew.
+    pub(crate) sprites: FxHashMap<u64, Vec<crate::MonochromeSprite>>,
     /// How many times a popup was presented, and hidden.
     pub(crate) presents: usize,
     pub(crate) hides: usize,
@@ -120,6 +122,8 @@ impl PlatformPopupHost for TestWindow {
         }
         host.shown
             .insert(popup.id(), (popup.clone(), scene.paint_operations.len()));
+        host.sprites
+            .insert(popup.id(), scene.monochrome_sprites.clone());
     }
 
     fn places_popups(&self) -> bool {
@@ -135,5 +139,6 @@ impl PlatformPopupHost for TestWindow {
         let host = &mut state.fast_popup_host;
         host.hides += 1;
         host.shown.remove(&popup);
+        host.sprites.remove(&popup);
     }
 }

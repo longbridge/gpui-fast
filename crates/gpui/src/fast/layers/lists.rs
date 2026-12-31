@@ -3192,7 +3192,11 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
     } else {
         0
     };
-    window.fast_layers.painting = None;
+    let animations = window
+        .fast_layers
+        .painting
+        .take()
+        .map_or_else(Vec::new, |painting| painting.scene.animations);
     if frame.slots.is_empty() {
         match frame.mode {
             Mode::Extend => {
@@ -3303,6 +3307,8 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         };
         let mut row_operations = span.operations;
         row_operations.shrink_to_fit();
+        let row_animations =
+            crate::fast::timed_sprites::of_row(&row_operations, &animations, to_content);
         for operation in &mut row_operations {
             match operation {
                 PaintOperation::Primitive(primitive) => move_primitive(primitive, to_content),
@@ -3311,9 +3317,10 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
                 PaintOperation::FastRoundedClip(clip) => *clip = clip.translated(to_content),
             }
         }
-        let reach = if row_operations
-            .iter()
-            .any(|op| matches!(op, PaintOperation::Primitive(Primitive::Path(_))))
+        let reach = if !row_animations.is_empty()
+            || row_operations
+                .iter()
+                .any(|op| matches!(op, PaintOperation::Primitive(Primitive::Path(_))))
         {
             None
         } else {
@@ -3392,9 +3399,19 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
             span.row,
             Row {
                 slot,
-                part: LayerPart::Row {
-                    bounds: reach,
-                    operations: Rc::new(row_operations),
+                part: if row_animations.is_empty() {
+                    LayerPart::Row {
+                        bounds: reach,
+                        operations: Rc::new(row_operations),
+                    }
+                } else {
+                    LayerPart::Scene {
+                        bounds: reach,
+                        scene: Rc::new(crate::fast::timed_sprites::row_scene(
+                            row_operations,
+                            row_animations,
+                        )),
+                    }
                 },
                 translation,
                 hitboxes,
@@ -3508,6 +3525,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         handing,
         has_paths: false,
         overlay: Rc::from([]),
+        overlay_animations: Vec::new(),
         view_layouts: Rc::default(),
         a11y: None,
     });

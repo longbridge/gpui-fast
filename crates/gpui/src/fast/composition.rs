@@ -495,6 +495,7 @@ impl Scene {
     /// Replays a range as a self-contained scene, restoring any layers that
     /// were active at the start of the range and closing those still active at
     /// its end. The scroll layers whose tiles the range composites come along.
+    /// Sprites that move by a timed transformation are drawn as they are now.
     pub fn replay_balanced(&mut self, range: Range<usize>, previous_scene: &Scene) -> Result<()> {
         anyhow::ensure!(
             range.start <= range.end,
@@ -538,7 +539,18 @@ impl Scene {
         }
         for operation in operations {
             match operation {
-                PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
+                PaintOperation::Primitive(primitive) => {
+                    if previous_scene.animations.is_empty() {
+                        self.insert_primitive(primitive.clone())
+                    } else {
+                        crate::fast::timed_sprites::insert_posed(
+                            self,
+                            primitive,
+                            previous_scene,
+                            Point::default(),
+                        )
+                    }
+                }
                 PaintOperation::StartLayer(bounds) => {
                     active_layers.push(*bounds);
                     self.push_layer(*bounds);

@@ -4,7 +4,7 @@
 
 use crate::{
     AtlasTextureId, AtlasTextureKind, Bounds, Point, Rgba, ScaledPixels, Scene, TileId, point,
-    scene::{PaintOperation, Primitive, TransformationMatrix},
+    scene::{PaintOperation, Primitive, SpriteAnimation, TransformationMatrix},
     size,
 };
 use std::rc::Rc;
@@ -143,6 +143,8 @@ impl LayerFrame {
 #[derive(Clone, Default)]
 pub struct LayerContent {
     parts: Rc<[LayerPart]>,
+    /// Whether a part holds sprites that move by a timed transformation.
+    animated: bool,
 }
 
 /// A part of a layer's content.
@@ -166,6 +168,15 @@ impl LayerPart {
         }
     }
 
+    /// The animations the sprites of [`Self::operations`] name. A row with
+    /// any is a scene.
+    pub(crate) fn animations(&self) -> &[SpriteAnimation] {
+        match self {
+            Self::Scene { scene, .. } => &scene.animations,
+            Self::Row { .. } => &[],
+        }
+    }
+
     fn intersects(&self, viewport: &Bounds<ScaledPixels>) -> bool {
         let (Self::Row { bounds, .. } | Self::Scene { bounds, .. }) = self;
         bounds.is_none_or(|bounds| bounds.intersects(viewport))
@@ -181,6 +192,7 @@ impl From<Scene> for LayerContent {
 impl From<Rc<Scene>> for LayerContent {
     fn from(scene: Rc<Scene>) -> Self {
         LayerContent {
+            animated: !scene.animations.is_empty(),
             parts: Rc::new([LayerPart::Scene {
                 bounds: None,
                 scene,
@@ -205,12 +217,18 @@ impl LayerContent {
                 };
             }
             return Self {
+                animated: !part.animations().is_empty(),
                 parts: Rc::new([part.clone()]),
             };
         }
-        Self {
-            parts: parts.map(|part| part.clone()).collect(),
-        }
+        let mut animated = false;
+        let parts = parts
+            .map(|part| {
+                animated |= !part.animations().is_empty();
+                part.clone()
+            })
+            .collect();
+        Self { parts, animated }
     }
 
     /// The content's scene, when it is one part, as a `div`'s is.
@@ -232,6 +250,20 @@ impl LayerContent {
     #[cfg(test)]
     pub(crate) fn parts(&self) -> &[LayerPart] {
         &self.parts
+    }
+
+    pub(crate) fn is_animated(&self) -> bool {
+        self.animated
+    }
+
+    /// The parts that can draw over `bounds`, or all without it.
+    pub(crate) fn parts_over(
+        &self,
+        bounds: Option<Bounds<ScaledPixels>>,
+    ) -> impl Iterator<Item = &LayerPart> {
+        self.parts
+            .iter()
+            .filter(move |part| bounds.is_none_or(|bounds| part.intersects(&bounds)))
     }
 
     /// Whether `self` and `other` are the same content, shared.
@@ -366,7 +398,18 @@ pub(crate) fn move_primitive(primitive: &mut Primitive, delta: Point<ScaledPixel
     move_with_clip(primitive, delta, None);
 }
 
-pub(super) fn insert_clipped(
+/// `primitive` moved by `delta` and clipped to `viewports`.
+pub(crate) fn translate_clipped(
+    primitive: &Primitive,
+    delta: Point<ScaledPixels>,
+    viewports: &super::paint::Viewports,
+) -> Primitive {
+    let mut primitive = primitive.clone();
+    move_with_clip(&mut primitive, delta, Some(viewports));
+    primitive
+}
+
+pub(crate) fn insert_clipped(
     scene: &mut Scene,
     primitive: &Primitive,
     delta: Point<ScaledPixels>,
@@ -401,9 +444,7 @@ pub(super) fn insert_clipped(
         Primitive::PolychromeSprite(p) if visible(p.bounds).is_none() => {}
         Primitive::Underline(p) if visible(p.bounds).is_none() => {}
         _ => {
-            let mut moved = primitive.clone();
-            move_with_clip(&mut moved, delta, Some(viewports));
-            scene.insert_primitive(moved);
+            scene.insert_primitive(translate_clipped(primitive, delta, viewports));
         }
     }
 }
@@ -446,7 +487,7 @@ fn move_with_clip(
             mask(&mut sprite.content_mask.bounds);
             translate_transformation(&mut sprite.transformation, delta);
             // It names an animation of the scene it leaves, which in another
-            // scene would be a different one.
+            // scene would be a different one (see `fast::timed_sprites`).
             sprite.animation = crate::scene::SpriteAnimationId::NONE;
         }
         Primitive::SubpixelSprite(sprite) => {

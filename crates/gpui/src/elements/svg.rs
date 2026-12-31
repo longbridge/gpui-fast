@@ -242,8 +242,8 @@ impl InteractiveElement for Svg {
 /// A transformation to apply to an SVG element.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transformation {
-    scale: Size<f32>,
-    translate: Point<Pixels>,
+    pub(crate) scale: Size<f32>,
+    pub(crate) translate: Point<Pixels>,
     rotate: Radians,
     alpha: f32,
 }
@@ -374,8 +374,8 @@ impl Easing {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimedTransformation {
     period: Duration,
-    from: Transformation,
-    to: Transformation,
+    pub(crate) from: Transformation,
+    pub(crate) to: Transformation,
     scale_easing: Easing,
     translation_easing: Easing,
     rotation_easing: Easing,
