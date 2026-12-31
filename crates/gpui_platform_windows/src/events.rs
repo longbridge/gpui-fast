@@ -221,7 +221,10 @@ impl WindowsWindowInner {
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
         let min_size = self.state.min_size?;
         let scale_factor = self.state.scale_factor.get();
-        let boarder_offset = &self.state.border_offset;
+        let boarder_offset = crate::fast::backdrop::windowed_border_offset(
+            &self.state.fast_backdrop,
+            &self.state.border_offset,
+        );
 
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
@@ -816,6 +819,9 @@ impl WindowsWindowInner {
         if !self.hide_title_bar || self.state.is_fullscreen() {
             return None;
         }
+        if let Some(result) = crate::fast::backdrop::calc_client_size(self) {
+            return Some(result);
+        }
 
         unsafe {
             let rect = if wparam.0 == 0 {
@@ -1068,6 +1074,12 @@ impl WindowsWindowInner {
 
         if !self.is_resizable || self.state.is_maximized() {
             return drag_area;
+        }
+
+        if let Some(hit) =
+            crate::fast::backdrop::hit_test_resize_border(self, handle, lparam, drag_area)
+        {
+            return hit;
         }
 
         // With a custom title bar, ask the system theme where the resize border is

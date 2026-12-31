@@ -71,6 +71,7 @@ pub(crate) struct WindowsWindowState {
     pub(crate) last_visibility: Cell<Option<WindowVisibility>>,
     pub(crate) fast_teardown: crate::fast::teardown::Teardown,
     pub(crate) fast_resize_background: crate::fast::resize_background::ResizeBackground,
+    pub(crate) fast_backdrop: crate::fast::backdrop::BackdropFrame,
     pub(crate) direct_manipulation: DirectManipulationHandler,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
@@ -120,7 +121,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
-    windows_build_number: u32,
+    pub(crate) windows_build_number: u32,
 }
 
 impl WindowsWindowState {
@@ -200,6 +201,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             fast_teardown: crate::fast::teardown::Teardown::default(),
             fast_resize_background: Default::default(),
+            fast_backdrop: Default::default(),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
@@ -249,7 +251,10 @@ impl WindowsWindowState {
         (
             calculate_client_rect(
                 placement.rcNormalPosition,
-                &self.border_offset,
+                &crate::fast::backdrop::windowed_border_offset(
+                    &self.fast_backdrop,
+                    &self.border_offset,
+                ),
                 self.scale_factor.get(),
             ),
             placement.showCmd == SW_SHOWMAXIMIZED.0 as u32,
@@ -730,7 +735,13 @@ impl PlatformWindow for WindowsWindow {
     fn resize(&mut self, size: Size<Pixels>) {
         let hwnd = self.inner.hwnd;
         let bounds = gpui::bounds(self.bounds().origin, size).to_device_pixels(self.scale_factor());
-        let rect = calculate_window_rect(bounds, &self.state.border_offset);
+        let rect = calculate_window_rect(
+            bounds,
+            &crate::fast::backdrop::windowed_border_offset(
+                &self.state.fast_backdrop,
+                &self.state.border_offset,
+            ),
+        );
 
         self.inner
             .executor
@@ -988,6 +999,7 @@ impl PlatformWindow for WindowsWindow {
                 dwm_set_window_composition_attribute(hwnd, build_number, 4);
             }
         }
+        crate::fast::backdrop::sync_frame(&self.inner, background_appearance);
     }
 
     fn minimize(&self) {
