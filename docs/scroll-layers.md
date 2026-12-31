@@ -207,7 +207,9 @@ of the tiles and drawn over them in the frame, in drawing order, wherever the
 layer is composited. On every pixel the primitives drawing it are then drawn
 in the same order as without a layer, and the paths are rasterized where they
 show. A list's layer, which replays its rows, draws their paths in order with
-the rest and has no overlay. A table in a rounded frame, whose corner notches are paths under the
+the rest and has no overlay. Sprites that move by a timed transformation go in
+the overlay too, with all they can reach as they move: the frame turns them
+right before each present, which a tile would not follow. A table in a rounded frame, whose corner notches are paths under the
 frame's border, composites with only the paths and the border drawn each
 frame.
 

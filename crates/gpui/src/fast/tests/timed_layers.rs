@@ -19,6 +19,8 @@ use super::timed_clips::{check, check_centers, spinner, still};
 enum Content {
     /// Among sprites that stay still, one spinner that turns under a box.
     Div,
+    /// The same, with a rounded clip elsewhere in the window.
+    DivBesideClip,
     /// In a view of its own, drawn again from last frame when it can be.
     View(Entity<Spinner>),
     /// In a rounded clip.
@@ -56,22 +58,30 @@ impl Render for Scrolled {
         let scroll = || div().id("scrolled").size(px(100.)).overflow_y_scroll();
         let lines = || (0..40).map(|_| line().flex_none());
         match &self.0 {
-            Content::Div => page.child(
-                scroll()
-                    .child(still(20.))
-                    .child(
-                        div().relative().h(px(30.)).child(spinner(18., 8)).child(
-                            div()
-                                .absolute()
-                                .left(px(20.))
-                                .top(px(0.))
-                                .size(px(20.))
-                                .bg(green())
-                                .child(div().size(px(10.)).bg(blue())),
-                        ),
-                    )
-                    .children(lines()),
-            ),
+            Content::Div | Content::DivBesideClip => page
+                .child(
+                    scroll()
+                        .child(still(20.))
+                        .child(
+                            div().relative().h(px(30.)).child(spinner(18., 8)).child(
+                                div()
+                                    .absolute()
+                                    .left(px(20.))
+                                    .top(px(0.))
+                                    .size(px(20.))
+                                    .bg(green())
+                                    .child(div().size(px(10.)).bg(blue())),
+                            ),
+                        )
+                        .children(lines()),
+                )
+                .children(matches!(self.0, Content::DivBesideClip).then(|| {
+                    div()
+                        .size(px(20.))
+                        .rounded(px(4.))
+                        .overflow_hidden()
+                        .child(line())
+                })),
             Content::View(view) => {
                 let mut style = StyleRefinement::default();
                 style.size.width = Some(px(40.).into());
@@ -199,10 +209,19 @@ fn a_spinner_moves_in_a_scrolled_list(cx: &mut TestAppContext) {
 /// both, though the box only touches the spinner once it has turned.
 #[crate::test]
 fn a_box_over_a_spinner_in_a_layer_stays_over_it(cx: &mut TestAppContext) {
+    box_stays_over_spinner(cx, Content::Div);
+}
+
+#[crate::test]
+fn a_box_over_a_spinner_in_a_layer_stays_over_it_beside_a_clip(cx: &mut TestAppContext) {
+    box_stays_over_spinner(cx, Content::DivBesideClip);
+}
+
+fn box_stays_over_spinner(cx: &mut TestAppContext, content: Content) {
     if !crate::fast::layers::COMPILED {
         return;
     }
-    let (_, cx) = cx.add_window_view(|_, _| Scrolled(Content::Div));
+    let (_, cx) = cx.add_window_view(|_, _| Scrolled(content));
     cx.run_until_parked();
     for _ in 0..4 {
         scroll(cx, 2.);
