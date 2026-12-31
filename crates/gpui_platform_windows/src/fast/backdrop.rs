@@ -48,7 +48,7 @@ use windows::Win32::{
             HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
             IsWindowVisible, IsZoomed, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPlacement, SetWindowPos,
-            WINDOWPLACEMENT,
+            WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
         },
     },
 };
@@ -135,9 +135,11 @@ fn sync_frame_mode(window: &WindowsWindowInner, next_borderless: bool) {
 
     let hwnd = window.hwnd;
     let is_fullscreen = window.state.is_fullscreen();
-    let is_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
-    let is_maximized = !is_fullscreen && is_zoomed;
     let is_iconic = unsafe { IsIconic(hwnd) }.as_bool();
+    // `IsZoomed` is false while a maximized window is minimized.
+    let is_zoomed =
+        unsafe { IsZoomed(hwnd) }.as_bool() || (is_iconic && restores_to_maximized(hwnd));
+    let is_maximized = !is_fullscreen && is_zoomed;
     let old_sides = sides_for_mode(prev_borderless, &window.state.border_offset);
     let new_sides = sides_for_mode(next_borderless, &window.state.border_offset);
 
@@ -359,6 +361,16 @@ pub(crate) fn hit_test_resize_border(
     } else {
         Some(drag_area)
     }
+}
+
+/// Whether restoring the minimized `hwnd` maximizes it again.
+fn restores_to_maximized(hwnd: HWND) -> bool {
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_ok()
+        && placement.flags.contains(WPF_RESTORETOMAXIMIZED)
 }
 
 fn queue_normal_rect_inset(
@@ -805,8 +817,8 @@ mod native_window_tests {
         Foundation::{HWND, POINT, RECT},
         Graphics::Gdi::ClientToScreen,
         UI::WindowsAndMessaging::{
-            GetClientRect, IsWindow, IsWindowVisible, PostQuitMessage, SW_RESTORE, SW_SHOWNA,
-            ShowWindow,
+            GetClientRect, IsWindow, IsWindowVisible, PostQuitMessage, SW_MAXIMIZE, SW_MINIMIZE,
+            SW_RESTORE, SW_SHOWNA, ShowWindow,
         },
     };
 
@@ -918,7 +930,10 @@ mod native_window_tests {
                         let inner = window_from_hwnd(hwnd)
                             .ok_or_else(|| "window_from_hwnd returned None".to_string())?;
 
+                        // Closing the last window quits the app, which can end this
+                        // task before the teardown wait returns: record the result first.
                         let body_result = body(window.into(), hwnd, inner, cx.clone()).await;
+                        *result.borrow_mut() = Some(body_result);
 
                         let _ = window.update(cx, |_, window, _| window.remove_window());
                         let teardown_deadline = Instant::now() + Duration::from_secs(5);
@@ -930,10 +945,12 @@ mod native_window_tests {
                                 .timer(Duration::from_millis(10))
                                 .await;
                         }
-                        body_result
+                        Ok::<(), String>(())
                     }
                     .await;
-                    *result.borrow_mut() = Some(outcome);
+                    if let Err(error) = outcome {
+                        *result.borrow_mut() = Some(Err(error));
+                    }
                 })
                 .detach();
             }
@@ -1164,6 +1181,56 @@ mod native_window_tests {
                         return Err(format!(
                             "Opaque->fullscreen->Blurred->leave drifted: {after_blurred:?} != {before_blurred:?}"
                         ));
+                    }
+
+                    Ok(())
+                })
+            },
+        );
+    }
+
+    #[test]
+    fn minimized_fullscreen_over_maximized_toggle_preserves_restored_client_bounds() {
+        let requested = Bounds::new(point(px(120.), px(100.)), size(px(480.), px(320.)));
+        run_with_window(
+            custom_titlebar_options(WindowBounds::Windowed(requested), true),
+            move |window, hwnd, inner, mut cx| {
+                Box::pin(async move {
+                    wait_until(&cx, "windowed visibility", || {
+                        unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    })
+                    .await?;
+                    let show = |command| unsafe {
+                        let _ = ShowWindow(hwnd, command);
+                    };
+
+                    for borderless in [true, false] {
+                        let before = client_origin_and_size(hwnd)?;
+
+                        show(SW_MAXIMIZE);
+                        window
+                            .update(&mut cx, |_, window, _| window.toggle_fullscreen())
+                            .map_err(|error| format!("enter fullscreen failed: {error:#}"))?;
+                        wait_until(&cx, "entering fullscreen", || inner.state.is_fullscreen())
+                            .await?;
+                        show(SW_MINIMIZE);
+
+                        sync_frame_mode(&inner, borderless);
+
+                        show(SW_RESTORE);
+                        window
+                            .update(&mut cx, |_, window, _| window.toggle_fullscreen())
+                            .map_err(|error| format!("leave fullscreen failed: {error:#}"))?;
+                        wait_until(&cx, "leaving fullscreen", || inner.state.is_maximized())
+                            .await?;
+                        show(SW_RESTORE);
+
+                        let after = client_origin_and_size(hwnd)?;
+                        if after != before {
+                            return Err(format!(
+                                "borderless={borderless} drifted: {after:?} != {before:?}"
+                            ));
+                        }
                     }
 
                     Ok(())
