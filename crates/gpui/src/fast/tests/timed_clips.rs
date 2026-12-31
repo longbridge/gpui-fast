@@ -6,8 +6,8 @@ use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use crate::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Scene, ScrollDelta,
-    ScrollWheelEvent, StyleRefinement, Styled as _, TestAppContext, TimedTransformation,
-    Transformation, VisualTestContext, Window, div, point, px, red, svg, uniform_list, white,
+    ScrollEvent, StyleRefinement, Styled as _, TestAppContext, TimedTransformation, Transformation,
+    VisualTestContext, Window, div, point, px, red, svg, uniform_list, white,
 };
 
 const SQUARE_SVG: &[u8] =
@@ -252,7 +252,7 @@ fn a_spinner_in_a_list_row_does_not_take_the_place_of_another(cx: &mut TestAppCo
         let start = cx.update(|_, cx| cx.background_executor().now() - cx.synced_animation_epoch);
         let mut seconds = start.as_secs_f32();
         for _ in 0..5 {
-            cx.simulate_event(ScrollWheelEvent {
+            cx.simulate_event(ScrollEvent {
                 position: point(px(20.), px(50.)),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-2.))),
                 ..Default::default()
