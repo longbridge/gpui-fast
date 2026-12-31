@@ -67,7 +67,7 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
-    animations: Vec<SpriteAnimation>,
+    pub(crate) animations: Vec<SpriteAnimation>,
     pub(crate) sort_scratch: crate::fast::scene::SortScratch,
     pub(crate) fast_purpose: crate::fast::scene::ScenePurpose,
     pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
@@ -138,6 +138,7 @@ impl Scene {
             sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
+        crate::fast::rounded_clip_scene::advance_animations(self, elapsed);
     }
 
     pub fn len(&self) -> usize {
@@ -1106,7 +1107,7 @@ pub struct MonochromeSprite {
 /// instance layout unchanged on every backend; renderers ignore it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct SpriteAnimationId(u32);
+pub struct SpriteAnimationId(pub(crate) u32);
 
 impl SpriteAnimationId {
     /// No animation.
@@ -1127,7 +1128,7 @@ pub(crate) struct SpriteAnimation {
     center: Point<Pixels>,
     scale_factor: f32,
     base_color: Hsla,
-    sprite_index: usize,
+    pub(crate) sprite_index: usize,
 }
 
 impl SpriteAnimation {
