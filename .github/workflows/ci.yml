@@ -90,6 +90,10 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test -p gpui_platform_windows fast::creation::tests -- --nocapture
 
+      - name: Test nested message pumps on Windows
+        if: runner.os == 'Windows'
+        run: cargo test -p gpui_platform_windows fast::app_borrow::tests -- --ignored --test-threads=1 --nocapture
+
       - name: Test the Windows text system
         if: runner.os == 'Windows'
         run: cargo test -p gpui_platform --test text_system -- --nocapture
@@ -139,6 +143,9 @@ jobs:
 
       - name: Check that upstream files only hold hooks
         run: script/check-upstream
+
+      - name: Check Windows release shaders built from Linux
+        run: script/check-cross-shaders
 
       - name: Rustfmt
         run: cargo fmt -p gpui -p gpui_perf -- --check

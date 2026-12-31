@@ -379,6 +379,8 @@ impl Render for ContentView {
             .h(px(20.))
             .bg(PALETTE[1])
             .track_focus(&self.focus)
+            .focus(|style| style.bg(PALETTE[2]))
+            .focus_visible(|style| style.border_1().border_color(PALETTE[3]))
             .on_key_down({
                 let field_bounds = field_bounds.clone();
                 move |event: &KeyDownEvent, _, _| {
