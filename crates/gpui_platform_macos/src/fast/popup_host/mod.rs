@@ -382,6 +382,10 @@ fn parent_closing(parent: usize) {
 /// and shows them again when it is back. A popup's content hears of it as
 /// of a press outside it.
 fn sync_visibility(parent: usize) {
+    // The window may have closed, and be freed, since this was queued.
+    if !HOSTS.with_borrow(|hosts| hosts.contains_key(&parent)) {
+        return;
+    }
     let window = parent as *mut AnyObject;
     let visible = unsafe {
         let visible: Bool = msg_send![window, isVisible];
@@ -581,4 +585,16 @@ fn panel_of(object: *mut AnyObject) -> Option<(*mut AnyObject, Bounds<Pixels>, b
 
 fn window_of(object: *mut AnyObject) -> Option<*mut AnyObject> {
     panel_of(object).map(|(parent, ..)| parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sync_visibility;
+
+    /// Closing a window changes its occlusion state, so a `sync_visibility`
+    /// can still be queued when the window is gone.
+    #[test]
+    fn a_closed_window_is_not_messaged() {
+        sync_visibility(0x1000);
+    }
 }
