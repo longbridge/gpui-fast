@@ -32,25 +32,29 @@ use std::sync::OnceLock;
 
 use gpui::WindowBackgroundAppearance;
 use gpui_util::ResultExt;
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, RECT},
-    Graphics::{
-        Dwm::{
-            DWM_SYSTEMBACKDROP_TYPE, DWMSBT_AUTO, DWMSBT_TRANSIENTWINDOW,
-            DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+use windows::{
+    Win32::{
+        Foundation::{HWND, LPARAM, POINT, RECT},
+        Graphics::{
+            Dwm::{
+                DWM_SYSTEMBACKDROP_TYPE, DWMSBT_AUTO, DWMSBT_TRANSIENTWINDOW,
+                DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+            },
+            Gdi::ClientToScreen,
         },
-        Gdi::ClientToScreen,
-    },
-    UI::{
-        Controls::MARGINS,
-        WindowsAndMessaging::{
-            GetClientRect, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
-            HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
-            IsWindowVisible, IsZoomed, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPlacement, SetWindowPos,
-            WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+        System::LibraryLoader::{GetModuleHandleA, GetProcAddress},
+        UI::{
+            Controls::MARGINS,
+            WindowsAndMessaging::{
+                GetClientRect, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
+                HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
+                IsWindowVisible, IsZoomed, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPlacement,
+                SetWindowPos, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+            },
         },
     },
+    core::{BOOL, PCSTR},
 };
 
 use crate::{HiLoWord, StyleAndBounds, WindowBorderOffset, WindowsWindowInner};
@@ -70,12 +74,42 @@ const INTERIOR_RESIZE_BAND_PX: f32 = 6.0;
 pub(crate) struct BackdropFrame {
     borderless_frame: Cell<bool>,
     /// Deferred inset `(left, top, right, bottom)` to apply to
-    /// `WINDOWPLACEMENT::rcNormalPosition` once a hidden maximized/minimized
-    /// window becomes visible (or leaves fullscreen). Keeping it here avoids
-    /// calling `SetWindowPlacement` on a hidden window — which would show it
-    /// early — while letting `calculate_window_bounds` report the exact
+    /// `WINDOWPLACEMENT::rcNormalPosition` once a hidden maximized/minimized,
+    /// fullscreen-over-maximized, or snapped (arranged) window can commit it
+    /// safely. Keeping it here avoids calling `SetWindowPlacement` on a hidden
+    /// or snapped window — which would show a hidden window early or end a
+    /// snap — while letting `calculate_window_bounds` report the exact
     /// restored bounds immediately.
     pending_normal_rect_inset: Cell<(i32, i32, i32, i32)>,
+    /// Outer `(width, height)` of the unadjusted `rcNormalPosition` captured
+    /// when `pending_normal_rect_inset` became non-zero, so flushing on
+    /// restore only adjusts rects that came from that stale normal rect.
+    pending_stale_normal_size: Cell<Option<(i32, i32)>>,
+    /// True while inside Win32's modal size/move (or menu) loop, so unsnapping
+    /// mid-drag defers the pending inset until the drag ends and won't be
+    /// overwritten by `DefWindowProcW`'s drag rect.
+    in_size_move: Cell<bool>,
+    /// True if `WM_SIZING` fired during the current size/move loop, meaning
+    /// the user interactively resized the window under the active frame.
+    saw_sizing: Cell<bool>,
+    /// True while `sync_frame_mode` is running its own `SetWindowPos`, so a
+    /// synchronous `WM_SIZE` cannot flush a freshly queued inset early.
+    in_sync_frame: Cell<bool>,
+}
+
+struct SyncFrameGuard<'a>(&'a BackdropFrame);
+
+impl<'a> SyncFrameGuard<'a> {
+    fn enter(frame: &'a BackdropFrame) -> Self {
+        frame.in_sync_frame.set(true);
+        Self(frame)
+    }
+}
+
+impl Drop for SyncFrameGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_sync_frame.set(false);
+    }
 }
 
 /// Blurs what is behind the window: acrylic where the system backdrop exists,
@@ -140,6 +174,7 @@ fn sync_frame_mode(window: &WindowsWindowInner, next_borderless: bool) {
     let is_zoomed =
         unsafe { IsZoomed(hwnd) }.as_bool() || (is_iconic && restores_to_maximized(hwnd));
     let is_maximized = !is_fullscreen && is_zoomed;
+    let is_arranged = !is_fullscreen && !is_maximized && !is_iconic && is_window_arranged(hwnd);
     let old_sides = sides_for_mode(prev_borderless, &window.state.border_offset);
     let new_sides = sides_for_mode(next_borderless, &window.state.border_offset);
 
@@ -173,14 +208,20 @@ fn sync_frame_mode(window: &WindowsWindowInner, next_borderless: bool) {
     unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) }.log_err();
 
     if let Some((origin, client_rect)) = preserved_client {
-        // Any deferred normal-rect inset is superseded once the live windowed
-        // HWND is positioned explicitly from its current client rect.
-        window
-            .state
-            .fast_backdrop
-            .pending_normal_rect_inset
-            .set((0, 0, 0, 0));
+        if is_arranged {
+            // A snapped window's `rcNormalPosition` keeps its pre-snap normal
+            // rect and is not updated by `SetWindowPos` on the live snapped
+            // frame. Hold the border delta until the window leaves the snap
+            // rather than calling `SetWindowPlacement`, which would end it.
+            queue_normal_rect_inset(hwnd, &window.state.fast_backdrop, old_sides, new_sides);
+        } else {
+            // Any deferred normal-rect inset is superseded once the live
+            // non-arranged windowed HWND is positioned explicitly from its
+            // current client rect.
+            clear_pending_normal_rect(&window.state.fast_backdrop);
+        }
         let target = outer_rect_for_client(origin, client_rect, new_sides);
+        let _guard = SyncFrameGuard::enter(&window.state.fast_backdrop);
         unsafe {
             SetWindowPos(
                 hwnd,
@@ -209,14 +250,20 @@ fn sync_frame_mode(window: &WindowsWindowInner, next_borderless: bool) {
                     // the maximized overhang rect (which stays inset by the
                     // native frame), while the underlying `rcNormalPosition`
                     // still tracks the windowed outer rect.
-                    queue_normal_rect_inset(&window.state.fast_backdrop, old_sides, new_sides);
+                    queue_normal_rect_inset(
+                        hwnd,
+                        &window.state.fast_backdrop,
+                        old_sides,
+                        new_sides,
+                    );
                 }
             }
-        } else if is_maximized || is_iconic {
-            queue_normal_rect_inset(&window.state.fast_backdrop, old_sides, new_sides);
+        } else if is_maximized || is_iconic || is_arranged {
+            queue_normal_rect_inset(hwnd, &window.state.fast_backdrop, old_sides, new_sides);
             let _ = flush_pending_normal_rect(window);
         }
 
+        let _guard = SyncFrameGuard::enter(&window.state.fast_backdrop);
         unsafe {
             SetWindowPos(
                 hwnd,
@@ -232,17 +279,60 @@ fn sync_frame_mode(window: &WindowsWindowInner, next_borderless: bool) {
     }
 }
 
-/// Applies any deferred `rcNormalPosition` inset once the window is visible and
-/// out of fullscreen.
-///
-/// Returns `true` if a hidden maximized/minimized window transitioned straight
-/// to a restored state and had its live outer rect resized synchronously (which
-/// delivers a fresh `WM_SIZE` with the final client dimensions).
-pub(crate) fn flush_pending_normal_rect(window: &WindowsWindowInner) -> bool {
+/// Marks entry into Win32's modal size/move (or menu) loop so a pending
+/// `rcNormalPosition` inset is held until the drag finishes instead of being
+/// applied mid-drag where `DefWindowProcW` would overwrite it.
+pub(crate) fn on_enter_size_move(window: &WindowsWindowInner) {
+    window.state.fast_backdrop.in_size_move.set(true);
+    window.state.fast_backdrop.saw_sizing.set(false);
+}
+
+/// Notes that the user interactively resized the window during the current
+/// size/move loop.
+pub(crate) fn on_sizing(window: &WindowsWindowInner) -> Option<isize> {
+    window.state.fast_backdrop.saw_sizing.set(true);
+    None
+}
+
+/// Ends the modal size/move (or menu) loop and flushes any deferred
+/// `rcNormalPosition` inset once the window is no longer snapped.
+pub(crate) fn on_exit_size_move(window: &WindowsWindowInner) {
+    let frame = &window.state.fast_backdrop;
+    frame.in_size_move.set(false);
+    let saw_sizing = frame.saw_sizing.replace(false);
     if window.destroyed.get() || window.state.is_fullscreen() {
+        return;
+    }
+    let hwnd = window.hwnd;
+    if saw_sizing
+        && !window.state.is_maximized()
+        && !unsafe { IsIconic(hwnd) }.as_bool()
+        && !is_window_arranged(hwnd)
+    {
+        // Resizing a snapped window's edge out of the snap replaces
+        // `rcNormalPosition` with a fresh rect sized for the active frame.
+        clear_pending_normal_rect(frame);
+        return;
+    }
+    let _ = flush_pending_normal_rect(window);
+}
+
+/// Applies any deferred `rcNormalPosition` inset once the window is visible,
+/// out of fullscreen, out of an active size/move loop, and no longer arranged.
+///
+/// Returns `true` if a restored window had its live outer rect resized
+/// synchronously (which delivers a fresh `WM_SIZE` with the final client
+/// dimensions).
+pub(crate) fn flush_pending_normal_rect(window: &WindowsWindowInner) -> bool {
+    let frame = &window.state.fast_backdrop;
+    if window.destroyed.get()
+        || window.state.is_fullscreen()
+        || frame.in_sync_frame.get()
+        || frame.in_size_move.get()
+    {
         return false;
     }
-    let inset = window.state.fast_backdrop.pending_normal_rect_inset.get();
+    let inset = frame.pending_normal_rect_inset.get();
     if inset == (0, 0, 0, 0) {
         return false;
     }
@@ -251,15 +341,10 @@ pub(crate) fn flush_pending_normal_rect(window: &WindowsWindowInner) -> bool {
         return false;
     }
 
-    window
-        .state
-        .fast_backdrop
-        .pending_normal_rect_inset
-        .set((0, 0, 0, 0));
-
     let is_maximized = window.state.is_maximized();
     let is_iconic = unsafe { IsIconic(hwnd) }.as_bool();
     if is_maximized || is_iconic {
+        clear_pending_normal_rect(frame);
         let mut placement = WINDOWPLACEMENT {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
@@ -272,10 +357,18 @@ pub(crate) fn flush_pending_normal_rect(window: &WindowsWindowInner) -> bool {
             unsafe { SetWindowPlacement(hwnd, &placement) }.log_err();
         }
         false
+    } else if is_window_arranged(hwnd) {
+        false
     } else {
+        let stale_normal_size = frame.pending_stale_normal_size.get();
+        clear_pending_normal_rect(frame);
         let mut rect = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-            let target = apply_inset(rect, inset);
+            let applied = restored_inset_for_size(rect_size(rect), stale_normal_size, inset);
+            if applied == (0, 0, 0, 0) {
+                return false;
+            }
+            let target = apply_inset(rect, applied);
             unsafe {
                 SetWindowPos(
                     hwnd,
@@ -363,6 +456,59 @@ pub(crate) fn hit_test_resize_border(
     }
 }
 
+/// Whether `hwnd` is currently snapped/arranged by the Windows shell.
+///
+/// Uses `user32!IsWindowArranged` (available since Windows 10 1903, build
+/// 18362) and falls back on earlier builds to comparing the live outer rect's
+/// size against `WINDOWPLACEMENT::rcNormalPosition`'s size (comparing sizes
+/// avoids workspace-vs-screen origin differences).
+fn is_window_arranged(hwnd: HWND) -> bool {
+    type IsWindowArrangedFn = unsafe extern "system" fn(HWND) -> BOOL;
+    static IS_WINDOW_ARRANGED: OnceLock<Option<IsWindowArrangedFn>> = OnceLock::new();
+    let func = *IS_WINDOW_ARRANGED.get_or_init(|| unsafe {
+        let user32 = GetModuleHandleA(PCSTR::from_raw(c"user32.dll".as_ptr().cast())).ok()?;
+        let proc = GetProcAddress(user32, PCSTR::from_raw(c"IsWindowArranged".as_ptr().cast()))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            IsWindowArrangedFn,
+        >(proc))
+    });
+    if let Some(is_window_arranged) = func {
+        return unsafe { is_window_arranged(hwnd) }.as_bool();
+    }
+    let mut window_rect = RECT::default();
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowRect(hwnd, &mut window_rect) }.is_ok()
+        && unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_ok()
+        && rects_differ_in_size(window_rect, placement.rcNormalPosition)
+}
+
+fn rect_size(rect: RECT) -> (i32, i32) {
+    (rect.right - rect.left, rect.bottom - rect.top)
+}
+
+fn rects_differ_in_size(a: RECT, b: RECT) -> bool {
+    rect_size(a) != rect_size(b)
+}
+
+fn normal_rect_size(hwnd: HWND) -> Option<(i32, i32)> {
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }
+        .is_ok()
+        .then(|| rect_size(placement.rcNormalPosition))
+}
+
+fn clear_pending_normal_rect(frame: &BackdropFrame) {
+    frame.pending_normal_rect_inset.set((0, 0, 0, 0));
+    frame.pending_stale_normal_size.set(None);
+}
+
 /// Whether restoring the minimized `hwnd` maximizes it again.
 fn restores_to_maximized(hwnd: HWND) -> bool {
     let mut placement = WINDOWPLACEMENT {
@@ -374,12 +520,69 @@ fn restores_to_maximized(hwnd: HWND) -> bool {
 }
 
 fn queue_normal_rect_inset(
+    hwnd: HWND,
     frame: &BackdropFrame,
     old_sides: (i32, i32, i32, i32),
     new_sides: (i32, i32, i32, i32),
 ) {
-    let next = accumulate_inset(frame.pending_normal_rect_inset.get(), old_sides, new_sides);
+    let stale_size = (frame.pending_normal_rect_inset.get() == (0, 0, 0, 0))
+        .then(|| normal_rect_size(hwnd))
+        .flatten();
+    queue_normal_rect_inset_with_size(frame, stale_size, old_sides, new_sides);
+}
+
+fn queue_normal_rect_inset_with_size(
+    frame: &BackdropFrame,
+    stale_size: Option<(i32, i32)>,
+    old_sides: (i32, i32, i32, i32),
+    new_sides: (i32, i32, i32, i32),
+) {
+    let current = frame.pending_normal_rect_inset.get();
+    if current == (0, 0, 0, 0) {
+        frame.pending_stale_normal_size.set(stale_size);
+    }
+    let next = accumulate_inset(current, old_sides, new_sides);
     frame.pending_normal_rect_inset.set(next);
+    if next == (0, 0, 0, 0) {
+        frame.pending_stale_normal_size.set(None);
+    }
+}
+
+/// Resolves which axes of a deferred `rcNormalPosition` inset still apply to
+/// `actual_size` once a window lands in a non-arranged, non-maximized state.
+///
+/// Axes that still match `stale_normal_size` came from the unadjusted
+/// `rcNormalPosition` and receive their inset; axes already at the adjusted
+/// target size (for instance, clamped by `WM_GETMINMAXINFO`) are left alone;
+/// any unrelated size (explicit resize or fullscreen restore) skips the inset.
+fn restored_inset_for_size(
+    actual_size: (i32, i32),
+    stale_normal_size: Option<(i32, i32)>,
+    inset: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let Some((stale_w, stale_h)) = stale_normal_size else {
+        return inset;
+    };
+    let target_w = stale_w - inset.0 - inset.2;
+    let target_h = stale_h - inset.1 - inset.3;
+
+    let horiz = if actual_size.0 == stale_w {
+        (inset.0, inset.2)
+    } else if actual_size.0 == target_w {
+        (0, 0)
+    } else {
+        return (0, 0, 0, 0);
+    };
+
+    let vert = if actual_size.1 == stale_h {
+        (inset.1, inset.3)
+    } else if actual_size.1 == target_h {
+        (0, 0)
+    } else {
+        return (0, 0, 0, 0);
+    };
+
+    (horiz.0, vert.0, horiz.1, vert.1)
 }
 
 fn accumulate_inset(
@@ -527,8 +730,9 @@ mod tests {
     use super::{
         ACRYLIC_ACCENT_MIN_BUILD, BackdropFrame, SYSTEM_BACKDROP_BUILD,
         adjust_rect_for_border_transition, adjust_style_and_bounds, effective_normal_rect,
-        hit_test_interior_resize, outer_rect_for_client, queue_normal_rect_inset,
-        resize_border_band, uses_borderless_accent_blur, windowed_border_offset,
+        hit_test_interior_resize, outer_rect_for_client, queue_normal_rect_inset_with_size,
+        rects_differ_in_size, resize_border_band, restored_inset_for_size,
+        uses_borderless_accent_blur, windowed_border_offset,
     };
     use crate::{StyleAndBounds, WindowBorderOffset};
 
@@ -726,7 +930,15 @@ mod tests {
             bottom: 697,
         };
 
-        queue_normal_rect_inset(&frame, native_sides, borderless_sides);
+        queue_normal_rect_inset_with_size(
+            &frame,
+            Some((
+                raw_normal.right - raw_normal.left,
+                raw_normal.bottom - raw_normal.top,
+            )),
+            native_sides,
+            borderless_sides,
+        );
         let adjusted = effective_normal_rect(&frame, raw_normal);
         assert_eq!(
             (
@@ -737,9 +949,10 @@ mod tests {
             ),
             (250, 188, 750, 500)
         );
+        assert_eq!(frame.pending_stale_normal_size.get(), Some((768, 509)));
 
         // Toggling back while still hidden cancels the pending inset cleanly.
-        queue_normal_rect_inset(&frame, borderless_sides, native_sides);
+        queue_normal_rect_inset_with_size(&frame, None, borderless_sides, native_sides);
         let restored = effective_normal_rect(&frame, raw_normal);
         assert_eq!(
             (restored.left, restored.top, restored.right, restored.bottom),
@@ -750,6 +963,72 @@ mod tests {
                 raw_normal.bottom
             )
         );
+        assert_eq!(frame.pending_stale_normal_size.get(), None);
+    }
+
+    #[test]
+    fn arranged_fallback_compares_rect_sizes_ignoring_origin() {
+        let normal_workspace = RECT {
+            left: 200,
+            top: 150,
+            right: 950,
+            bottom: 650,
+        };
+        // Same size shifted by a top/left taskbar workspace origin is not arranged.
+        let normal_screen = RECT {
+            left: 260,
+            top: 190,
+            right: 1010,
+            bottom: 690,
+        };
+        assert!(!rects_differ_in_size(normal_screen, normal_workspace));
+
+        // Snapped half-screen rect differs in size from `rcNormalPosition`.
+        let snapped_left = RECT {
+            left: 0,
+            top: 0,
+            right: 960,
+            bottom: 1040,
+        };
+        assert!(rects_differ_in_size(snapped_left, normal_workspace));
+    }
+
+    #[test]
+    fn restored_inset_for_size_adjusts_stale_rect_and_skips_clamped_or_replaced_rects() {
+        // Blurred -> snap -> Opaque: stale normal outer size is 750x500, target is 768x509.
+        let expand = (-9, 0, -9, -9);
+        assert_eq!(
+            restored_inset_for_size((750, 500), Some((750, 500)), expand),
+            expand
+        );
+        // Both axes already clamped to target by WM_GETMINMAXINFO.
+        assert_eq!(
+            restored_inset_for_size((768, 509), Some((750, 500)), expand),
+            (0, 0, 0, 0)
+        );
+        // Only width clamped by WM_GETMINMAXINFO; height still needs the inset.
+        assert_eq!(
+            restored_inset_for_size((768, 500), Some((750, 500)), expand),
+            (0, 0, 0, -9)
+        );
+        // Unrelated size (e.g. explicit resize or fullscreen restore) skips adjustment.
+        assert_eq!(
+            restored_inset_for_size((978, 1049), Some((750, 500)), expand),
+            (0, 0, 0, 0)
+        );
+
+        // Opaque -> snap -> Blurred: stale normal outer size is 768x509, target is 750x500.
+        let shrink = (9, 0, 9, 9);
+        assert_eq!(
+            restored_inset_for_size((768, 509), Some((768, 509)), shrink),
+            shrink
+        );
+        assert_eq!(
+            restored_inset_for_size((750, 500), Some((768, 509)), shrink),
+            (0, 0, 0, 0)
+        );
+        // Unknown stale size falls back to applying the full inset.
+        assert_eq!(restored_inset_for_size((768, 509), None, shrink), shrink);
     }
 
     #[test]
@@ -805,31 +1084,53 @@ mod native_window_tests {
         future::Future,
         pin::Pin,
         rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         time::{Duration, Instant},
     };
 
     use gpui::{
-        AnyWindowHandle, AppContext, Application, AsyncApp, Bounds, Context, IntoElement, Render,
-        Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, px, rgb, size,
+        AnyWindowHandle, AppContext, Application, AsyncApp, Bounds, Context, InteractiveElement,
+        IntoElement, ParentElement, Render, Styled, TitlebarOptions, Window, WindowBounds,
+        WindowControlArea, WindowOptions, div, point, px, rgb, size,
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::{
-        Foundation::{HWND, POINT, RECT},
+        Foundation::{HWND, LPARAM, POINT, RECT},
         Graphics::Gdi::ClientToScreen,
-        UI::WindowsAndMessaging::{
-            GetClientRect, IsWindow, IsWindowVisible, PostQuitMessage, SW_MAXIMIZE, SW_MINIMIZE,
-            SW_RESTORE, SW_SHOWNA, ShowWindow,
+        UI::{
+            Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
+                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+                MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_ESCAPE, VK_LEFT,
+                VK_LWIN, VK_RIGHT,
+            },
+            WindowsAndMessaging::{
+                GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, HTCAPTION,
+                IsWindow, IsWindowVisible, PostQuitMessage, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+                SW_SHOWNA, SendMessageW, SetCursorPos, SetForegroundWindow, ShowWindow,
+                WM_NCHITTEST,
+            },
         },
     };
 
-    use super::{flush_pending_normal_rect, sync_frame_mode};
+    use super::{flush_pending_normal_rect, is_window_arranged, sync_frame_mode};
     use crate::{WindowsPlatform, WindowsWindowInner, window_from_hwnd};
 
     struct SolidView;
 
     impl Render for SolidView {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().bg(rgb(0x243654))
+            div().size_full().bg(rgb(0x243654)).child(
+                div()
+                    .w_full()
+                    .h(px(40.))
+                    .window_control_area(WindowControlArea::Drag),
+            )
         }
     }
 
@@ -974,6 +1275,246 @@ mod native_window_tests {
             focus: false,
             ..Default::default()
         }
+    }
+
+    fn focused_custom_titlebar_options(bounds: WindowBounds) -> WindowOptions {
+        WindowOptions {
+            focus: true,
+            ..custom_titlebar_options(bounds, true)
+        }
+    }
+
+    struct RestoreCursorOnDrop(Option<POINT>);
+
+    impl RestoreCursorOnDrop {
+        fn capture() -> Self {
+            let mut point = POINT::default();
+            let saved = unsafe { GetCursorPos(&mut point) }.is_ok().then_some(point);
+            Self(saved)
+        }
+    }
+
+    impl Drop for RestoreCursorOnDrop {
+        fn drop(&mut self) {
+            if let Some(point) = self.0 {
+                let _ = unsafe { SetCursorPos(point.x, point.y) };
+            }
+        }
+    }
+
+    fn send_key_event(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        }
+    }
+
+    fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
+        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != inputs.len() {
+            return Err(format!("SendInput sent {sent}/{} events", inputs.len()));
+        }
+        Ok(())
+    }
+
+    fn send_win_arrow(arrow: VIRTUAL_KEY) -> Result<(), String> {
+        send_inputs(&[
+            send_key_event(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+            send_key_event(arrow, KEYEVENTF_EXTENDEDKEY),
+            send_key_event(arrow, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+            send_key_event(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        ])
+    }
+
+    fn send_escape() -> Result<(), String> {
+        send_inputs(&[
+            send_key_event(VK_ESCAPE, KEYBD_EVENT_FLAGS(0)),
+            send_key_event(VK_ESCAPE, KEYEVENTF_KEYUP),
+        ])
+    }
+
+    fn send_mouse_input(x: i32, y: i32, flags: MOUSE_EVENT_FLAGS) -> Result<(), String> {
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as i64;
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as i64;
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as i64;
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as i64;
+        let dx = (((x as i64 - vx) * 65536 + vw / 2) / vw) as i32;
+        let dy = (((y as i64 - vy) * 65536 + vh / 2) / vh) as i32;
+        send_inputs(&[INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ..Default::default()
+                },
+            },
+        }])
+    }
+
+    async fn bring_to_foreground(hwnd: HWND, cx: &AsyncApp) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut sent_escape = false;
+        while unsafe { GetForegroundWindow() } != hwnd {
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+            if unsafe { GetForegroundWindow() } == hwnd {
+                break;
+            }
+            if !sent_escape && Instant::now() + Duration::from_millis(4700) <= deadline {
+                // Dismiss Snap Assist if it holds focus after a snap chord.
+                let _ = send_escape();
+                sent_escape = true;
+            }
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for test window foreground focus".to_string());
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn snap_window_left(hwnd: HWND, cx: &AsyncApp) -> Result<(), String> {
+        bring_to_foreground(hwnd, cx).await?;
+        send_win_arrow(VK_LEFT)?;
+        wait_until(cx, "window arranged after Win+Left", || {
+            is_window_arranged(hwnd)
+        })
+        .await?;
+        // Give Windows 11 Snap Assist a brief beat, then return focus to `hwnd`.
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+        if unsafe { GetForegroundWindow() } != hwnd {
+            let _ = send_escape();
+            let _ = bring_to_foreground(hwnd, cx).await;
+        }
+        Ok(())
+    }
+
+    async fn unsnap_via_restore(hwnd: HWND, cx: &AsyncApp) -> Result<(), String> {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while is_window_arranged(hwnd) && Instant::now() < deadline {
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+        }
+        if is_window_arranged(hwnd) {
+            bring_to_foreground(hwnd, cx).await?;
+            send_win_arrow(VK_RIGHT)?;
+            wait_until(cx, "window unsnapped via Win+Right", || {
+                !is_window_arranged(hwnd)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn unsnap_via_titlebar_drag(
+        hwnd: HWND,
+        inner: &WindowsWindowInner,
+        cx: &AsyncApp,
+    ) -> Result<(), String> {
+        bring_to_foreground(hwnd, cx).await?;
+        let ((origin_x, origin_y), (client_w, client_h)) = client_origin_and_size(hwnd)?;
+        let scale = inner.state.scale_factor.get().max(1.0);
+        let grab_x = origin_x + (client_w / 2).clamp(40, 200);
+        let grab_y = origin_y + (20.0 * scale).round() as i32;
+        let drop_x = grab_x + (client_w / 2).clamp(120, 220);
+        let drop_y = grab_y + (client_h / 3).clamp(120, 220);
+
+        let _restore_cursor = RestoreCursorOnDrop::capture();
+        let hit_lparam = |x: i32, y: i32| {
+            LPARAM((((y as u16 as u32) << 16) | (x as u16 as u32)) as usize as isize)
+        };
+        let mut wiggle = 0i32;
+        let hit_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let x = grab_x + (wiggle & 1);
+            wiggle += 1;
+            send_mouse_input(x, grab_y, MOUSEEVENTF_MOVE)?;
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+            let hit =
+                unsafe { SendMessageW(hwnd, WM_NCHITTEST, None, Some(hit_lparam(x, grab_y))) }.0;
+            if hit == HTCAPTION as isize {
+                break;
+            }
+            if Instant::now() >= hit_deadline {
+                return Err(format!(
+                    "timed out waiting for HTCAPTION at ({x}, {grab_y}), last hit={hit}"
+                ));
+            }
+        }
+
+        // Drive the real Win32 modal move loop from a worker thread so the UI
+        // thread can stay inside `DefWindowProcW`'s drag loop until mouse-up.
+        let drag_done = Arc::new(AtomicBool::new(false));
+        let worker_done = drag_done.clone();
+        let worker = std::thread::spawn(move || -> Result<(), String> {
+            struct ReleaseOnExit {
+                x: i32,
+                y: i32,
+                pressed: bool,
+                done: Arc<AtomicBool>,
+            }
+            impl Drop for ReleaseOnExit {
+                fn drop(&mut self) {
+                    if self.pressed {
+                        let _ = send_mouse_input(self.x, self.y, MOUSEEVENTF_LEFTUP);
+                    }
+                    self.done.store(true, Ordering::Release);
+                }
+            }
+            let mut guard = ReleaseOnExit {
+                x: grab_x,
+                y: grab_y,
+                pressed: false,
+                done: worker_done,
+            };
+            send_mouse_input(grab_x, grab_y, MOUSEEVENTF_MOVE)?;
+            std::thread::sleep(Duration::from_millis(20));
+            send_mouse_input(grab_x, grab_y, MOUSEEVENTF_LEFTDOWN)?;
+            guard.pressed = true;
+            std::thread::sleep(Duration::from_millis(20));
+            let steps = 12;
+            for step in 1..=steps {
+                let x = grab_x + (drop_x - grab_x) * step / steps;
+                let y = grab_y + (drop_y - grab_y) * step / steps;
+                guard.x = x;
+                guard.y = y;
+                send_mouse_input(x, y, MOUSEEVENTF_MOVE)?;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            send_mouse_input(drop_x, drop_y, MOUSEEVENTF_LEFTUP)?;
+            guard.pressed = false;
+            Ok(())
+        });
+
+        wait_until(cx, "titlebar drag unsnap completion", || {
+            drag_done.load(Ordering::Acquire)
+                && !is_window_arranged(hwnd)
+                && !inner.state.fast_backdrop.in_size_move.get()
+        })
+        .await?;
+
+        worker
+            .join()
+            .map_err(|_| "titlebar drag worker thread panicked".to_string())??;
+        Ok(())
     }
 
     #[test]
@@ -1229,6 +1770,146 @@ mod native_window_tests {
                         if after != before {
                             return Err(format!(
                                 "borderless={borderless} drifted: {after:?} != {before:?}"
+                            ));
+                        }
+                    }
+
+                    Ok(())
+                })
+            },
+        );
+    }
+
+    #[test]
+    fn snapped_window_appearance_toggle_preserves_bounds_and_restored_size() {
+        let requested = Bounds::new(point(px(120.), px(100.)), size(px(480.), px(320.)));
+        run_with_window(
+            focused_custom_titlebar_options(WindowBounds::Windowed(requested)),
+            move |window, hwnd, inner, mut cx| {
+                Box::pin(async move {
+                    wait_until(&cx, "windowed visibility", || {
+                        unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    })
+                    .await?;
+
+                    // Test both directions:
+                    // 1) Blurred -> snap -> Opaque -> restore
+                    // 2) Opaque  -> snap -> Blurred -> restore
+                    for (initial_borderless, snapped_borderless) in [(true, false), (false, true)] {
+                        sync_frame_mode(&inner, initial_borderless);
+                        let before_client = client_origin_and_size(hwnd)?;
+                        let WindowBounds::Windowed(before_bounds) = window
+                            .update(&mut cx, |_, window, _| window.window_bounds())
+                            .map_err(|error| format!("before window_bounds failed: {error:#}"))?
+                        else {
+                            return Err("expected Windowed bounds before snap".to_string());
+                        };
+
+                        snap_window_left(hwnd, &cx).await?;
+                        sync_frame_mode(&inner, snapped_borderless);
+
+                        if !is_window_arranged(hwnd) {
+                            return Err(format!(
+                                "sync_frame_mode({snapped_borderless}) ended the window snap"
+                            ));
+                        }
+
+                        let WindowBounds::Windowed(snapped_bounds) = window
+                            .update(&mut cx, |_, window, _| window.window_bounds())
+                            .map_err(|error| format!("snapped window_bounds failed: {error:#}"))?
+                        else {
+                            return Err("expected Windowed bounds while snapped".to_string());
+                        };
+                        assert_bounds_close(
+                            snapped_bounds,
+                            before_bounds,
+                            &format!(
+                                "snapped window_bounds ({initial_borderless}->{snapped_borderless})"
+                            ),
+                        )?;
+
+                        unsnap_via_restore(hwnd, &cx).await?;
+                        let after_client = client_origin_and_size(hwnd)?;
+                        if after_client != before_client {
+                            return Err(format!(
+                                "snapped restore ({initial_borderless}->{snapped_borderless}) drifted: {after_client:?} != {before_client:?}"
+                            ));
+                        }
+                        let WindowBounds::Windowed(after_bounds) = window
+                            .update(&mut cx, |_, window, _| window.window_bounds())
+                            .map_err(|error| format!("after window_bounds failed: {error:#}"))?
+                        else {
+                            return Err("expected Windowed bounds after restore".to_string());
+                        };
+                        assert_bounds_close(
+                            after_bounds,
+                            before_bounds,
+                            &format!(
+                                "restored window_bounds ({initial_borderless}->{snapped_borderless})"
+                            ),
+                        )?;
+                    }
+
+                    Ok(())
+                })
+            },
+        );
+    }
+
+    #[test]
+    fn snapped_window_titlebar_drag_unsnap_preserves_restored_size() {
+        let requested = Bounds::new(point(px(120.), px(100.)), size(px(480.), px(320.)));
+        run_with_window(
+            focused_custom_titlebar_options(WindowBounds::Windowed(requested)),
+            move |window, hwnd, inner, mut cx| {
+                Box::pin(async move {
+                    wait_until(&cx, "windowed visibility", || {
+                        unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    })
+                    .await?;
+
+                    for (initial_borderless, snapped_borderless) in [(true, false), (false, true)] {
+                        sync_frame_mode(&inner, initial_borderless);
+                        let (_, before_size) = client_origin_and_size(hwnd)?;
+                        let WindowBounds::Windowed(before_bounds) = window
+                            .update(&mut cx, |_, window, _| window.window_bounds())
+                            .map_err(|error| format!("before window_bounds failed: {error:#}"))?
+                        else {
+                            return Err("expected Windowed bounds before snap".to_string());
+                        };
+
+                        snap_window_left(hwnd, &cx).await?;
+                        sync_frame_mode(&inner, snapped_borderless);
+
+                        if !is_window_arranged(hwnd) {
+                            return Err(format!(
+                                "sync_frame_mode({snapped_borderless}) ended the window snap"
+                            ));
+                        }
+
+                        unsnap_via_titlebar_drag(hwnd, &inner, &cx).await?;
+
+                        let (_, after_size) = client_origin_and_size(hwnd)?;
+                        if after_size != before_size {
+                            return Err(format!(
+                                "titlebar drag unsnap ({initial_borderless}->{snapped_borderless}) drifted: {after_size:?} != {before_size:?}"
+                            ));
+                        }
+                        let WindowBounds::Windowed(after_bounds) = window
+                            .update(&mut cx, |_, window, _| window.window_bounds())
+                            .map_err(|error| format!("after window_bounds failed: {error:#}"))?
+                        else {
+                            return Err("expected Windowed bounds after drag unsnap".to_string());
+                        };
+                        let close = |a: gpui::Pixels, b: gpui::Pixels| {
+                            (f32::from(a) - f32::from(b)).abs() <= 1.0
+                        };
+                        if !close(after_bounds.size.width, before_bounds.size.width)
+                            || !close(after_bounds.size.height, before_bounds.size.height)
+                        {
+                            return Err(format!(
+                                "titlebar drag unsnap ({initial_borderless}->{snapped_borderless}) window_bounds size drifted: {:?} != {:?}",
+                                after_bounds.size, before_bounds.size
                             ));
                         }
                     }
