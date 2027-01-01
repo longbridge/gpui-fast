@@ -4218,6 +4218,100 @@ mod rows {
         assert!(hovers.borrow().is_empty(), "{:?}", hovers.borrow());
     }
 
+    /// A row whose hover colours its text is laid out hovered in the frame a wheel hides its
+    /// hover, which the next mouse move corrects. One scrolled out of view by then is held, with
+    /// its listeners, as it was: it has the list drawn once, not on every move, and shows its own
+    /// colour when it comes back.
+    #[crate::test]
+    fn a_held_row_laid_out_hovered_draws_the_list_once(cx: &mut TestAppContext) {
+        use crate::InteractiveElement as _;
+        use std::cell::Cell;
+
+        struct TextHoverPage {
+            state: ListState,
+            renders: Rc<Cell<usize>>,
+            first_row_color: Rc<Cell<crate::Hsla>>,
+        }
+
+        impl Render for TextHoverPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let color = self.first_row_color.clone();
+                div().size_full().bg(rgb(0xffffff)).child(
+                    crate::list(self.state.clone(), move |ix, _, _| {
+                        let color = color.clone();
+                        div()
+                            .id(("row", ix))
+                            .w(px(VIEWPORT_WIDTH))
+                            .h(px(40.))
+                            .text_color(crate::black())
+                            .hover(|style| style.text_color(crate::red()))
+                            .child(crate::canvas(
+                                move |_, window, _| {
+                                    if ix == 0 {
+                                        color.set(window.text_style().color);
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            ))
+                            .into_any_element()
+                    })
+                    .w(px(VIEWPORT_WIDTH))
+                    .h(px(VIEWPORT_HEIGHT)),
+                )
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let first_row_color = Rc::new(Cell::new(crate::black()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let (renders, first_row_color) = (renders.clone(), first_row_color.clone());
+                move |_, _| TextHoverPage {
+                    state: ListState::new(300, ListAlignment::Top, px(0.)).measure_all(),
+                    renders,
+                    first_row_color,
+                }
+            })
+            .into();
+        let move_to = |cx: &mut TestAppContext, x: f32, y: f32| {
+            with_window(cx, window, |window, cx| {
+                window.simulate_mouse_move(crate::point(px(x), px(y)), cx);
+            });
+            cx.run_until_parked();
+        };
+        open_at(cx, window, 1.);
+        with_window(cx, window, |window, _| window.set_hover_freeze(true));
+        for _ in 0..3 {
+            wheel(cx, window, -4.);
+        }
+        for _ in 0..3 {
+            wheel(cx, window, 4.);
+        }
+        with_window(cx, window, |window, _| {
+            window.fast_layers.hover_freeze.end_for_test()
+        });
+        move_to(cx, 20., 20.);
+        assert_eq!(first_row_color.get(), crate::red());
+
+        wheel(cx, window, -10.);
+        wheel(cx, window, -50.);
+        assert!(held_rows(cx, window).contains(&0), "held out of view");
+        for step in 0..3 {
+            move_to(cx, 400., 400. + step as f32);
+        }
+        let settled = renders.get();
+        for step in 0..5 {
+            move_to(cx, 400., 410. + step as f32);
+        }
+        assert_eq!(renders.get(), settled, "nothing under the pointer changes");
+
+        wheel(cx, window, 30.);
+        wheel(cx, window, 30.);
+        draw(cx, window);
+        assert_eq!(first_row_color.get(), crate::black());
+    }
+
     /// A hovered element that is pressed and then removed before the press is
     /// released is no longer there to see the release, so its pending press is
     /// never cleared. Its hover listener still hears its hover end, and is not
@@ -4568,6 +4662,60 @@ mod rows {
                 (50..=90).contains(&for_hover),
                 "uniform {uniform}: {for_hover} rows rendered again for their hover"
             );
+        }
+    }
+
+    /// A [`RowsPage`] in a menu beyond the window, and over the menu's first
+    /// rows a toast, deferred at a higher priority but staying in the window.
+    struct MenuUnderToast {
+        rows: Entity<RowsPage>,
+    }
+
+    impl Render for MenuUnderToast {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::InteractiveElement as _;
+            let corner = || div().absolute().top_0().left_0().w(px(VIEWPORT_WIDTH));
+            let menu = corner().h(px(VIEWPORT_HEIGHT)).child(self.rows.clone());
+            div()
+                .size_full()
+                .child(crate::deferred(menu).with_priority(1).beyond_window())
+                .child(crate::deferred(corner().h(px(60.)).occlude()).with_priority(2))
+        }
+    }
+
+    /// The rows of a list in a popup hover where the popup is hit before a
+    /// toast prepainted after it: the list foretells their hover in the order
+    /// the frame is hit tested in, so it renders the right rows again and
+    /// keeps its layer.
+    #[crate::test]
+    fn a_list_in_a_popup_under_a_toast_foretells_its_hover(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        for uniform in [false, true] {
+            let open = |cx: &mut TestAppContext| -> AnyWindowHandle {
+                let window = cx.add_window(|window, cx| {
+                    let origin = crate::point(px(-500.), px(-500.));
+                    let room = Bounds::new(origin, crate::size(px(4000.), px(4000.)));
+                    window.simulate_popup_room(Some(room));
+                    MenuUnderToast {
+                        rows: cx.new(|_| RowsPage {
+                            kind: RowKind::Hover,
+                            uniform,
+                            state: ListState::new(300, ListAlignment::Top, px(0.)).measure_all(),
+                        }),
+                    }
+                });
+                open_at(cx, window.into(), 1.);
+                window.into()
+            };
+            let (with_layers, without_layers) = (open(cx), open(cx));
+            let for_hover = crate::fast::layers::lists::rows_rendered_for_hover();
+            let composited =
+                compare_with_layers_off(cx, with_layers, without_layers, &[-5.; 80], "scroll");
+            let for_hover = crate::fast::layers::lists::rows_rendered_for_hover() - for_hover;
+            assert!(composited >= 75, "uniform {uniform}: {composited}");
+            assert!(for_hover > 0, "uniform {uniform}: no row changed its hover");
         }
     }
 

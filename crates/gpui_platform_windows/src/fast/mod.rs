@@ -12,6 +12,7 @@ pub(crate) mod backdrop;
 pub(crate) mod caption_buttons;
 pub(crate) mod class_names;
 pub(crate) mod composition;
+pub(crate) mod creation;
 pub(crate) mod device_recovery;
 pub(crate) mod device_wake;
 pub(crate) mod drop_target_helper;
@@ -21,6 +22,7 @@ pub(crate) mod initial_placement;
 pub(crate) mod minimize_restore;
 #[cfg(test)]
 pub(crate) mod native_tests;
+pub(crate) mod non_rude;
 pub(crate) mod page_wheel;
 pub(crate) mod pointer_exit;
 pub(crate) mod popup_host;

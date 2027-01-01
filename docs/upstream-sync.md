@@ -203,7 +203,9 @@ unchanged, and a new entry needs as good a reason.
   handlers call into the app and handles them, oldest first, once the
   borrow is released: from its own message loop, before the next
   `WM_GPUI_*` message, and from a timer on the platform window, which
-  also fires inside OS modal loops. `app_is_borrowed` lives in `fast::app_borrow`, which also records the running app's
+  also fires inside OS modal loops. The timer that runs foreground tasks
+  while a window is moved or resized leaves them queued in the same case.
+  `app_is_borrowed` lives in `fast::app_borrow`, which also records the running app's
   `AppCell` per thread from `Application::run`/`run_embedded`.
 
 - `ViewElement`'s `Element::RequestLayoutState` and `PrepaintState` are
@@ -322,7 +324,8 @@ No application-specific timeline policy belongs here.
   stays in the window's element tree, and its layout, hit testing, focus,
   actions and accessibility stay the window's; it paints into a band of the
   window's scene, which is handed to the platform to draw above the
-  window. A `deferred(..).beyond_window()`
+  window, so `Frame::hit_test` tries its hitboxes before the window's own
+  (one call), whatever their priorities. A `deferred(..).beyond_window()`
   inside such a layer is shown above it on a surface of its own; a plain
   `deferred` inside it stays in it. For the platform side, `gpui` exports
   `PlatformPopupHost` (whose `popup_room` takes the point a popup is
@@ -431,7 +434,7 @@ commit holding that copy unchanged. To take a newer GPUI:
    the hand, while its clicks still go through upstream's code; port the
    change into it, or the hand and the clicks part. Nothing conflicts there
    either.
-6. Run `script/check-upstream`, the tests and clippy.
+6. Run `script/check-upstream`, `script/check-cross-shaders`, the tests and clippy.
 7. Check that `window/a11y.rs` still keeps the tree it last sent in
    `A11yDebug::last_tree_update` in every build: `fast/a11y.rs` reads the
    nodes it draws again from there

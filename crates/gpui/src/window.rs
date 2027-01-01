@@ -539,6 +539,7 @@ impl FocusId {
 
     /// Obtains whether this handle contains the given handle in the most recently rendered frame.
     pub(crate) fn contains(&self, other: Self, window: &Window) -> bool {
+        crate::fast::dependencies::read_dispatch_tree(window);
         window
             .rendered_frame
             .dispatch_tree
@@ -627,7 +628,7 @@ impl FocusHandle {
 
     /// Obtains whether the element associated with this handle is currently focused.
     pub fn is_focused(&self, window: &Window) -> bool {
-        self.id.is_focused(window)
+        crate::fast::focus::read_is_focused(self, window)
     }
 
     /// Obtains whether the element associated with this handle contains the focused
@@ -649,6 +650,7 @@ impl FocusHandle {
 
     /// Obtains whether the element associated with this handle is part of the most recently rendered frame.
     pub fn is_rendered(&self, window: &Window) -> bool {
+        crate::fast::dependencies::read_dispatch_tree(window);
         window
             .rendered_frame
             .dispatch_tree
@@ -813,7 +815,7 @@ impl HitboxId {
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if crate::fast::layers::hover_freeze::hides_hover(window) {
+        if crate::fast::layers::hover_freeze::read_hides_hover(window) {
             return false;
         }
         self.hit_test(window)
@@ -1211,6 +1213,9 @@ impl Frame {
         if let Some(hit_test) = crate::fast::composition::hit_test(self, position) {
             return hit_test;
         }
+        if let Some(hit_test) = crate::fast::beyond_window::bands::hit_test(self, position) {
+            return hit_test;
+        }
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
         for hitbox in self.hitboxes.iter().rev() {
@@ -1240,8 +1245,11 @@ impl Frame {
             .unwrap_or_default()
     }
 
+    #[inline(never)] // inside `draw`, `fast::focus`'s hooks cost its loop a register
     pub(crate) fn finish(&mut self, prev_frame: &mut Self) {
-        for element_state_key in &self.accessed_element_states {
+        // `fast`: none are left once every view was built, which looked each up.
+        let left = !prev_frame.element_states.is_empty();
+        for element_state_key in self.accessed_element_states.iter().filter(|_| left) {
             if let Some((element_state_key, element_state)) =
                 prev_frame.element_states.remove_entry(element_state_key)
             {
@@ -1466,7 +1474,7 @@ impl WindowImageAtlasCache {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
-enum InputModality {
+pub(crate) enum InputModality {
     Mouse,
     Keyboard,
     Touch,
@@ -1640,7 +1648,7 @@ pub struct Window {
     input_rate_tracker: Rc<RefCell<InputRateTracker>>,
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
-    last_input_modality: InputModality,
+    pub(crate) last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -3112,6 +3120,7 @@ impl Window {
 
     /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
     pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
+        crate::fast::dependencies::read_focus(self);
         self.focus
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
     }
@@ -3134,12 +3143,13 @@ impl Window {
         }
 
         self.end_composition_before_focusing_native_view(handle.id, cx);
+        let fast_from = self.focus;
         self.focus = Some(handle.id);
         self.sync_native_view_focus();
         self.focus_generation = self.focus_generation.wrapping_add(1);
         self.clear_pending_keystrokes(cx);
 
-        self.refresh();
+        crate::fast::focus::moved(self, fast_from, cx);
     }
 
     /// Remove focus from all elements within this context's window.
@@ -3153,9 +3163,9 @@ impl Window {
         if self.focus.is_some() {
             self.focus_generation = self.focus_generation.wrapping_add(1);
         }
-        self.focus = None;
+        let fast_from = self.focus.take();
         self.sync_native_view_focus();
-        self.refresh();
+        crate::fast::focus::moved(self, fast_from, cx);
     }
 
     /// Blur the window and don't allow anything in it to be focused again.
@@ -4202,6 +4212,7 @@ impl Window {
         focus_handle: &FocusHandle,
         cx: &App,
     ) -> bool {
+        crate::fast::dependencies::read_dispatch_tree(self);
         self.rendered_frame
             .dispatch_tree
             .focusable_node_id(focus_handle.id)
@@ -4214,6 +4225,7 @@ impl Window {
         node_id: DispatchNodeId,
         cx: &App,
     ) -> bool {
+        crate::fast::dependencies::read_dispatch_tree(self);
         self.rendered_frame
             .dispatch_tree
             .is_action_available(action, node_id)
@@ -4271,6 +4283,7 @@ impl Window {
     /// Returns true if the last input event was keyboard-based (key press, tab navigation, etc.)
     /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
+        crate::fast::dependencies::read_modality(self);
         self.last_input_modality == InputModality::Keyboard
     }
 
@@ -4430,6 +4443,7 @@ impl Window {
                 // an element that isn't part of the element tree, in which case scheduling
                 // a redraw below would dispatch focus-lost again, looping forever. Only
                 // track focus movement caused by the focus listeners.
+                crate::fast::focus::moved_when_lost(self, focus_before_listeners);
                 focus_before_listeners = self.focus;
             }
 
@@ -4461,7 +4475,7 @@ impl Window {
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
         if self.focus != focus_before_listeners {
-            self.refresh();
+            crate::fast::focus::moved(self, focus_before_listeners, cx);
         }
         self.needs_present.set(true);
 
@@ -6502,7 +6516,7 @@ impl Window {
     /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _: &App) {
         self.invalidator.debug_assert_prepaint();
-        if focus_handle.is_focused(self) {
+        if crate::fast::focus::is_focused(focus_handle, self) {
             self.next_frame.focus = Some(focus_handle.id);
         }
         self.next_frame.dispatch_tree.set_focus_id(focus_handle.id);
@@ -6832,7 +6846,7 @@ impl Window {
             }
         };
         if self.last_input_modality != old_modality {
-            self.refresh();
+            crate::fast::input_modality::changed(self, old_modality, cx);
         }
 
         let ambient = crate::fast::dependencies::AmbientInput::of(self);
@@ -7590,6 +7604,7 @@ impl Window {
     /// Returns pending input that can still complete a multi-stroke key binding. Input left over
     /// from a previous focus can never complete one.
     pub fn pending_input(&self) -> Option<PendingInputStatus<'_>> {
+        crate::fast::dependencies::read_focus(self);
         self.pending_input
             .as_ref()
             .filter(|pending_input| pending_input.focus == self.focus)
@@ -7991,6 +8006,7 @@ impl Window {
 
     /// Returns the current context stack.
     pub fn context_stack(&self) -> Vec<KeyContext> {
+        crate::fast::dependencies::read_dispatch_tree(self);
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
         dispatch_tree
@@ -8002,6 +8018,7 @@ impl Window {
 
     /// Returns all available actions for the focused element.
     pub fn available_actions(&self, cx: &App) -> Vec<Box<dyn Action>> {
+        crate::fast::dependencies::read_dispatch_tree(self);
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let mut actions = self.rendered_frame.dispatch_tree.available_actions(node_id);
         for action_type in cx.global_action_listeners.keys() {
@@ -8018,6 +8035,7 @@ impl Window {
     /// Returns key bindings that invoke an action on the currently focused element. Bindings are
     /// returned in the order they were added. For display, the last binding should take precedence.
     pub fn bindings_for_action(&self, action: &dyn Action) -> Vec<KeyBinding> {
+        crate::fast::dependencies::read_dispatch_tree(self);
         self.rendered_frame
             .dispatch_tree
             .bindings_for_action(action, &self.rendered_frame.dispatch_tree.context_stack)
@@ -8026,6 +8044,7 @@ impl Window {
     /// Returns the highest precedence key binding that invokes an action on the currently focused
     /// element. This is more efficient than getting the last result of `bindings_for_action`.
     pub fn highest_precedence_binding_for_action(&self, action: &dyn Action) -> Option<KeyBinding> {
+        crate::fast::dependencies::read_dispatch_tree(self);
         self.rendered_frame
             .dispatch_tree
             .highest_precedence_binding_for_action(
@@ -8094,6 +8113,7 @@ impl Window {
         &self,
         focus_handle: &FocusHandle,
     ) -> Option<Vec<KeyContext>> {
+        crate::fast::dependencies::read_dispatch_tree(self);
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
         let node_id = dispatch_tree.focusable_node_id(focus_handle.id)?;
         let context_stack: Vec<_> = dispatch_tree

@@ -221,6 +221,14 @@ impl LayerContent {
         }
     }
 
+    /// [`Self::scene`], to change it, while nothing else shares it.
+    pub(crate) fn scene_mut(&mut self) -> Option<&mut Scene> {
+        match Rc::get_mut(&mut self.parts)? {
+            [LayerPart::Scene { scene, .. }] => Rc::get_mut(scene),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn parts(&self) -> &[LayerPart] {
         &self.parts
@@ -437,6 +445,9 @@ fn move_with_clip(
             mv(&mut sprite.bounds);
             mask(&mut sprite.content_mask.bounds);
             translate_transformation(&mut sprite.transformation, delta);
+            // It names an animation of the scene it leaves, which in another
+            // scene would be a different one.
+            sprite.animation = crate::scene::SpriteAnimationId::NONE;
         }
         Primitive::SubpixelSprite(sprite) => {
             mv(&mut sprite.bounds);

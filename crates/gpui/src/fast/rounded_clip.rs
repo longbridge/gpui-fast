@@ -173,6 +173,9 @@ pub(crate) struct SceneClips {
     pub(crate) scopes: Vec<Scope>,
     active: Vec<usize>,
     pub(crate) compiled: bool,
+    /// Whether a clip group of the compiled scene, or one nested in it, holds
+    /// an animated sprite.
+    pub(crate) animated: bool,
     pub(crate) native_batches: Option<Box<super::rounded_clip_scene::NativeBatches>>,
     /// The bounds trees `compile` orders the clip scenes with, kept from one
     /// frame to the next so each is replayed rather than built from scratch.
@@ -207,6 +210,7 @@ pub(crate) fn clear(scene: &mut Scene) {
     scene.fast_rounded_clip.scopes.clear();
     scene.fast_rounded_clip.active.clear();
     scene.fast_rounded_clip.compiled = false;
+    scene.fast_rounded_clip.animated = false;
 }
 
 /// The continuation paints descendants; the element's own border and drop

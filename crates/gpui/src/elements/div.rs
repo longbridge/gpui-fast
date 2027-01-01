@@ -2466,10 +2466,10 @@ impl Interactivity {
                 if let Some(global_id) = global_id {
                     let node_id = global_id.accesskit_node_id();
                     window.a11y.set_focusable(node_id, focus_handle.id);
-                    if focus_handle.is_focused(window) {
+                    if crate::fast::focus::is_focused(focus_handle, window) {
                         window.a11y.set_focus(node_id);
                     }
-                } else if focus_handle.is_focused(window) {
+                } else if crate::fast::focus::is_focused(focus_handle, window) {
                     // Focusable, but with no element id it can't have an
                     // accessibility node, so screen readers fall back to the
                     // whole window.
@@ -2931,7 +2931,7 @@ impl Interactivity {
         let is_focused = self
             .tracked_focus_handle
             .as_ref()
-            .map(|handle| handle.is_focused(window))
+            .map(|handle| crate::fast::focus::is_focused(handle, window))
             .unwrap_or(false);
 
         // If this element can be focused, register a mouse down listener
@@ -3026,7 +3026,7 @@ impl Interactivity {
                     .and_then(|state| state.hover_state.as_ref())
                     .cloned()
             });
-            crate::fast::pointer::note_painted_hover(&hover_state, false, &hitbox.id, window);
+            crate::fast::pointer::note_painted_hover(self, &hover_state, false, &hitbox.id, window);
             let current_view = window.current_view();
             let subtrees = crate::fast::retained::enclosing_retained_subtrees(window);
 
@@ -3052,6 +3052,7 @@ impl Interactivity {
                     .and_then(|element| element.hover_state.as_ref())
                     .cloned();
                 crate::fast::pointer::note_painted_hover(
+                    self,
                     &hover_state,
                     true,
                     &group_hitbox_id,
@@ -3676,13 +3677,13 @@ impl Interactivity {
             }
 
             if let Some(focus_style) = self.focus_style.as_ref()
-                && focus_handle.is_focused(window)
+                && crate::fast::focus::is_focused(focus_handle, window)
             {
                 style.refine(focus_style);
             }
 
             if let Some(focus_visible_style) = self.focus_visible_style.as_ref()
-                && focus_handle.is_focused(window)
+                && crate::fast::focus::is_focused(focus_handle, window)
                 && window.last_input_was_keyboard()
             {
                 style.refine(focus_visible_style);

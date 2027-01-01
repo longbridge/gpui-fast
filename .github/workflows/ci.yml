@@ -45,8 +45,8 @@ jobs:
       - name: Test gpui
         run: cargo test -p gpui --features test-support
 
-      - name: Test scheduler's clock
-        run: cargo test -p gpui_scheduler fast::clock
+      - name: Test scheduler
+        run: cargo test -p gpui_scheduler
 
       - name: Test composition on WGPU
         if: runner.os == 'Linux'
@@ -85,6 +85,14 @@ jobs:
       - name: Test the DirectWrite text format cache
         if: runner.os == 'Windows'
         run: cargo test -p gpui_platform_windows fast::text_format_cache::tests -- --nocapture
+
+      - name: Test window creation on Windows
+        if: runner.os == 'Windows'
+        run: cargo test -p gpui_platform_windows fast::creation::tests -- --nocapture
+
+      - name: Test nested message pumps on Windows
+        if: runner.os == 'Windows'
+        run: cargo test -p gpui_platform_windows fast::app_borrow::tests -- --ignored --test-threads=1 --nocapture
 
       - name: Test the Windows text system
         if: runner.os == 'Windows'
@@ -135,6 +143,9 @@ jobs:
 
       - name: Check that upstream files only hold hooks
         run: script/check-upstream
+
+      - name: Check Windows release shaders built from Linux
+        run: script/check-cross-shaders
 
       - name: Rustfmt
         run: cargo fmt -p gpui -p gpui_perf -- --check

@@ -53,11 +53,22 @@ nodes and primitives are copied from the last frame. A view depends on:
   scroll or press that changes how it looks draws it again. Only the
   innermost view it happened in is built again; the views around it are
   drawn from the last frame around it, as around a notified view.
+- **The focus and the input modality**, when it asked for them. Whether one
+  focus handle is focused is noted for that handle, so a move of the focus
+  draws again the views that asked about the handle it left or the one it
+  reached (`crates/gpui/src/fast/focus.rs`). What depends on where the focus is
+  in the tree (`contains_focused`, `context_stack`, a key binding looked up for
+  display) is asked again on any move. A first key after the pointer, or the
+  other way round, draws again the views that asked for the modality and those
+  whose hover it hides or shows. When those views painted nearly all of the
+  last frame, the window is refreshed instead, which costs less. A closure that
+  measures an element for the layout engine runs after the view's render, so
+  what it reads is not noted for the view, as with entities and globals.
 
 Nothing is drawn from the last frame while the window is being refreshed
-(`window.refresh()`, and what refreshes it: a resize, a focus change), while
-something is dragged, while the inspector is picking, or on the first frame
-after accessibility was turned on.
+(`window.refresh()`, and what refreshes it: a resize, a touch after another
+kind of input), while something is dragged, while the inspector is picking, or
+on the first frame after accessibility was turned on.
 
 ### Accessibility
 
@@ -182,11 +193,16 @@ row, its list and the window above it.
 ## What an application needs to know
 
 Nothing, as long as what a view's render reads lives in entities, globals,
-list or scroll state, or the window's pointer position, modifier keys and caps
-lock, which are tracked too. Anything else it reads — an `Rc<RefCell<..>>`
-shared outside entities, the time — it has to be notified of (`cx.notify()`),
-as a cached view already has to be in upstream GPUI. Otherwise it keeps
-showing what it showed when it was last built.
+list or scroll state, or the window's pointer position, modifier keys, caps
+lock, focus and input modality, which are tracked too. Anything else it reads —
+an `Rc<RefCell<..>>` shared outside entities, the time — it has to be notified
+of (`cx.notify()`), as a cached view already has to be in upstream GPUI.
+Otherwise it keeps showing what it showed when it was last built.
+
+A move of the focus is no such notice. Upstream draws the whole window again
+for it, and for the first key after the pointer, so a focus listener that
+changes something and forgets `cx.notify()` still shows it there. Here only the
+views that asked about the focus or the modality are drawn again.
 
 What still costs a rebuild every frame is a change made every frame. An
 entity notified, or a global written (`cx.global_mut`, `cx.update_global`),

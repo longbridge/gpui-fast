@@ -216,6 +216,7 @@ impl WindowsPlatform {
             main_sender: Some(main_sender),
             main_receiver: Some(main_receiver),
         };
+        let _creating = unsafe { crate::fast::creation::Creating::from(&raw mut context) };
         // A hidden top-level window rather than a message-only one, since only
         // top-level windows receive system broadcasts such as `WM_DISPLAYCHANGE`
         // and `WM_ENDSESSION`, which the app needs even with no windows open.
@@ -1849,9 +1850,10 @@ unsafe extern "system" fn window_procedure(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        let params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
-        let creation_context = params.lpCreateParams as *mut PlatformWindowCreateContext;
-        let creation_context = unsafe { &mut *creation_context };
+        let context = unsafe { crate::fast::creation::take_context(hwnd) };
+        let Some(creation_context): Option<&mut PlatformWindowCreateContext> = context else {
+            return LRESULT(0);
+        };
 
         let Some(main_sender) = creation_context.main_sender.take() else {
             creation_context.inner = Some(Err(anyhow!("missing main sender")));

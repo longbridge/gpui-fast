@@ -605,6 +605,7 @@ impl WindowsWindow {
             restore_bounds,
             fullscreen: fullscreen.then_some(windowed),
         };
+        let _creating = unsafe { crate::fast::creation::Creating::from(&raw mut context) };
         let creation_result = unsafe {
             CreateWindowExW(
                 dwexstyle,
@@ -629,7 +630,7 @@ impl WindowsWindow {
         let this = this.unwrap();
 
         register_drag_drop(&this)?;
-        set_non_rude_hwnd(hwnd, !fullscreen);
+        crate::fast::non_rude::set_on_create(hwnd, fullscreen);
         configure_dwm_dark_mode(hwnd, appearance);
         if params.kind == WindowKind::PopUp {
             hide_dwm_border(hwnd, windows_build_number);
@@ -1676,9 +1677,10 @@ unsafe extern "system" fn window_procedure(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        let window_params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
-        let window_creation_context = window_params.lpCreateParams as *mut WindowCreateContext;
-        let window_creation_context = unsafe { &mut *window_creation_context };
+        let context = unsafe { crate::fast::creation::take_context(hwnd) };
+        let Some(window_creation_context): Option<&mut WindowCreateContext> = context else {
+            return LRESULT(0);
+        };
         return match WindowsWindowInner::new(window_creation_context, hwnd) {
             Ok(window_state) => {
                 let weak = Box::new(Rc::downgrade(&window_state));
@@ -1901,11 +1903,11 @@ pub(crate) fn set_window_composition_attribute(
 // When the platform title bar is hidden, Windows may think that our application is meant to appear 'fullscreen'
 // and will stop the taskbar from appearing on top of our window. Prevent this.
 // https://devblogs.microsoft.com/oldnewthing/20250522-00/?p=111211
-fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
+pub(crate) fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
     if non_rude {
         unsafe { SetPropW(hwnd, w!("NonRudeHWND"), Some(HANDLE(1 as _))) }.log_err();
     } else {
-        unsafe { RemovePropW(hwnd, w!("NonRudeHWND")) }.log_err();
+        crate::fast::non_rude::remove_prop(hwnd).log_err();
     }
 }
 

@@ -284,10 +284,18 @@ scroll or press that changes how it looks draws it again. Only the innermost
 view it happened in is rebuilt; the views around it are drawn from the last
 frame around it.
 
+An element is laid out, as in upstream GPUI, by the hover it was last painted
+with, and painted by the current one. When the two differ and its hover style
+changes more than its own paint (its text, its size, what it clips its
+children to), the frame shows a mix of both, so the view records both hovers
+and is rebuilt in the next frame, whatever that is drawn for. No frame is
+requested for it: a hover style that moves the element out from under the
+pointer would keep the window drawing. The next mouse move draws one.
+
 ### When nothing is retained
 
 Every view is drawn from scratch while the window is refreshed
-(`window.refresh()`, a resize, a focus change), while something is dragged,
+(`window.refresh()`, a resize), while something is dragged,
 while the inspector is picking, and on the first frame after accessibility
 is turned on (see [`retained-mode.md`](retained-mode.md#accessibility)). Setting
 `GPUI_VIEW_RETENTION=0` turns retention off entirely, and scroll layers with
