@@ -266,12 +266,13 @@ fn sort_sprites<T: Clone>(
         counts,
         order,
     } = permutation;
-    // Draw orders mostly rise as a scene is painted, so the last sprite tells
-    // most scenes whose narrow keys would be packed for nothing.
-    if items.len() <= usize::from(u16::MAX) + 1 && key(&items[items.len() - 1]).0 < 1 << 8 {
+    if items.len() <= usize::from(u16::MAX) + 1 {
         let keys = keys.narrow(items.len());
-        let (fit, range) = pack_sprite_keys(items, keys, &key);
-        if fit {
+        // Draw orders mostly rise as a scene is painted, so the last sprite
+        // tells most scenes whose narrow keys would be packed for nothing.
+        if key(&items[items.len() - 1]).0 < 1 << 8
+            && let (true, range) = pack_sprite_keys(items, keys, &key)
+        {
             if !keys.is_sorted() {
                 if let Some(range) = range {
                     sprite_order(keys, range, counts, order);
@@ -289,16 +290,20 @@ fn sort_sprites<T: Clone>(
         }
     }
     let keys = keys.wide(items.len());
-    for (index, (item, packed)) in items.iter().zip(keys.iter_mut()).enumerate() {
+    let pairs = items.iter().zip(keys.iter_mut()).enumerate();
+    let mut packing = pairs.map(|(index, (item, packed))| {
         let (draw_order, texture, tile) = key(item);
         *packed = [
             (u64::from(tile) << 32) | index as u64,
             (u64::from(draw_order) << 32) | u64::from(texture),
         ];
-    }
-    if keys.is_sorted_by(|a, b| wide_key(a) <= wide_key(b)) {
+        wide_key(packed)
+    });
+    // Packs up to the first key out of order, and then the rest.
+    if packing.by_ref().is_sorted() {
         return;
     }
+    packing.for_each(drop);
     keys.sort_unstable_by_key(wide_key);
     gather(items, keys.iter().map(|key| key[0] as u32), gathered);
 }
@@ -706,7 +711,6 @@ mod tests {
                     order,
                     counts,
                     keys,
-                    ..
                 } = &permutation;
                 let integers = if orders <= 256 { 1 } else { 2 };
                 assert_eq!(keys.storage.capacity(), 5000 * integers, "{orders} orders");
@@ -741,6 +745,8 @@ mod tests {
         let mut scenes = vec![
             vec![(3000, 9), (2000, 400), (4000, 9), (11_000, 9), (12_000, 9)],
             vec![(70_000, 400), (70_001, 400), (105_001, 400)],
+            vec![(1000, 400), (1900, 9), (1901, 9), (3801, 9)],
+            vec![(1000, 400), (1999, 9), (2000, 9), (3999, 9), (7997, 9)],
         ];
         for _ in 0..200 {
             let scene =
@@ -753,7 +759,8 @@ mod tests {
             let (mut narrow, mut wide) = (Vec::<u64>::new(), Vec::<u128>::new());
             for (len, orders) in scene.iter().copied() {
                 let mut case = items(&mut rng, len, orders);
-                case[0].order = orders - 1;
+                // Last, so that narrow keys are not packed first.
+                case[len - 1].order = orders - 1;
                 sort_sprites(&mut case, &mut permutation, &mut Vec::new(), key);
                 if len <= 1 << 16 {
                     narrow.reserve(len);
