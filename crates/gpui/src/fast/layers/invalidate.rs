@@ -695,7 +695,7 @@ pub(crate) fn replay_offset_reads(reads: &OffsetReads) -> Range<usize> {
 /// A state read more than one way counts as its offset read, unless every
 /// read only asked whether a list is at its end and got the same answer.
 #[derive(Clone, Default)]
-pub(crate) struct OffsetReads(pub(crate) Option<Rc<[OffsetRead]>>);
+pub(crate) struct OffsetReads(Option<Rc<[OffsetRead]>>);
 
 impl OffsetReads {
     fn of(reads: &[OffsetRead]) -> Self {

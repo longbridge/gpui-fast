@@ -94,11 +94,7 @@ pub(crate) fn copy_nodes(
                         view
                     }
                 };
-                if inner != Some(vid) {
-                    Some(vid)
-                } else {
-                    None
-                }
+                if inner != Some(vid) { Some(vid) } else { None }
             }
             None => None,
         };

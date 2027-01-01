@@ -362,17 +362,16 @@ impl LineGlyphPainter {
     }
 }
 
-/// How many sets [`GlyphBoundsCache`] keeps, as a power of two. With 2-way
-/// set associativity this holds 1024 entries in ~90 KiB (instead of ~360 KiB
-/// direct-mapped), reducing L2/LLC misses and conflict thrashing.
-const GLYPH_BOUNDS_SET_BITS: u32 = 9;
+/// How many glyphs' raster bounds a window keeps at hand, as a power of two.
+/// See [`GlyphBoundsCache`].
+const GLYPH_BOUNDS_SLOT_BITS: u32 = 12;
 
 /// The raster bounds of the glyphs a window painted lately, so painting a
 /// glyph needn't ask the text system, which locks its map of every glyph's
 /// raster bounds and hashes the glyph's whole description to look it up. A
 /// glyph's raster bounds only depend on that description, so the answer is
-/// the text system's own. Each glyph maps to a 2-way set kept adjacent in
-/// memory to reduce conflict misses while fitting comfortably in L2 cache.
+/// the text system's own. Each glyph has one slot it can be kept in; a glyph
+/// that needs a slot another holds takes it over.
 ///
 /// A glyph's slot also keeps where the glyph is in the window's sprite atlas,
 /// for the rest of the frame it was looked up in: the same digits are painted
@@ -385,10 +384,7 @@ const GLYPH_BOUNDS_SET_BITS: u32 = 9;
 /// The bounding boxes of the fonts lines were painted in lately, at the sizes
 /// they were painted at, are kept here too. See [`bounding_box`].
 pub(crate) struct GlyphBoundsCache {
-    sets: Box<[[Option<GlyphSlot>; 2]]>,
-    /// One replacement bit per set (64 bytes total for 512 sets) so sets
-    /// carry no alignment padding.
-    replace_bits: [u64; (1 << GLYPH_BOUNDS_SET_BITS) / 64],
+    slots: Box<[Option<GlyphSlot>]>,
     /// Counts the frames the window finished painting, telling a tile looked
     /// up in this one from one looked up before.
     frame: u64,
@@ -408,8 +404,7 @@ struct GlyphSlot {
 impl Default for GlyphBoundsCache {
     fn default() -> Self {
         Self {
-            sets: vec![[None, None]; 1 << GLYPH_BOUNDS_SET_BITS].into_boxed_slice(),
-            replace_bits: [0; (1 << GLYPH_BOUNDS_SET_BITS) / 64],
+            slots: vec![None; 1 << GLYPH_BOUNDS_SLOT_BITS].into_boxed_slice(),
             frame: 0,
             bounding_boxes: Vec::new(),
         }
@@ -417,9 +412,10 @@ impl Default for GlyphBoundsCache {
 }
 
 impl GlyphBoundsCache {
-    /// The set a glyph is kept in, from everything that tells apart the
+    /// The slot a glyph is kept in, from everything that tells apart the
     /// glyphs a window paints: the same digit in two sizes, or in two colors
-    /// dilated differently, or at another subpixel offset, hashes apart.
+    /// dilated differently, or at another subpixel offset, would otherwise
+    /// keep taking each other's slot.
     fn slot(params: &RenderGlyphParams) -> usize {
         const K: u64 = 0x9e37_79b9_7f4a_7c15;
         let words = [
@@ -435,7 +431,7 @@ impl GlyphBoundsCache {
         let hash = words.iter().fold(0u64, |hash, word| {
             (hash.rotate_left(26) ^ word).wrapping_mul(K)
         });
-        (hash >> (64 - GLYPH_BOUNDS_SET_BITS)) as usize
+        (hash >> (64 - GLYPH_BOUNDS_SLOT_BITS)) as usize
     }
 
     /// The glyph's raster bounds, if kept.
@@ -456,46 +452,19 @@ impl GlyphBoundsCache {
         Option<AtlasTile>,
         Option<Size<DevicePixels>>,
     )> {
-        let set = &self.sets[Self::slot(params)];
-        for slot in set.iter().flatten() {
-            if slot.params == *params {
-                return Some((
-                    slot.raster_bounds,
-                    slot.tile
-                        .and_then(|(frame, tile)| (frame == self.frame).then_some(tile)),
-                    slot.tile.map(|(_, tile)| tile.bounds.size),
-                ));
-            }
+        match &self.slots[Self::slot(params)] {
+            Some(slot) if slot.params == *params => Some((
+                slot.raster_bounds,
+                slot.tile
+                    .and_then(|(frame, tile)| (frame == self.frame).then_some(tile)),
+                slot.tile.map(|(_, tile)| tile.bounds.size),
+            )),
+            _ => None,
         }
-        None
     }
 
     pub(crate) fn insert(&mut self, params: &RenderGlyphParams, bounds: Bounds<DevicePixels>) {
-        let index = Self::slot(params);
-        let set = &mut self.sets[index];
-        if let Some(existing) = set
-            .iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|s| s.params == *params))
-        {
-            *existing = Some(GlyphSlot {
-                params: params.clone(),
-                raster_bounds: bounds,
-                tile: None,
-            });
-            return;
-        }
-        let way = if set[0].is_none() {
-            0
-        } else if set[1].is_none() {
-            1
-        } else {
-            let word = &mut self.replace_bits[index >> 6];
-            let mask = 1u64 << (index & 63);
-            let way = usize::from((*word & mask) != 0);
-            *word ^= mask;
-            way
-        };
-        set[way] = Some(GlyphSlot {
+        self.slots[Self::slot(params)] = Some(GlyphSlot {
             params: params.clone(),
             raster_bounds: bounds,
             tile: None,
@@ -505,11 +474,8 @@ impl GlyphBoundsCache {
     /// Keeps the tile the glyph was found at in the sprite atlas this frame,
     /// if the glyph is kept.
     pub(crate) fn insert_tile(&mut self, params: &RenderGlyphParams, tile: AtlasTile) {
-        let set = &mut self.sets[Self::slot(params)];
-        if let Some(slot) = set
-            .iter_mut()
-            .flatten()
-            .find(|slot| slot.params == *params)
+        if let Some(slot) = &mut self.slots[Self::slot(params)]
+            && slot.params == *params
         {
             slot.tile = Some((self.frame, tile));
         }

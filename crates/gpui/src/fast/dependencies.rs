@@ -1236,13 +1236,12 @@ fn outside<'a, T: Clone>(
 }
 
 /// Shared dependency slices stored behind a single `Rc` so cloning
-/// [`RenderDependencies`] bumps 1 refcount (1 cache line) instead of 4.
+/// [`RenderDependencies`] bumps 1 refcount (1 cache line) instead of 3.
 #[derive(Default)]
 pub(crate) struct DepSlices {
     pub(crate) entities: Rc<[EntityId]>,
     pub(crate) globals: Rc<[TypeId]>,
     pub(crate) states: Rc<[StateRead]>,
-    pub(crate) offset_reads: crate::fast::layers::invalidate::OffsetReads,
 }
 
 thread_local! {
@@ -1255,6 +1254,9 @@ thread_local! {
 #[derive(Clone)]
 pub(crate) struct RenderDependencies {
     slices: Rc<DepSlices>,
+    /// Kept beside `slices` so `with_offset_reads` replaces it without
+    /// allocating a new `DepSlices`, while keeping this struct at 64 bytes.
+    pub(crate) offset_reads: crate::fast::layers::invalidate::OffsetReads,
     pub(crate) generation: u64,
     /// The entity update generation the recording began at. See
     /// [`note_update`].
@@ -1267,6 +1269,7 @@ impl Default for RenderDependencies {
     fn default() -> Self {
         Self {
             slices: EMPTY_DEP_SLICES.with(Rc::clone),
+            offset_reads: Default::default(),
             generation: 0,
             updates: 0,
             writes: Writes::default(),
@@ -1510,22 +1513,18 @@ impl RenderDependencies {
         updates: u64,
         writes: Writes,
     ) -> Self {
-        let slices = if entities.is_empty()
-            && globals.is_empty()
-            && states.is_empty()
-            && offset_reads.0.is_none()
-        {
+        let slices = if entities.is_empty() && globals.is_empty() && states.is_empty() {
             EMPTY_DEP_SLICES.with(Rc::clone)
         } else {
             Rc::new(DepSlices {
                 entities,
                 globals,
                 states,
-                offset_reads,
             })
         };
         Self {
             slices,
+            offset_reads,
             generation,
             updates,
             writes,
@@ -1571,15 +1570,13 @@ impl RenderDependencies {
         &self,
         offset_reads: crate::fast::layers::invalidate::OffsetReads,
     ) -> Self {
-        Self::new(
-            self.entities.clone(),
-            self.globals.clone(),
-            self.states.clone(),
+        Self {
+            slices: self.slices.clone(),
             offset_reads,
-            self.generation,
-            self.updates,
-            self.writes.clone(),
-        )
+            generation: self.generation,
+            updates: self.updates,
+            writes: self.writes.clone(),
+        }
     }
 
     /// The entities `entities` as of when these dependencies were recorded,
@@ -1650,22 +1647,13 @@ impl RenderDependencies {
         if other.entities.is_empty() && other.globals.is_empty() && other.states.is_empty() {
             // Nothing read to add, but what was written while `other` was
             // recorded is still part of it.
-            let offset_reads = self.offset_reads.union(&other.offset_reads);
-            if offset_reads.0.is_none() && self.offset_reads.0.is_none() {
-                return Self {
-                    writes: self.writes.union(&other.writes),
-                    ..self.clone()
-                };
-            }
-            return Self::new(
-                self.entities.clone(),
-                self.globals.clone(),
-                self.states.clone(),
-                offset_reads,
-                self.generation,
-                self.updates,
-                self.writes.union(&other.writes),
-            );
+            return Self {
+                slices: self.slices.clone(),
+                offset_reads: self.offset_reads.union(&other.offset_reads),
+                generation: self.generation,
+                updates: self.updates,
+                writes: self.writes.union(&other.writes),
+            };
         }
         let states = if other.states.is_empty() {
             self.states.clone()

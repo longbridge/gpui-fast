@@ -128,15 +128,15 @@ struct SpriteRange {
     size: usize,
 }
 
-/// Packs `(draw_order, texture, tile, index)` into `keys`, tracking whether
-/// the input is already sorted in the same single pass. Returns a counting-sort
-/// range when the key span fits comfortably inside L2 cache (<= 64 KiB).
+/// Packs `(draw_order, texture, tile, index)` into `keys`. Returns a
+/// counting-sort range when the key span fits in L2 cache (<= 16384 buckets)
+/// and stays dense enough relative to the sprite count (<= 8 buckets/sprite).
 #[inline]
 fn pack_sprite_keys<T>(
     items: &[T],
     keys: &mut Vec<u64>,
     key: &impl Fn(&T) -> (DrawOrder, u32, u32),
-) -> (bool, Option<SpriteRange>) {
+) -> Option<SpriteRange> {
     keys.clear();
     keys.reserve(items.len());
     let (_, first_texture, first_tile) = key(&items[0]);
@@ -146,12 +146,10 @@ fn pack_sprite_keys<T>(
     let mut max_tile = 0;
     let mut min_order = u32::MAX;
     let mut max_order = 0;
-    let mut prev_key = 0u64;
-    let mut sorted = true;
     for (index, item) in items.iter().enumerate() {
         let (draw_order, texture, tile) = key(item);
         if draw_order >= 1 << 8 || texture >= 1 << 16 || tile >= 1 << 24 {
-            return (false, None);
+            return None;
         }
         texture_id_differences |= texture ^ first_texture;
         texture_tile_offset_differences |= (texture + first_tile) ^ (tile + first_texture);
@@ -159,31 +157,27 @@ fn pack_sprite_keys<T>(
         max_tile = max_tile.max(tile);
         min_order = min_order.min(draw_order);
         max_order = max_order.max(draw_order);
-        let packed = (u64::from(draw_order) << 56)
-            | (u64::from(texture) << 40)
-            | (u64::from(tile) << 16)
-            | index as u64;
-        sorted &= packed >= prev_key;
-        prev_key = packed;
-        keys.push(packed);
-    }
-    if sorted {
-        return (true, None);
+        keys.push(
+            (u64::from(draw_order) << 56)
+                | (u64::from(texture) << 40)
+                | (u64::from(tile) << 16)
+                | index as u64,
+        );
     }
     let width = u64::from(max_tile - min_tile + 1);
     let size = u64::from(max_order - min_order + 1) * width;
     let tile_order_preserves_texture_order =
         texture_id_differences == 0 || texture_tile_offset_differences == 0;
-    // Allow counting sort down to 256 sprites and up to 16384 buckets (64 KiB, L2-resident).
-    let range = (keys.len() >= 256 && tile_order_preserves_texture_order && size <= 16384).then(
-        || SpriteRange {
-            min_order: u64::from(min_order),
-            min_tile: u64::from(min_tile),
-            width,
-            size: size as usize,
-        },
-    );
-    (false, range)
+    let max_buckets = (keys.len() as u64 * 8).min(16384);
+    if keys.len() < 256 || !tile_order_preserves_texture_order || size > max_buckets {
+        return None;
+    }
+    Some(SpriteRange {
+        min_order: u64::from(min_order),
+        min_tile: u64::from(min_tile),
+        width,
+        size: size as usize,
+    })
 }
 
 fn sprite_order(keys: &[u64], range: SpriteRange, counts: &mut Vec<u32>, order: &mut Vec<u32>) {
@@ -235,9 +229,9 @@ fn sort_sprites<T: Clone>(
         order,
     } = permutation;
     if items.len() <= usize::from(u16::MAX) + 1 {
-        let (sorted, range) = pack_sprite_keys(items, keys, &key);
+        let range = pack_sprite_keys(items, keys, &key);
         if keys.len() == items.len() {
-            if !sorted {
+            if !keys.is_sorted() {
                 if let Some(range) = range {
                     sprite_order(keys, range, counts, order);
                     gather(items, order.iter().copied(), gathered);
@@ -638,9 +632,19 @@ mod tests {
         }
         let mut keys: Vec<u64> = (0..1024).collect();
         keys[0] = 1 << 40;
-        assert!(super::pack_sprite_keys(&keys, &mut Vec::new(), &key).1.is_none());
-        keys[0] = 16384 << 16;
-        assert!(super::pack_sprite_keys(&keys, &mut Vec::new(), &key).1.is_none());
+        assert!(super::pack_sprite_keys(&keys, &mut Vec::new(), &key).is_none());
+        keys[0] = 8192 << 16;
+        assert!(super::pack_sprite_keys(&keys, &mut Vec::new(), &key).is_none());
+        let mut small: Vec<u64> = (0..256).collect();
+        small[0] = 100 << 16;
+        assert!(super::pack_sprite_keys(&small, &mut Vec::new(), &key).is_some());
+        small[0] = 2048 << 16;
+        assert!(super::pack_sprite_keys(&small, &mut Vec::new(), &key).is_none());
+        let mut large: Vec<u64> = (0..4096).collect();
+        large[0] = 16000 << 16;
+        assert!(super::pack_sprite_keys(&large, &mut Vec::new(), &key).is_some());
+        large[0] = 16384 << 16;
+        assert!(super::pack_sprite_keys(&large, &mut Vec::new(), &key).is_none());
     }
 
     #[test]
