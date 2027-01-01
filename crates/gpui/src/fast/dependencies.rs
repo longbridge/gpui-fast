@@ -657,6 +657,58 @@ impl App {
     /// view notified since the last frame, which upstream builds again with
     /// everything under it, and which often changes a model it renders and
     /// notifies only itself.
+    /// Whether anything in `dependencies` may have changed, ignoring
+    /// `ignored_entity`, `ignored_state`, and writes inside `extra_own_writes`,
+    /// without cloning or allocating filtered [`RenderDependencies`].
+    pub(crate) fn dependencies_changed_filtered(
+        &self,
+        dependencies: &RenderDependencies,
+        inside_notified: bool,
+        ignored_entity: Option<EntityId>,
+        ignored_state: Option<usize>,
+        extra_own_writes: Option<(u64, u64)>,
+    ) -> bool {
+        let log = &self.entities.access_log;
+        if dependencies.updates != log.update_generation
+            && dependencies.entities.iter().any(|entity| {
+                Some(*entity) != ignored_entity
+                    && (log
+                        .changed_at
+                        .get(entity)
+                        .is_some_and(|at| *at > dependencies.updates)
+                        || (inside_notified
+                            && log
+                                .updated_at
+                                .get(entity)
+                                .is_some_and(|at| *at > dependencies.updates)))
+            })
+        {
+            return true;
+        }
+        if log.write_generation.get() != dependencies.writes.to
+            && dependencies.entities.iter().any(|entity| {
+                Some(*entity) != ignored_entity
+                    && log.written_at.get(entity).is_some_and(|&written_at| {
+                        dependencies.writes.is_foreign(written_at)
+                            && !extra_own_writes.is_some_and(|(since, now)| {
+                                now > since && written_at > since && written_at <= now
+                            })
+                    })
+            })
+        {
+            return true;
+        }
+        dependencies.globals.iter().any(|global| {
+            self.dependencies
+                .global_changed_at
+                .get(global)
+                .is_some_and(|changed_at| *changed_at > dependencies.generation)
+        }) || dependencies
+            .states
+            .iter()
+            .any(|read| Some(read.version.id()) != ignored_state && read.version.get() != read.at)
+    }
+
     pub(crate) fn dependencies_changed(
         &self,
         dependencies: &RenderDependencies,
@@ -1034,17 +1086,39 @@ impl Writes {
     /// These writes, and those made from `since` to `now` taken for the
     /// subtree's own.
     fn with_own(&self, since: u64, now: u64) -> Self {
-        let own = if now > since {
-            let mut ranges = self.own.as_deref().cloned().unwrap_or_default();
-            ranges.push((since, now));
-            Some(Rc::new(ranges))
-        } else {
-            self.own.clone()
-        };
-        Writes {
-            from: self.from,
-            to: self.to,
-            own,
+        let mut writes = self.clone();
+        writes.add_own(since, now);
+        writes
+    }
+
+    /// Takes the writes made from `since` to `now` for the subtree's own,
+    /// reusing the range buffer in place when uniquely owned and merging
+    /// overlapping or adjacent stretches.
+    fn add_own(&mut self, since: u64, now: u64) {
+        if now <= since {
+            return;
+        }
+        match &mut self.own {
+            Some(existing) => {
+                if existing.iter().any(|&(a, b)| since >= a && now <= b) {
+                    return;
+                }
+                let ranges = Rc::make_mut(existing);
+                if let Some((a, b)) = ranges.last_mut()
+                    && since <= *b
+                    && *a <= now
+                {
+                    *a = (*a).min(since);
+                    *b = (*b).max(now);
+                } else {
+                    ranges.push((since, now));
+                }
+            }
+            None => {
+                let mut ranges = SmallVec::new();
+                ranges.push((since, now));
+                self.own = Some(Rc::new(ranges));
+            }
         }
     }
 
@@ -1067,9 +1141,20 @@ impl Writes {
             (None, None) => None,
             (Some(a), None) => Some(a.clone()),
             (None, Some(b)) => Some(b.clone()),
+            (Some(a), Some(b)) if Rc::ptr_eq(a, b) => Some(a.clone()),
             (Some(a), Some(b)) => {
                 let mut ranges = (**a).clone();
-                ranges.extend_from_slice(b);
+                for &(since, now) in b.iter() {
+                    if let Some((x, y)) = ranges.last_mut()
+                        && since <= *y
+                        && *x <= now
+                    {
+                        *x = (*x).min(since);
+                        *y = (*y).max(now);
+                    } else {
+                        ranges.push((since, now));
+                    }
+                }
                 Some(Rc::new(ranges))
             }
         };
@@ -1236,12 +1321,13 @@ fn outside<'a, T: Clone>(
 }
 
 /// Shared dependency slices stored behind a single `Rc` so cloning
-/// [`RenderDependencies`] bumps 1 refcount (1 cache line) instead of 3.
+/// [`RenderDependencies`] bumps 1 refcount (1 cache line) instead of 4.
 #[derive(Default)]
 pub(crate) struct DepSlices {
     pub(crate) entities: Rc<[EntityId]>,
     pub(crate) globals: Rc<[TypeId]>,
     pub(crate) states: Rc<[StateRead]>,
+    pub(crate) offset_reads: crate::fast::layers::invalidate::OffsetReads,
 }
 
 thread_local! {
@@ -1254,9 +1340,6 @@ thread_local! {
 #[derive(Clone)]
 pub(crate) struct RenderDependencies {
     slices: Rc<DepSlices>,
-    /// Kept beside `slices` so `with_offset_reads` replaces it without
-    /// allocating a new `DepSlices`, while keeping this struct at 64 bytes.
-    pub(crate) offset_reads: crate::fast::layers::invalidate::OffsetReads,
     pub(crate) generation: u64,
     /// The entity update generation the recording began at. See
     /// [`note_update`].
@@ -1269,7 +1352,6 @@ impl Default for RenderDependencies {
     fn default() -> Self {
         Self {
             slices: EMPTY_DEP_SLICES.with(Rc::clone),
-            offset_reads: Default::default(),
             generation: 0,
             updates: 0,
             writes: Writes::default(),
@@ -1513,18 +1595,22 @@ impl RenderDependencies {
         updates: u64,
         writes: Writes,
     ) -> Self {
-        let slices = if entities.is_empty() && globals.is_empty() && states.is_empty() {
+        let slices = if entities.is_empty()
+            && globals.is_empty()
+            && states.is_empty()
+            && offset_reads.is_empty()
+        {
             EMPTY_DEP_SLICES.with(Rc::clone)
         } else {
             Rc::new(DepSlices {
                 entities,
                 globals,
                 states,
+                offset_reads,
             })
         };
         Self {
             slices,
-            offset_reads,
             generation,
             updates,
             writes,
@@ -1541,6 +1627,9 @@ impl RenderDependencies {
 
     /// The same dependencies, but for the entities, which are `entities`.
     pub(crate) fn with_entities(&self, entities: Rc<[EntityId]>) -> Self {
+        if Rc::ptr_eq(&entities, &self.entities) {
+            return self.clone();
+        }
         Self::new(
             entities,
             self.globals.clone(),
@@ -1554,6 +1643,9 @@ impl RenderDependencies {
 
     /// The same dependencies, but for the states, which are `states`.
     pub(crate) fn with_states(&self, states: Rc<[StateRead]>) -> Self {
+        if Rc::ptr_eq(&states, &self.states) {
+            return self.clone();
+        }
         Self::new(
             self.entities.clone(),
             self.globals.clone(),
@@ -1565,27 +1657,30 @@ impl RenderDependencies {
         )
     }
 
-    /// The same dependencies, but for the offset reads, which are `offset_reads`.
-    pub(crate) fn with_offset_reads(
-        &self,
-        offset_reads: crate::fast::layers::invalidate::OffsetReads,
-    ) -> Self {
-        Self {
-            slices: self.slices.clone(),
-            offset_reads,
-            generation: self.generation,
-            updates: self.updates,
-            writes: self.writes.clone(),
-        }
-    }
-
     /// The entities `entities` as of when these dependencies were recorded,
     /// and nothing else.
     pub(crate) fn entities_only(&self, entities: Rc<[EntityId]>) -> Self {
+        if entities.is_empty() {
+            return Self {
+                slices: EMPTY_DEP_SLICES.with(Rc::clone),
+                generation: self.generation,
+                updates: self.updates,
+                writes: self.writes.clone(),
+            };
+        }
+        if self.globals.is_empty()
+            && self.states.is_empty()
+            && self.offset_reads.is_empty()
+            && Rc::ptr_eq(&entities, &self.entities)
+        {
+            return self.clone();
+        }
+        let (globals, states) =
+            EMPTY_DEP_SLICES.with(|empty| (empty.globals.clone(), empty.states.clone()));
         Self::new(
             entities,
-            Rc::from([]),
-            Rc::from([]),
+            globals,
+            states,
             Default::default(),
             self.generation,
             self.updates,
@@ -1598,21 +1693,31 @@ impl RenderDependencies {
     /// are part of building it, as its writes the last time were.
     pub(crate) fn with_own_writes(&self, since: u64, now: u64) -> Self {
         Self {
+            slices: self.slices.clone(),
+            generation: self.generation,
+            updates: self.updates,
             writes: self.writes.with_own(since, now),
-            ..self.clone()
         }
+    }
+
+    /// Takes the writes made from `since` to `now` for the subtree's own in
+    /// place, reusing uniquely-owned storage.
+    pub(crate) fn add_own_writes(&mut self, since: u64, now: u64) {
+        self.writes.add_own(since, now);
     }
 
     /// The same dependencies, known to be up to date with every write up to
     /// `writes`: a reused subtree's, checked when it was reused.
     pub(crate) fn written_up_to(&self, writes: u64) -> Self {
         Self {
+            slices: self.slices.clone(),
+            generation: self.generation,
+            updates: self.updates,
             writes: Writes {
                 from: writes,
                 to: writes,
                 own: None,
             },
-            ..self.clone()
         }
     }
 
@@ -1647,13 +1752,24 @@ impl RenderDependencies {
         if other.entities.is_empty() && other.globals.is_empty() && other.states.is_empty() {
             // Nothing read to add, but what was written while `other` was
             // recorded is still part of it.
-            return Self {
-                slices: self.slices.clone(),
-                offset_reads: self.offset_reads.union(&other.offset_reads),
-                generation: self.generation,
-                updates: self.updates,
-                writes: self.writes.union(&other.writes),
-            };
+            let offset_reads = self.offset_reads.union(&other.offset_reads);
+            if offset_reads.shares_with(&self.offset_reads) {
+                return Self {
+                    slices: self.slices.clone(),
+                    generation: self.generation,
+                    updates: self.updates,
+                    writes: self.writes.union(&other.writes),
+                };
+            }
+            return Self::new(
+                self.entities.clone(),
+                self.globals.clone(),
+                self.states.clone(),
+                offset_reads,
+                self.generation,
+                self.updates,
+                self.writes.union(&other.writes),
+            );
         }
         let states = if other.states.is_empty() {
             self.states.clone()
@@ -1669,14 +1785,44 @@ impl RenderDependencies {
     }
 
     pub(super) fn union_with_states(&self, other: &Self, states: Rc<[StateRead]>) -> Self {
+        let entities = merge_sorted(&self.entities, &other.entities);
+        let globals = merge_sorted(&self.globals, &other.globals);
+        let offset_reads = self.offset_reads.union(&other.offset_reads);
+        let generation = self.generation.min(other.generation);
+        let updates = self.updates.min(other.updates);
+        let writes = self.writes.union(&other.writes);
+        if Rc::ptr_eq(&entities, &self.entities)
+            && Rc::ptr_eq(&globals, &self.globals)
+            && Rc::ptr_eq(&states, &self.states)
+            && offset_reads.shares_with(&self.offset_reads)
+        {
+            return Self {
+                slices: self.slices.clone(),
+                generation,
+                updates,
+                writes,
+            };
+        }
+        if Rc::ptr_eq(&entities, &other.entities)
+            && Rc::ptr_eq(&globals, &other.globals)
+            && Rc::ptr_eq(&states, &other.states)
+            && offset_reads.shares_with(&other.offset_reads)
+        {
+            return Self {
+                slices: other.slices.clone(),
+                generation,
+                updates,
+                writes,
+            };
+        }
         Self::new(
-            merge_sorted(&self.entities, &other.entities),
-            merge_sorted(&self.globals, &other.globals),
+            entities,
+            globals,
             states,
-            self.offset_reads.union(&other.offset_reads),
-            self.generation.min(other.generation),
-            self.updates.min(other.updates),
-            self.writes.union(&other.writes),
+            offset_reads,
+            generation,
+            updates,
+            writes,
         )
     }
 }

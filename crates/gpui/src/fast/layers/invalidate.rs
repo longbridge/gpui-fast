@@ -698,6 +698,18 @@ pub(crate) fn replay_offset_reads(reads: &OffsetReads) -> Range<usize> {
 pub(crate) struct OffsetReads(Option<Rc<[OffsetRead]>>);
 
 impl OffsetReads {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(crate) fn shares_with(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     fn of(reads: &[OffsetRead]) -> Self {
         if reads.is_empty() {
             return OffsetReads(None);
@@ -749,12 +761,14 @@ pub(crate) fn read_an_offset(dependencies: &RenderDependencies) -> bool {
 
 /// Whether `dependencies` include a read of the offset that lives at
 /// `source`.
+#[cfg(test)]
 pub(crate) fn render_read_offset(dependencies: &RenderDependencies, source: &ScrollSource) -> bool {
+    offset_reads_read_source(&dependencies.offset_reads, source)
+}
+
+fn offset_reads_read_source(reads: &OffsetReads, source: &ScrollSource) -> bool {
     match source {
-        ScrollSource::Handle(id) => dependencies
-            .offset_reads
-            .iter()
-            .any(|read| read.version.id() == *id),
+        ScrollSource::Handle(id) => reads.iter().any(|read| read.version.id() == *id),
         ScrollSource::Container(_) => false,
     }
 }
@@ -769,12 +783,16 @@ pub(crate) fn render_read_offset(dependencies: &RenderDependencies, source: &Scr
 /// is not known this frame — the list's layer is not being decided on — it
 /// is taken for a read of the offset.
 pub(crate) fn offset_read_changed(window: &Window, dependencies: &RenderDependencies) -> bool {
+    offset_reads_changed(window, &dependencies.offset_reads)
+}
+
+fn offset_reads_changed(window: &Window, reads: &OffsetReads) -> bool {
     if !COMPILED {
         return false;
     }
     let scrolls = &window.fast_layers.scrolls;
     let scrolled = &scrolls.scrolled_sources;
-    dependencies.offset_reads.iter().any(|read| {
+    reads.iter().any(|read| {
         if let Read::AtEnd(at_end) = read.read
             && let Some(&(now, _)) = scrolls.list_ends.get(&read.version.id())
         {
@@ -783,32 +801,6 @@ pub(crate) fn offset_read_changed(window: &Window, dependencies: &RenderDependen
         read.version.get() != read.read_at
             || (!scrolled.is_empty() && scrolled.contains(&ScrollSource::of_state(&read.version)))
     })
-}
-
-/// `dependencies` without the version of the scroll state at `source`, if
-/// they hold it: a scroll of the container is what a layer is composited
-/// for, not a change.
-fn without_scroll_state(
-    dependencies: &RenderDependencies,
-    source: Option<&ScrollSource>,
-) -> Option<RenderDependencies> {
-    let Some(ScrollSource::Handle(id)) = source else {
-        return None;
-    };
-    if !dependencies
-        .states
-        .iter()
-        .any(|read| read.version.id() == *id)
-    {
-        return None;
-    }
-    let states: Vec<_> = dependencies
-        .states
-        .iter()
-        .filter(|read| read.version.id() != *id)
-        .cloned()
-        .collect();
-    Some(dependencies.with_states(states.into()))
 }
 
 /// The view whose element is being prepainted: the one holding the scroll
@@ -827,37 +819,62 @@ pub(crate) fn changed(
     dependencies: &RenderDependencies,
     source: Option<&ScrollSource>,
 ) -> bool {
-    changed_but_for(window, cx, dependencies, source, |_| true)
+    changed_but_for(
+        window,
+        cx,
+        dependencies,
+        source,
+        None,
+        None,
+        &dependencies.offset_reads,
+        |_| true,
+    )
 }
 
 /// Whether `dependencies`, read by a row of a list, changed since they were
-/// recorded, as [`changed`] tells it, but for the entities notified since
-/// the last frame that changed before they were read: a list handing a
-/// row's view what it draws notifies the view's model as it renders the
-/// row, while the frame draws, and the view reads it after.
+/// recorded, as [`changed`] tells it, but for `extra_own_writes` and the
+/// entities notified since the last frame that changed before they were read:
+/// a list handing a row's view what it draws notifies the view's model as it
+/// renders the row, while the frame draws, and the view reads it after.
 pub(crate) fn row_changed(
     window: &Window,
     cx: &App,
     dependencies: &RenderDependencies,
     source: Option<&ScrollSource>,
+    extra_own_writes: Option<(u64, u64)>,
 ) -> bool {
     let log = &cx.entities.access_log;
     let read_at = dependencies.updates;
-    changed_but_for(window, cx, dependencies, source, |entity| {
-        !log.changed_by(entity, read_at)
-    })
+    changed_but_for(
+        window,
+        cx,
+        dependencies,
+        source,
+        None,
+        extra_own_writes,
+        &dependencies.offset_reads,
+        |entity| !log.changed_by(entity, read_at),
+    )
 }
 
-/// [`changed`], counting a notified entity only when `counts` does.
+/// [`changed`], filtering `ignored_entity`, `source`'s scroll state,
+/// `extra_own_writes`, and `offset_reads` in place without allocating a copy
+/// of `dependencies`, and counting a notified entity only when `counts` does.
+#[allow(clippy::too_many_arguments)]
 fn changed_but_for(
     window: &Window,
     cx: &App,
     dependencies: &RenderDependencies,
     source: Option<&ScrollSource>,
+    ignored_entity: Option<EntityId>,
+    extra_own_writes: Option<(u64, u64)>,
+    offset_reads: &OffsetReads,
     counts: impl Fn(EntityId) -> bool,
 ) -> bool {
-    let trimmed = without_scroll_state(dependencies, source);
-    let dependencies = trimmed.as_ref().unwrap_or(dependencies);
+    let ignored_state = match source {
+        Some(ScrollSource::Handle(id)) => Some(*id),
+        _ => None,
+    };
     let notified = &window.retained_state.notified_entities;
     let owner = owner(window).and_then(crate::fast::splice::view_entity);
     let scrolled = &window.fast_layers.scrolls.scrolled_sources;
@@ -871,16 +888,26 @@ fn changed_but_for(
             .map(|(version, _)| version.id()),
         _ => None,
     };
-    cx.dependencies_changed(dependencies, window.inside_notified_view())
-        || offset_read_changed(window, dependencies)
+    cx.dependencies_changed_filtered(
+        dependencies,
+        window.inside_notified_view(),
+        ignored_entity,
+        ignored_state,
+        extra_own_writes,
+    ) || offset_reads_changed(window, offset_reads)
         || (!scrolled.is_empty()
             && dependencies.states.iter().any(|read| {
-                Some(read.version.id()) != own_state
+                let id = read.version.id();
+                Some(id) != ignored_state
+                    && Some(id) != own_state
                     && scrolled.contains(&ScrollSource::of_state(&read.version))
             }))
         || (!notified.is_empty()
             && dependencies.entities.iter().any(|entity| {
-                Some(*entity) != owner && notified.contains(entity) && counts(*entity)
+                Some(*entity) != ignored_entity
+                    && Some(*entity) != owner
+                    && notified.contains(entity)
+                    && counts(*entity)
             }))
 }
 
@@ -1267,38 +1294,37 @@ fn owner_change(
         .unwrap_or(&owner.own_dependencies);
     // What the view read of itself (a list renders its rows as the view
     // holding it) is judged by how often it was notified, above.
-    let own = without_entity(read, owner_view(window));
-    let own = own.as_ref().unwrap_or(read);
+    let owner_entity = owner_view(window);
     // What the view writes as it renders again is part of building it.
-    let rendering;
-    let own = match owner_view(window)
+    let extra_own_writes = owner_entity
         .and_then(|view| window.retained_state.rendering_since.get(&view))
-    {
-        Some(since) => {
-            rendering = own.with_own_writes(*since, cx.entities.write_generation());
-            &rendering
-        }
-        None => own,
-    };
+        .map(|&since| (since, cx.entities.write_generation()));
     // Of the offsets the view read, only those its render read can shape the
     // content (spec §6.2). What its elements read while prepainted or
     // painted lies outside the content, which a composited frame neither
     // prepaints nor paints, as a scrollbar beside it does; what the content
     // itself reads is its record's.
-    let render_only;
-    let own = match &owner.render_offset_reads {
-        Some(reads) if owner.render_dependencies.is_none() => {
-            render_only = own.with_offset_reads(reads.clone());
-            &render_only
-        }
-        _ => own,
+    let offset_reads = match &owner.render_offset_reads {
+        Some(reads) if owner.render_dependencies.is_none() => reads,
+        _ => &read.offset_reads,
     };
     if content_view_dirty
-        || source.is_some_and(|source| render_read_offset(own, source))
-        || offset_read_changed(window, own)
+        || source.is_some_and(|source| offset_reads_read_source(offset_reads, source))
+        || offset_reads_changed(window, offset_reads)
     {
         OwnerChange::Changed
-    } else if notified || changed(window, cx, own, source) {
+    } else if notified
+        || changed_but_for(
+            window,
+            cx,
+            read,
+            source,
+            owner_entity,
+            extra_own_writes,
+            offset_reads,
+            |_| true,
+        )
+    {
         OwnerChange::Rerendered
     } else {
         OwnerChange::Scrolled
