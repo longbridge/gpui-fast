@@ -3193,11 +3193,11 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
     } else {
         0
     };
-    let animations = window
-        .fast_layers
-        .painting
-        .take()
-        .map_or_else(Vec::new, |painting| painting.scene.animations);
+    let animations = match &mut window.fast_layers.painting {
+        Some(painting) => mem::take(&mut painting.scene.animations),
+        None => Vec::new(),
+    };
+    window.fast_layers.painting = None;
     if frame.slots.is_empty() {
         match frame.mode {
             Mode::Extend => {
@@ -3318,14 +3318,18 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
                 PaintOperation::FastRoundedClip(clip) => *clip = clip.translated(to_content),
             }
         }
-        let reach = if !row_animations.is_empty()
-            || row_operations
-                .iter()
-                .any(|op| matches!(op, PaintOperation::Primitive(Primitive::Path(_))))
+        let reach = if row_operations
+            .iter()
+            .any(|op| matches!(op, PaintOperation::Primitive(Primitive::Path(_))))
         {
             None
         } else {
-            Some(part_bounds(&row_operations).unwrap_or_default())
+            let still = part_bounds(&row_operations).unwrap_or_default();
+            Some(crate::fast::timed_sprites::row_reach(
+                still,
+                &row_operations,
+                &row_animations,
+            ))
         };
         let (prepaint, hitboxes, layout_keys, layout_states, read, prepaint_writes) =
             match row_prepaints.iter_mut().rev().find(|p| p.row == span.row) {
@@ -3406,9 +3410,9 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
                         operations: Rc::new(row_operations),
                     }
                 } else {
-                    LayerPart::Scene {
+                    LayerPart::MovingRow {
                         bounds: reach,
-                        scene: Rc::new(crate::fast::timed_sprites::row_scene(
+                        row: Rc::new(crate::fast::timed_sprites::moving_row(
                             row_operations,
                             row_animations,
                         )),

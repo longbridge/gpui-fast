@@ -158,6 +158,11 @@ pub(crate) enum LayerPart {
         bounds: Option<Bounds<ScaledPixels>>,
         operations: Rc<Vec<PaintOperation>>,
     },
+    /// A row with sprites that move, and the animations they name.
+    MovingRow {
+        bounds: Option<Bounds<ScaledPixels>>,
+        row: Rc<(Vec<PaintOperation>, Vec<SpriteAnimation>)>,
+    },
 }
 
 impl LayerPart {
@@ -165,20 +170,23 @@ impl LayerPart {
         match self {
             Self::Scene { scene, .. } => &scene.paint_operations,
             Self::Row { operations, .. } => operations,
+            Self::MovingRow { row, .. } => &row.0,
         }
     }
 
-    /// The animations the sprites of [`Self::operations`] name. A row with
-    /// any is a scene.
+    /// The animations the sprites of [`Self::operations`] name.
     pub(crate) fn animations(&self) -> &[SpriteAnimation] {
         match self {
             Self::Scene { scene, .. } => &scene.animations,
             Self::Row { .. } => &[],
+            Self::MovingRow { row, .. } => &row.1,
         }
     }
 
     fn intersects(&self, viewport: &Bounds<ScaledPixels>) -> bool {
-        let (Self::Row { bounds, .. } | Self::Scene { bounds, .. }) = self;
+        let (Self::Row { bounds, .. }
+        | Self::Scene { bounds, .. }
+        | Self::MovingRow { bounds, .. }) = self;
         bounds.is_none_or(|bounds| bounds.intersects(viewport))
     }
 }
@@ -208,11 +216,22 @@ impl LayerContent {
     ) -> Self {
         if parts.len() == 1 {
             let part = parts.next().unwrap();
-            if let LayerPart::Row { bounds, operations } = part {
+            let row = match part {
+                LayerPart::Row { bounds, operations } => {
+                    let operations = std::mem::take(Rc::make_mut(operations));
+                    Some((*bounds, (operations, Vec::new())))
+                }
+                LayerPart::MovingRow { bounds, row } => {
+                    Some((*bounds, std::mem::take(Rc::make_mut(row))))
+                }
+                LayerPart::Scene { .. } => None,
+            };
+            if let Some((bounds, (operations, animations))) = row {
                 let mut scene = Scene::default();
-                scene.paint_operations = std::mem::take(Rc::make_mut(operations));
+                scene.paint_operations = operations;
+                scene.animations = animations;
                 *part = LayerPart::Scene {
-                    bounds: *bounds,
+                    bounds,
                     scene: Rc::new(scene),
                 };
             }

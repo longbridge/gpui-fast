@@ -25,7 +25,7 @@
 //! pixels the window holds after the primitives they were rasterized from,
 //! and the overlay is drawn over them by the frame's own pipelines.
 
-use std::rc::Rc;
+use std::{mem, rc::Rc};
 
 use crate::{
     Bounds, ScaledPixels, Scene,
@@ -71,12 +71,13 @@ fn rank(primitive: &Primitive) -> u8 {
 
 /// `operations`, as a scene recorded them (each primitive holding the draw
 /// order the scene gave it), split into the operations tiles are rasterized
-/// from and the overlay, in drawing order. `None` when they paint no path and
-/// no sprite that moves by `animations`, and the tiles hold them all.
-pub(crate) fn split(
+/// from and the overlay: which of them are in the overlay, and the overlay in
+/// drawing order. `None` when they paint no path and no sprite that moves by
+/// `animations`, and the tiles hold them all.
+fn split(
     operations: &[PaintOperation],
     animations: &[SpriteAnimation],
-) -> Option<(Vec<PaintOperation>, Vec<Primitive>)> {
+) -> Option<(Vec<bool>, Vec<Primitive>)> {
     let painted_path = || {
         operations
             .iter()
@@ -124,13 +125,7 @@ pub(crate) fn split(
             overlay.push(primitive.clone());
         }
     }
-    let tiles = operations
-        .iter()
-        .zip(&in_overlay)
-        .filter(|(_, in_overlay)| !**in_overlay)
-        .map(|(operation, _)| operation.clone())
-        .collect();
-    Some((tiles, overlay))
+    Some((in_overlay, overlay))
 }
 
 impl Clone for PaintOperation {
@@ -147,12 +142,19 @@ impl Clone for PaintOperation {
 /// `content`, a layer's finished content scene, split into the finished
 /// scene its tiles are rasterized from, its overlay (see [`split`]) and the
 /// animations the overlay's sprites name.
-pub(crate) fn lift(content: Scene) -> (Scene, Rc<[Primitive]>, Vec<SpriteAnimation>) {
-    let Some((tiles, overlay)) = split(&content.paint_operations, &content.animations) else {
+pub(crate) fn lift(mut content: Scene) -> (Scene, Rc<[Primitive]>, Vec<SpriteAnimation>) {
+    let Some((in_overlay, overlay)) = split(&content.paint_operations, &content.animations) else {
         return (content, Rc::from([]), Vec::new());
     };
+    let operations = mem::take(&mut content.paint_operations);
+    let animations = mem::take(&mut content.animations);
+    // Nothing else of it is needed: freed before as much is made for the rest.
+    drop(content);
     let mut rest = Scene::default();
-    for operation in tiles {
+    for (operation, in_overlay) in operations.into_iter().zip(in_overlay) {
+        if in_overlay {
+            continue;
+        }
         match operation {
             PaintOperation::Primitive(primitive) => rest.insert_primitive(primitive),
             PaintOperation::StartLayer(bounds) => rest.push_layer(bounds),
@@ -163,5 +165,5 @@ pub(crate) fn lift(content: Scene) -> (Scene, Rc<[Primitive]>, Vec<SpriteAnimati
         }
     }
     rest.finish();
-    (rest, overlay.into(), content.animations)
+    (rest, overlay.into(), animations)
 }

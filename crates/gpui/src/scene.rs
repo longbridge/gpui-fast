@@ -236,7 +236,7 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    pub(crate) fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
+    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;

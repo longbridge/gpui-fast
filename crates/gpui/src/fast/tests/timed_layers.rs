@@ -8,12 +8,12 @@ use crate::{
     AnyView, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
     ListAlignment, ListState, MonochromeSprite, ParentElement as _, Render, Scene, ScrollDelta,
     ScrollEvent, StatefulInteractiveElement as _, StyleRefinement, Styled as _, TestAppContext,
-    VisualTestContext, Window, anchored, blue, deferred, div,
-    fast::beyond_window::test_host::with_host, green, list, point, px, red, size, uniform_list,
-    white,
+    TimedTransformation, Transformation, VisualTestContext, Window, anchored, blue, deferred, div,
+    fast::beyond_window::test_host::with_host, green, list, point, px, red, size, svg,
+    uniform_list, white,
 };
 
-use super::timed_clips::{check, check_centers, spinner, still};
+use super::timed_clips::{SQUARE_SVG, check, check_centers, spinner, still};
 
 #[derive(Clone)]
 enum Content {
@@ -327,4 +327,75 @@ impl Render for Spinning {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         spinner(16., 4)
     }
+}
+
+/// A spinner this far left of where its container starts to show things.
+struct Beside(f32);
+
+impl Render for Beside {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let spinner = div().absolute().left(px(-16. - self.0)).top(px(20.));
+        div()
+            .relative()
+            .size(px(100.))
+            .overflow_hidden()
+            .child(spinner.child(self::spinner(16., 4)))
+    }
+}
+
+/// Its corners stick out 3.3 px further as it turns.
+#[crate::test]
+fn a_spinner_is_drawn_if_only_its_corners_turn_into_view(cx: &mut TestAppContext) {
+    for (gap, drawn) in [(1., 1), (3., 1), (8., 0), (60., 0)] {
+        let (_, cx) = cx.add_window_view(|_, _| Beside(gap));
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            let sprites = &window.rendered_frame.scene.monochrome_sprites;
+            assert_eq!(sprites.len(), drawn, "{gap} px out of view");
+        });
+    }
+}
+
+/// A list with an SVG in its third row that slides from out of view on one
+/// side to out of view on the other.
+struct Sliding;
+
+impl Render for Sliding {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let row = |ix| {
+            let at = |x: f32| Transformation::translate(point(px(x), px(0.)));
+            let slide = TimedTransformation::new(Duration::from_secs(4))
+                .from(at(-60.))
+                .to(at(60.));
+            let slider = svg()
+                .data(SQUARE_SVG)
+                .size(px(18.))
+                .text_color(red())
+                .with_timed_transformation(slide);
+            let track = div().w(px(40.)).h(px(20.)).overflow_hidden();
+            line().children((ix == 2).then(|| track.child(slider)))
+        };
+        let rows = uniform_list("rows", 40, move |range, _, _| {
+            range.map(row).collect::<Vec<_>>()
+        });
+        div().size_full().bg(white()).child(rows.size(px(100.)))
+    }
+}
+
+#[crate::test]
+fn a_list_keeps_a_sprite_that_slides_into_view(cx: &mut TestAppContext) {
+    if !crate::fast::layers::COMPILED {
+        return;
+    }
+    let (_, cx) = cx.add_window_view(|_, _| Sliding);
+    cx.run_until_parked();
+    for _ in 0..6 {
+        cx.update(|window, _| {
+            let scene = &window.rendered_frame.scene;
+            assert_eq!(scene.monochrome_sprites.len(), 1);
+            assert_eq!(scene.animations.len(), 1);
+        });
+        scroll(cx, 2.);
+    }
+    assert!(has_layer(cx));
 }

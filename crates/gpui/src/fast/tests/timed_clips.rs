@@ -10,7 +10,7 @@ use crate::{
     VisualTestContext, Window, div, point, px, red, svg, uniform_list, white,
 };
 
-const SQUARE_SVG: &[u8] =
+pub(super) const SQUARE_SVG: &[u8] =
     br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="8" height="16"/></svg>"#;
 
 /// An SVG `size` wide that turns once in `seconds`.

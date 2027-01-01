@@ -480,6 +480,9 @@ impl TimedTransformation {
     }
 
     /// The transformation `elapsed` time after the animation clock started.
+    // fast::timed_sprites calls it too, which must not take it out of line in
+    // the loop that moves every sprite before each present.
+    #[inline(always)]
     pub(crate) fn at(&self, elapsed: Duration) -> Transformation {
         let period_nanos = self.period.as_nanos();
         if period_nanos == 0 {

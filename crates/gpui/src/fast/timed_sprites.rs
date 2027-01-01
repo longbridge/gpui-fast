@@ -12,12 +12,9 @@ use std::{ops::Range, time::Duration};
 
 use crate::{
     Bounds, MonochromeSprite, Point, ScaledPixels, Scene,
-    fast::{
-        layers::{paint::Viewports, scene as layer_scene},
-        scene::ScenePurpose,
-    },
+    fast::layers::{paint::Viewports, scene as layer_scene},
     point, px,
-    scene::{PaintOperation, Primitive, SpriteAnimation, SpriteAnimationId},
+    scene::{PaintOperation, Primitive, PrimitiveKind, SpriteAnimation, SpriteAnimationId},
 };
 
 /// The time on the animation clock a scene's animated sprites were last moved
@@ -41,6 +38,24 @@ fn animation_of<'a>(
         Primitive::MonochromeSprite(sprite) => animations.get(sprite.animation.0 as usize),
         _ => None,
     }
+}
+
+/// The first sprite in `operations`, painted in a scene with `animations`,
+/// that moves, with the operations before and after it.
+pub(crate) fn next_moving<'a>(
+    operations: &'a [PaintOperation],
+    animations: &[SpriteAnimation],
+) -> Option<(&'a [PaintOperation], &'a Primitive, &'a [PaintOperation])> {
+    if animations.is_empty() {
+        return None;
+    }
+    operations.iter().enumerate().find_map(|(ix, operation)| {
+        let PaintOperation::Primitive(primitive) = operation else {
+            return None;
+        };
+        animation_of(primitive, animations)?;
+        Some((&operations[..ix], primitive, &operations[ix + 1..]))
+    })
 }
 
 /// `animation` for its sprite moved by `delta`.
@@ -110,22 +125,42 @@ pub(crate) fn of_row(
         .collect()
 }
 
-/// A recording of a row's `operations` whose sprites move by `animations`,
-/// from [`of_row`].
-pub(crate) fn row_scene(
+/// Every pixel `operations`, a row's whose sprites move by `animations`, from
+/// [`of_row`], can draw over, when `still` is what they draw over as painted.
+#[inline]
+pub(crate) fn row_reach(
+    still: Bounds<ScaledPixels>,
+    operations: &[PaintOperation],
+    animations: &[(usize, SpriteAnimation)],
+) -> Bounds<ScaledPixels> {
+    animations.iter().fold(still, |row, (ix, animation)| {
+        let PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) = &operations[*ix]
+        else {
+            return row;
+        };
+        let reach = sprite_reach(sprite, animation);
+        match (row.is_empty(), reach.is_empty()) {
+            (_, true) => row,
+            (true, false) => reach,
+            (false, false) => row.union(&reach),
+        }
+    })
+}
+
+/// A row's `operations` whose sprites move by `animations`, from [`of_row`],
+/// with the animations they now name.
+pub(crate) fn moving_row(
     mut operations: Vec<PaintOperation>,
     animations: Vec<(usize, SpriteAnimation)>,
-) -> Scene {
-    let mut scene = Scene::default();
-    for (ix, animation) in animations {
-        if let PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) = &mut operations[ix]
+) -> (Vec<PaintOperation>, Vec<SpriteAnimation>) {
+    for (place, (ix, _)) in animations.iter().enumerate() {
+        if let PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) = &mut operations[*ix]
         {
-            sprite.animation = SpriteAnimationId(scene.animations.len() as u32);
-            scene.animations.push(animation);
+            sprite.animation = SpriteAnimationId(place as u32);
         }
     }
-    scene.paint_operations = operations;
-    scene
+    let animations = animations.iter().map(|(_, animation)| *animation);
+    (operations, animations.collect())
 }
 
 /// Every pixel `primitive`, painted in a scene with `animations`, can draw
@@ -134,57 +169,76 @@ pub(crate) fn reach(
     primitive: &Primitive,
     animations: &[SpriteAnimation],
 ) -> Option<Bounds<ScaledPixels>> {
-    animation_of(primitive, animations).map(|animation| sprite_reach(primitive, animation))
+    match primitive {
+        Primitive::MonochromeSprite(sprite) => animations
+            .get(sprite.animation.0 as usize)
+            .map(|animation| sprite_reach(sprite, animation)),
+        _ => None,
+    }
 }
 
-fn sprite_reach(primitive: &Primitive, animation: &SpriteAnimation) -> Bounds<ScaledPixels> {
+/// In plain numbers, as every moving sprite painted is measured.
+#[inline]
+fn sprite_reach(sprite: &MonochromeSprite, animation: &SpriteAnimation) -> Bounds<ScaledPixels> {
     let scale_factor = animation.scale_factor;
-    let center = animation.center.scale(scale_factor);
-    let bounds = primitive.bounds();
+    let center = animation.center.map(|center| center.0 * scale_factor);
+    let (from, to) = (&animation.transformation.from, &animation.transformation.to);
     // However far it is turned, no corner gets further from the center it
     // turns about than this. A pixel more for its smoothed edge.
-    let far = |min: ScaledPixels, max: ScaledPixels, center: ScaledPixels| {
-        (min.0 - center.0).abs().max((max.0 - center.0).abs())
+    let far = |min: f32, length: f32, center: f32| {
+        let min = min - center;
+        min.abs().max((min + length).abs())
     };
-    let end = bounds.bottom_right();
-    let radius = far(bounds.origin.x, end.x, center.x).hypot(far(bounds.origin.y, end.y, center.y));
-    let transformation = &animation.transformation;
-    let around = [transformation.from, transformation.to].map(|pose| {
-        let center = center + pose.translate.scale(scale_factor);
-        (center, pose.scale.width.abs().max(pose.scale.height.abs()))
-    });
-    let scale = around[0].1.max(around[1].1);
-    let radius = ScaledPixels(radius * scale + 1.);
-    let [from, to] = around.map(|(center, _)| {
-        Bounds::from_corners(
-            center - point(radius, radius),
-            center + point(radius, radius),
-        )
-    });
-    from.union(&to).intersect(&primitive.content_mask().bounds)
+    let Bounds { origin, size } = sprite.bounds;
+    let (x, y) = (
+        far(origin.x.0, size.width.0, center.x),
+        far(origin.y.0, size.height.0, center.y),
+    );
+    let widths = from.scale.width.abs().max(to.scale.width.abs());
+    let heights = from.scale.height.abs().max(to.scale.height.abs());
+    let radius = (x * x + y * y).sqrt() * widths.max(heights) + 1.;
+    // From where the center is furthest one way to where it is furthest the
+    // other, within the mask.
+    let span = |center: f32, from: f32, to: f32, origin: f32, length: f32| {
+        let min = center + from.min(to) * scale_factor - radius;
+        let max = center + from.max(to) * scale_factor + radius;
+        let min = min.max(origin);
+        let length = (max.min(origin + length) - min).max(0.);
+        (ScaledPixels(min), ScaledPixels(length))
+    };
+    let Bounds { origin, size } = sprite.content_mask.bounds;
+    let (from, to) = (from.translate, to.translate);
+    let (left, width) = span(center.x, from.x.0, to.x.0, origin.x.0, size.width.0);
+    let (top, height) = span(center.y, from.y.0, to.y.0, origin.y.0, size.height.0);
+    Bounds {
+        origin: point(left, top),
+        size: crate::size(width, height),
+    }
 }
 
 /// Inserts `sprite`, which moves by `animation`, into `scene`, and returns
-/// whether it was kept rather than clipped away. It takes its place in the
-/// drawing order with all it can reach as it moves, so that it stays under
-/// what is painted over it.
+/// whether it was kept rather than clipped away. All it can reach as it moves
+/// decides that, and its place in the drawing order, so that it is there when
+/// it moves into view and stays under what is painted over it.
 pub(crate) fn try_insert(
     scene: &mut Scene,
-    sprite: MonochromeSprite,
+    mut sprite: MonochromeSprite,
     animation: &SpriteAnimation,
 ) -> bool {
-    let primitive = Primitive::from(sprite);
-    if !scene.fast_top_level() || scene.fast_purpose == ScenePurpose::RowRecording {
-        return scene.try_insert_primitive(primitive);
-    }
-    let bounds = primitive.clipped_bounds();
-    if bounds.is_empty() {
+    let reach = sprite_reach(&sprite, animation);
+    if reach.is_empty() {
         return false;
     }
-    let bounds = bounds.union(&sprite_reach(&primitive, animation));
-    let index = scene.len();
-    let order = crate::fast::beyond_window::bands::order(scene, bounds, index);
-    scene.fast_push_painted(&primitive, order);
+    if !scene.record_in_layer(PrimitiveKind::MonochromeSprite, reach) {
+        let index = scene.len();
+        sprite.order = crate::fast::beyond_window::bands::order(scene, reach, index);
+        scene.monochrome_sprites.push(sprite);
+    }
+    scene
+        .paint_operations
+        .push(PaintOperation::Primitive(Primitive::MonochromeSprite(
+            sprite,
+        )));
     true
 }
 

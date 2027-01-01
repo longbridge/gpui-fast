@@ -33,7 +33,7 @@ use crate::{
         timed_sprites,
     },
     point,
-    scene::{PaintOperation, Primitive, SpriteAnimation},
+    scene::{PaintOperation, Primitive},
     size as size2,
 };
 use gpui_util::collections::FxHashMap;
@@ -828,28 +828,37 @@ pub(crate) fn draw_into_frame(
     over: Option<Bounds<ScaledPixels>>,
     delta: Point<ScaledPixels>,
 ) {
-    match over {
-        _ if content.is_animated() => {
-            for part in content.parts_over(over) {
-                draw_operations(window, part.operations(), part.animations(), delta);
+    let viewports = viewports(window);
+    let scene = &mut window.next_frame.scene;
+    // Each kind of content draws through a loop of its own, which keeps the
+    // one without sprites that move inlined here.
+    if content.is_animated() {
+        for part in content.parts_over(over) {
+            let (mut rest, animations) = (part.operations(), part.animations());
+            // What is drawn between the sprites that move is drawn as content
+            // without any is.
+            while let Some((still, moving, after)) = timed_sprites::next_moving(rest, animations) {
+                draw_operations(scene, still, delta, &viewports);
+                timed_sprites::insert_clipped(scene, moving, animations, delta, &viewports);
+                rest = after;
             }
+            draw_operations(scene, rest, delta, &viewports);
         }
-        Some(bounds) => draw_operations(window, content.operations_over(bounds), &[], delta),
-        None => draw_operations(window, content.operations(), &[], delta),
+    } else if let Some(bounds) = over {
+        draw_operations(scene, content.operations_over(bounds), delta, &viewports);
+    } else {
+        draw_operations(scene, content.operations(), delta, &viewports);
     }
 }
 
-// Inlined for content without animations not to look for them.
-#[inline(always)]
+/// Draws `operations`, none of them a sprite that moves, into `scene`.
 fn draw_operations<'a>(
-    window: &mut Window,
+    scene: &mut Scene,
     operations: impl IntoIterator<Item = &'a PaintOperation>,
-    animations: &[SpriteAnimation],
     delta: Point<ScaledPixels>,
+    viewports: &Viewports,
 ) {
-    let viewports = viewports(window);
     let viewport = viewports.snapped;
-    let scene = &mut window.next_frame.scene;
     // A split quad's pieces are inserted together, as they were painted.
     let mut quads = crate::fast::scene::QuadRun::default();
     let mut operations = operations.into_iter().peekable();
@@ -864,12 +873,9 @@ fn draw_operations<'a>(
         }
         quads.flush(scene);
         match operation {
-            PaintOperation::Primitive(primitive) if !animations.is_empty() => {
-                timed_sprites::insert_clipped(scene, primitive, animations, delta, &viewports)
-            }
             PaintOperation::Primitive(primitive) => {
                 if !scene.insert_text_run(primitive, &mut operations, delta, viewport) {
-                    insert_clipped(scene, primitive, delta, &viewports);
+                    insert_clipped(scene, primitive, delta, viewports);
                 }
             }
             PaintOperation::StartLayer(bounds) => {
