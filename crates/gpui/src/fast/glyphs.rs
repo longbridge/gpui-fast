@@ -3,7 +3,8 @@
 use crate::{
     AtlasTile, Bounds, ContentMask, DecorationRun, DevicePixels, FontId, GlyphId, Hsla, IsZero,
     MonochromeSprite, Pixels, Point, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    ScaledPixels, Size, SubpixelSprite, Window, scene::Primitive, util::round_half_toward_zero,
+    ScaledPixels, Size, SubpixelSprite, TransformationMatrix, Window, scene::Primitive,
+    util::round_half_toward_zero,
 };
 use anyhow::Result;
 use std::borrow::Cow;
@@ -25,12 +26,23 @@ pub(crate) fn quantize_origin(origin: Point<ScaledPixels>) -> (Point<ScaledPixel
     )
 }
 
+#[inline(always)]
+fn fast_floor(v: f32) -> f32 {
+    if v.abs() < 8_388_608.0 {
+        let trunc = (v as i32) as f32;
+        if v < trunc { trunc - 1.0 } else { trunc }
+    } else {
+        v.floor()
+    }
+}
+
 /// The whole pixel at or below `value` plus the nearest of `variants` steps
 /// within it, ties toward the pixel; the last step carries into the next pixel.
 /// On non-negative values `floor` is `trunc` and the steps round like
 /// upstream's `round_half_toward_zero(value * variants)`.
+#[inline]
 fn quantize_axis(value: f32, variants: u8) -> (f32, u8) {
-    let whole = value.floor();
+    let whole = fast_floor(value);
     if variants == 1 {
         return (whole + f32::from(value - whole > 0.5), 0);
     }
@@ -152,25 +164,26 @@ impl Window {
         }
     }
 
-    /// [`Window::paint_glyph`], for a glyph in a run whose rendering and
-    /// snapped content mask the caller has already worked out.
+    /// [`Window::paint_glyph`], for a glyph in a run whose rendering,
+    /// opacity-multiplied color, scale factor, transform, and snapped content
+    /// mask the caller has already worked out.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn paint_glyph_in_run(
+    fn paint_glyph_in_line(
         &mut self,
         origin: Point<Pixels>,
         font_id: FontId,
         glyph_id: GlyphId,
         font_size: Pixels,
-        color: Hsla,
+        tinted_color: Hsla,
         rendering: GlyphRunRendering,
+        scale_factor: f32,
+        transformed: bool,
+        transformation: TransformationMatrix,
         content_mask: ContentMask<ScaledPixels>,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let element_opacity = self.element_opacity();
-        let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
-
         let (integer_origin, subpixel_variant) = quantize_origin(glyph_origin);
         let GlyphRunRendering {
             subpixel_rendering,
@@ -202,7 +215,7 @@ impl Window {
                 // The scene drops a sprite that misses its content mask;
                 // where the sprite's size is known, drop it before looking up
                 // its tile.
-                None if !crate::fast::glyph_transform::is_transformed(self)
+                None if !transformed
                     && sprite_size.is_some_and(|size| {
                         Bounds::new(sprite_origin, size.map(Into::into))
                             .intersect(&content_mask.bounds)
@@ -225,7 +238,6 @@ impl Window {
                     tile
                 }
             };
-            let transformation = crate::fast::glyph_transform::current(self);
             let bounds = Bounds {
                 origin: sprite_origin,
                 size: tile.bounds.size.map(Into::into),
@@ -237,7 +249,7 @@ impl Window {
                     pad: 0,
                     bounds,
                     content_mask,
-                    color: color.opacity(element_opacity),
+                    color: tinted_color,
                     tile,
                     transformation,
                 })
@@ -247,12 +259,12 @@ impl Window {
                     animation: Default::default(),
                     bounds,
                     content_mask,
-                    color: color.opacity(element_opacity),
+                    color: tinted_color,
                     tile,
                     transformation,
                 })
             };
-            if crate::fast::glyph_transform::is_transformed(self) {
+            if transformed {
                 self.next_frame.scene.insert_primitive(sprite);
             } else {
                 self.next_frame
@@ -265,15 +277,17 @@ impl Window {
 }
 
 /// Paints the glyphs of a line, working out what they share once rather than
-/// once a glyph: the content mask, which nothing painted along a line
-/// changes, snapped for its sprites and pushed out by each run's glyph reach
-/// for [`LineGlyphPainter::may_reach`], and the rendering of each run, which
-/// only changes with the run's font or color.
+/// once a glyph: the content mask, scale factor, opacity, and glyph transform,
+/// which nothing painted along a line changes, and the rendering + tinted color
+/// of each run, which only change with the run's font or color.
 pub(crate) struct LineGlyphPainter {
     snapped_content_mask: ContentMask<ScaledPixels>,
     content_mask: Bounds<Pixels>,
     reach: GlyphReach,
-    run_rendering: Option<(FontId, Hsla, GlyphRunRendering)>,
+    run_rendering: Option<(FontId, Hsla, Hsla, GlyphRunRendering)>,
+    scale_factor: f32,
+    element_opacity: f32,
+    transformation: TransformationMatrix,
     /// Whether the line is painted transformed
     /// (`fast::glyph_transform`), where a glyph's place on screen is not
     /// its place on the line, and no glyph is skipped.
@@ -287,6 +301,9 @@ impl LineGlyphPainter {
             content_mask: window.content_mask().bounds,
             reach: GlyphReach::UNSET,
             run_rendering: None,
+            scale_factor: window.scale_factor(),
+            element_opacity: window.element_opacity(),
+            transformation: crate::fast::glyph_transform::current(window),
             transformed: crate::fast::glyph_transform::is_transformed(window),
         }
     }
@@ -329,6 +346,7 @@ impl LineGlyphPainter {
     }
 
     /// [`Window::paint_glyph`], for the next glyph of the line.
+    #[inline]
     pub(crate) fn paint_glyph(
         &mut self,
         window: &mut Window,
@@ -338,25 +356,29 @@ impl LineGlyphPainter {
         font_size: Pixels,
         color: Hsla,
     ) -> Result<()> {
-        let rendering = match self.run_rendering {
-            Some((run_font_id, run_color, rendering))
+        let (tinted_color, rendering) = match self.run_rendering {
+            Some((run_font_id, run_color, tinted_color, rendering))
                 if run_font_id == font_id && run_color == color =>
             {
-                rendering
+                (tinted_color, rendering)
             }
             _ => {
                 let rendering = window.glyph_run_rendering(font_id, font_size, color);
-                self.run_rendering = Some((font_id, color, rendering));
-                rendering
+                let tinted_color = color.opacity(self.element_opacity);
+                self.run_rendering = Some((font_id, color, tinted_color, rendering));
+                (tinted_color, rendering)
             }
         };
-        window.paint_glyph_in_run(
+        window.paint_glyph_in_line(
             origin,
             font_id,
             glyph_id,
             font_size,
-            color,
+            tinted_color,
             rendering,
+            self.scale_factor,
+            self.transformed,
+            self.transformation,
             self.snapped_content_mask,
         )
     }
@@ -384,28 +406,59 @@ const GLYPH_BOUNDS_SLOT_BITS: u32 = 12;
 /// The bounding boxes of the fonts lines were painted in lately, at the sizes
 /// they were painted at, are kept here too. See [`bounding_box`].
 pub(crate) struct GlyphBoundsCache {
-    slots: Box<[Option<GlyphSlot>]>,
-    /// Counts the frames the window finished painting, telling a tile looked
-    /// up in this one from one looked up before.
-    frame: u64,
+    slots: Box<[GlyphSlot]>,
+    /// Counts the frames the window finished painting (starts at 1; 0 means
+    /// no tile cached for the slot).
+    frame: u32,
     bounding_boxes: Vec<(FontId, Pixels, Bounds<Pixels>)>,
 }
 
-/// What [`GlyphBoundsCache`] keeps of a glyph.
+/// What [`GlyphBoundsCache`] keeps of a glyph (80 bytes instead of 96 for
+/// `Option<GlyphSlot>` with `Option<(u64, AtlasTile)>`, keeping all 4096 slots).
 #[derive(Clone)]
 struct GlyphSlot {
     params: RenderGlyphParams,
     raster_bounds: Bounds<DevicePixels>,
-    /// The glyph's tile, and the frame it was looked up in; kept past that
-    /// frame for its size.
-    tile: Option<(u64, AtlasTile)>,
+    tile: AtlasTile,
+    /// Frame the tile was looked up in (`0` means no tile cached yet).
+    tile_frame: u32,
+    occupied: bool,
+}
+
+impl Default for GlyphSlot {
+    fn default() -> Self {
+        Self {
+            params: RenderGlyphParams {
+                font_id: FontId(0),
+                glyph_id: GlyphId(0),
+                font_size: Pixels(0.0),
+                subpixel_variant: Point::default(),
+                scale_factor: 0.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            },
+            raster_bounds: Bounds::default(),
+            tile: AtlasTile {
+                texture_id: crate::AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Monochrome,
+                },
+                tile_id: crate::TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            tile_frame: 0,
+            occupied: false,
+        }
+    }
 }
 
 impl Default for GlyphBoundsCache {
     fn default() -> Self {
         Self {
-            slots: vec![None; 1 << GLYPH_BOUNDS_SLOT_BITS].into_boxed_slice(),
-            frame: 0,
+            slots: vec![GlyphSlot::default(); 1 << GLYPH_BOUNDS_SLOT_BITS].into_boxed_slice(),
+            frame: 1,
             bounding_boxes: Vec::new(),
         }
     }
@@ -444,6 +497,7 @@ impl GlyphBoundsCache {
     /// frame, and the size of its sprite, if its tile was ever looked up: a
     /// glyph's rasterization, and so its tile's size, only depends on its
     /// description, whether or not the atlas still holds it.
+    #[inline]
     pub(crate) fn lookup(
         &self,
         params: &RenderGlyphParams,
@@ -452,38 +506,46 @@ impl GlyphBoundsCache {
         Option<AtlasTile>,
         Option<Size<DevicePixels>>,
     )> {
-        match &self.slots[Self::slot(params)] {
-            Some(slot) if slot.params == *params => Some((
+        let slot = &self.slots[Self::slot(params)];
+        if slot.occupied && slot.params == *params {
+            let has_tile = slot.tile_frame != 0;
+            Some((
                 slot.raster_bounds,
-                slot.tile
-                    .and_then(|(frame, tile)| (frame == self.frame).then_some(tile)),
-                slot.tile.map(|(_, tile)| tile.bounds.size),
-            )),
-            _ => None,
+                (slot.tile_frame == self.frame).then_some(slot.tile),
+                has_tile.then_some(slot.tile.bounds.size),
+            ))
+        } else {
+            None
         }
     }
 
     pub(crate) fn insert(&mut self, params: &RenderGlyphParams, bounds: Bounds<DevicePixels>) {
-        self.slots[Self::slot(params)] = Some(GlyphSlot {
-            params: params.clone(),
-            raster_bounds: bounds,
-            tile: None,
-        });
+        let slot = &mut self.slots[Self::slot(params)];
+        slot.params = params.clone();
+        slot.raster_bounds = bounds;
+        slot.tile_frame = 0;
+        slot.occupied = true;
     }
 
     /// Keeps the tile the glyph was found at in the sprite atlas this frame,
     /// if the glyph is kept.
     pub(crate) fn insert_tile(&mut self, params: &RenderGlyphParams, tile: AtlasTile) {
-        if let Some(slot) = &mut self.slots[Self::slot(params)]
-            && slot.params == *params
-        {
-            slot.tile = Some((self.frame, tile));
+        let slot = &mut self.slots[Self::slot(params)];
+        if slot.occupied && slot.params == *params {
+            slot.tile = tile;
+            slot.tile_frame = self.frame;
         }
     }
 
     /// Ends the frame the tiles kept were looked up in.
     pub(crate) fn finish_frame(&mut self) {
-        self.frame += 1;
+        self.frame = self.frame.wrapping_add(1);
+        if self.frame == 0 {
+            for slot in &mut self.slots {
+                slot.tile_frame = 0;
+            }
+            self.frame = 1;
+        }
     }
 }
 

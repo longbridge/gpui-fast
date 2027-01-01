@@ -17,9 +17,9 @@ use crate::LayoutId;
 /// One slot of a [`LayoutIdMap`].
 #[derive(Clone, Copy, Default)]
 struct Entry<V> {
-    /// The whole node id, slot and version, since Taffy gives a removed node's
-    /// slot to the next node it creates.
-    node: u64,
+    /// The version half of the node id (the slot half is this entry's index),
+    /// since Taffy gives a removed node's slot to the next node it creates.
+    version: u32,
     /// The pass the value was stored in. It stands only in the current one.
     pass: u32,
     value: V,
@@ -58,13 +58,19 @@ fn slot(raw: u64) -> usize {
     raw as u32 as usize
 }
 
+#[inline]
+fn version(raw: u64) -> u32 {
+    (raw >> 32) as u32
+}
+
 impl<V: Copy + Default> LayoutIdMap<V> {
     #[inline]
     pub(crate) fn get(&self, id: &LayoutId) -> Option<&V> {
         let raw = raw(id);
+        let version = version(raw);
         self.entries
             .get(slot(raw))
-            .filter(|entry| entry.pass == self.pass && entry.node == raw)
+            .filter(|entry| entry.pass == self.pass && entry.version == version)
             .map(|entry| &entry.value)
     }
 
@@ -76,7 +82,7 @@ impl<V: Copy + Default> LayoutIdMap<V> {
             self.entries.resize(slot + 1, Entry::default());
         }
         self.entries[slot] = Entry {
-            node: raw,
+            version: version(raw),
             pass: self.pass,
             value,
         };
@@ -85,8 +91,9 @@ impl<V: Copy + Default> LayoutIdMap<V> {
     #[inline]
     pub(crate) fn remove(&mut self, id: &LayoutId) {
         let raw = raw(id);
+        let version = version(raw);
         if let Some(entry) = self.entries.get_mut(slot(raw))
-            && entry.node == raw
+            && entry.version == version
         {
             entry.pass = 0;
         }

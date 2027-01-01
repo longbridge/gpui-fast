@@ -15,10 +15,7 @@
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
     Style, Window, size,
-    util::{
-        ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
-        round_to_device_pixel,
-    },
+    util::{round_stroke_to_device_pixel, round_to_device_pixel},
 };
 use gpui_util::collections::FxHashSet;
 use std::{fmt::Debug, ops::Range};
@@ -42,12 +39,19 @@ type NodeMeasureFn = StackSafe<Box<MeasureFn>>;
 pub(crate) struct NodeContext {
     pub(crate) measure: NodeMeasureFn,
 }
+/// Snapped bounds and unrounded outer origin cached together so each
+/// [`TaffyLayoutEngine::layout_bounds`] query hits one 32-byte slot instead of
+/// two separate arrays.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AbsoluteLayout {
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) outer_origin: Point<f32>,
+}
+
 pub struct TaffyLayoutEngine {
     pub(crate) taffy: TaffyTree<NodeContext>,
     pub(crate) retention: crate::fast::layout::LayoutRetention,
-    pub(crate) absolute_layout_bounds: crate::fast::layout_bounds::LayoutIdMap<Bounds<Pixels>>,
-    /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
-    pub(crate) absolute_outer_origins: crate::fast::layout_bounds::LayoutIdMap<Point<f32>>,
+    pub(crate) absolute_layouts: crate::fast::layout_bounds::LayoutIdMap<AbsoluteLayout>,
     computed_layouts: FxHashSet<LayoutId>,
     pub(crate) layout_bounds_scratch_space: Vec<LayoutId>,
 }
@@ -61,8 +65,7 @@ impl TaffyLayoutEngine {
         TaffyLayoutEngine {
             taffy,
             retention: crate::fast::layout::LayoutRetention::default(),
-            absolute_layout_bounds: crate::fast::layout_bounds::LayoutIdMap::default(),
-            absolute_outer_origins: crate::fast::layout_bounds::LayoutIdMap::default(),
+            absolute_layouts: crate::fast::layout_bounds::LayoutIdMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
         }
@@ -70,8 +73,7 @@ impl TaffyLayoutEngine {
 
     pub fn clear(&mut self) {
         crate::fast::layout::release_unclaimed_nodes(self);
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
+        self.absolute_layouts.clear();
         self.computed_layouts.clear();
     }
 
@@ -230,8 +232,7 @@ impl TaffyLayoutEngine {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
             while let Some(id) = stack.pop() {
-                self.absolute_layout_bounds.remove(&id);
-                self.absolute_outer_origins.remove(&id);
+                self.absolute_layouts.remove(&id);
                 stack.extend(
                     self.taffy
                         .children(id.into())
@@ -390,7 +391,11 @@ impl TaffyLayoutEngine {
     // 1dp residual into descendants.
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
-        if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
+        self.absolute_layout(id, scale_factor).bounds
+    }
+
+    pub(crate) fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
+        if let Some(&layout) = self.absolute_layouts.get(&id) {
             return layout;
         }
 
@@ -399,30 +404,45 @@ impl TaffyLayoutEngine {
         let layout_size = layout.size;
         let parent = self.taffy.parent(id.0);
 
-        let absolute_outer_origin = match parent {
+        let outer_origin = match parent {
             Some(parent_id) => {
-                let parent_id = LayoutId::from(parent_id);
-                self.layout_bounds(parent_id, scale_factor);
-                let parent_origin = *self
-                    .absolute_outer_origins
-                    .get(&parent_id)
-                    .expect("parent absolute outer origin should be cached");
-                parent_origin + Point::from(layout_location)
+                self.absolute_layout(LayoutId::from(parent_id), scale_factor)
+                    .outer_origin
+                    + Point::from(layout_location)
             }
             None => Point::from(layout_location),
         };
-        self.absolute_outer_origins
-            .insert(id, absolute_outer_origin);
 
-        let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
+        let absolute_far = outer_origin + Point::from(Size::from(layout_size));
         let snapped_bounds = Bounds::from_corners(
-            absolute_outer_origin.map(round_half_toward_zero),
-            absolute_far.map(round_half_toward_zero),
+            outer_origin.map(fast_round_half_toward_zero),
+            absolute_far.map(fast_round_half_toward_zero),
         );
 
-        let bounds = (snapped_bounds / scale_factor).map(Pixels);
-        self.absolute_layout_bounds.insert(id, bounds);
-        bounds
+        let layout = AbsoluteLayout {
+            bounds: (snapped_bounds / scale_factor).map(Pixels),
+            outer_origin,
+        };
+        self.absolute_layouts.insert(id, layout);
+        layout
+    }
+}
+
+/// Inline equivalent of [`crate::util::round_half_toward_zero`] that avoids
+/// calling `libm::ceilf` on normal screen coordinates (`|x| < 2^23`).
+#[inline(always)]
+fn fast_round_half_toward_zero(value: f32) -> f32 {
+    let abs = value.abs();
+    if abs < 8_388_608.0 {
+        let trunc = (abs as i32) as f32;
+        let rounded = if abs - trunc > 0.5 {
+            trunc + 1.0
+        } else {
+            trunc
+        };
+        rounded.copysign(value)
+    } else {
+        crate::util::round_half_toward_zero(value)
     }
 }
 
@@ -457,7 +477,15 @@ impl From<LayoutId> for NodeId {
 }
 
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
-    size.map(|d| ceil_to_device_pixel(d.0.max(0.0), scale_factor))
+    size.map(|d| {
+        let scaled = d.0.max(0.0) * scale_factor;
+        if scaled < 8_388_608.0 {
+            let trunc = (scaled as i32) as f32;
+            if scaled > trunc { trunc + 1.0 } else { trunc }
+        } else {
+            scaled.ceil()
+        }
+    })
 }
 
 fn border_widths_to_taffy(
@@ -791,7 +819,59 @@ impl From<Size<Pixels>> for Size<AvailableSpace> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Edges, Pixels, border_widths_to_taffy};
+    use super::{Edges, Pixels, border_widths_to_taffy, fast_round_half_toward_zero};
+
+    #[test]
+    fn fast_round_half_toward_zero_matches_util() {
+        let mut cases = vec![
+            0.0_f32,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            1000.5,
+            -1000.5,
+            4_194_303.5,
+            -4_194_303.5,
+            4_194_304.5,
+            -4_194_304.5,
+            8_388_607.0,
+            -8_388_607.0,
+            8_388_608.0,
+            -8_388_608.0,
+            1e20,
+            -1e20,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for base in [
+            0.0_f32,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            4_194_304.0,
+            8_388_608.0,
+        ] {
+            cases.push(base.next_up());
+            cases.push(base.next_down());
+        }
+        for value in cases {
+            let expected = crate::util::round_half_toward_zero(value);
+            let actual = fast_round_half_toward_zero(value);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "mismatch for {value:?}: expected {expected:?}, got {actual:?}"
+            );
+        }
+        assert!(fast_round_half_toward_zero(f32::NAN).is_nan());
+    }
 
     #[test]
     fn border_widths_to_taffy_use_stroke_snapping() {
