@@ -31,6 +31,10 @@ pub(crate) struct LayoutRetention {
     /// Nodes surviving from earlier frames, keyed by their position in the
     /// element tree. `push_layout_key` derives the keys.
     retained: FxHashMap<u64, RetainedNode>,
+    /// Out-of-line measurement state pooled in a flat slab so plain
+    /// [`RetainedNode`] entries stay 24 bytes (32 bytes/slot in `retained`)
+    /// without per-node heap allocations.
+    measured_pool: MeasuredPool,
     /// Nodes allocated this frame that are not retained, because the caller had
     /// no key for them or because their key was already claimed. Released at
     /// the end of the frame, which is what used to happen to every node.
@@ -42,7 +46,7 @@ pub(crate) struct LayoutRetention {
     /// window root.
     unstretched_styles: FxHashMap<LayoutId, taffy::style::Style>,
     /// Incremented once per frame; stamped onto nodes as they are claimed.
-    frame: u64,
+    frame: u32,
     /// How many retained entries have been claimed so far this frame. When it
     /// matches the size of `retained` at the end of the frame, nothing has been
     /// orphaned and the sweep can be skipped entirely.
@@ -101,7 +105,7 @@ pub(crate) struct LayoutRetention {
 
 /// How many frames a node of a list row is kept unclaimed before it is
 /// released. See [`RetainedNode::lingers`].
-const LIST_ROW_NODE_LINGER_FRAMES: u64 = 240;
+const LIST_ROW_NODE_LINGER_FRAMES: u32 = 240;
 
 /// How many nodes of unclaimed list rows are kept at most, the youngest
 /// first. The age limit alone lets a list that shows new rows on every frame,
@@ -115,10 +119,10 @@ pub(crate) const LIST_ROW_NODE_LINGER_MAX: usize = 8192;
 /// The age below which unclaimed row nodes are kept in `frame`: at most
 /// [`LIST_ROW_NODE_LINGER_FRAMES`], and less while keeping every node that
 /// young would keep more than [`LIST_ROW_NODE_LINGER_MAX`] of them.
-fn row_node_linger_frames(retained: &FxHashMap<u64, RetainedNode>, frame: u64) -> u64 {
+fn row_node_linger_frames(retained: &FxHashMap<u64, RetainedNode>, frame: u32) -> u32 {
     let mut by_age = [0_usize; LIST_ROW_NODE_LINGER_FRAMES as usize];
-    for node in retained.values().filter(|node| node.lingers) {
-        let age = frame - node.claimed_in_frame;
+    for node in retained.values().filter(|node| node.lingers()) {
+        let age = frame.wrapping_sub(node.claimed_in_frame);
         if age > 0
             && let Some(count) = by_age.get_mut(age as usize)
         {
@@ -132,7 +136,7 @@ fn row_node_linger_frames(retained: &FxHashMap<u64, RetainedNode>, frame: u64) -
         if kept > LIST_ROW_NODE_LINGER_MAX {
             return limit;
         }
-        limit = age as u64 + 1;
+        limit = age as u32 + 1;
     }
     LIST_ROW_NODE_LINGER_FRAMES
 }
@@ -308,6 +312,74 @@ fn remove_node(taffy: &mut TaffyTree<NodeContext>, id: LayoutId) {
     taffy.remove(id.into()).expect(EXPECT_MESSAGE);
 }
 
+/// Measurement state stored in [`LayoutRetention::measured_pool`] so plain
+/// (non-measured) [`RetainedNode`] entries stay 24 bytes (32 bytes per hash
+/// table slot) without per-node `Box` allocations.
+#[derive(Default)]
+struct MeasuredState {
+    /// What the element measuring this node left for the next frame's element
+    /// to take its measurement over from. See
+    /// [`TaffyLayoutEngine::request_retained_carried_measured_layout`].
+    measurement: Option<Rc<dyn Any>>,
+    /// The sizes Taffy has taken from the node since it was last dirtied,
+    /// for a new measurement to be checked against. See [`MeasureLog`].
+    measure_log: Option<Rc<MeasureLog>>,
+}
+
+#[derive(Default)]
+struct MeasuredPool {
+    slots: Vec<MeasuredState>,
+    free: Vec<u32>,
+}
+
+impl MeasuredPool {
+    #[inline]
+    fn get(&self, slot: Option<usize>) -> Option<&MeasuredState> {
+        slot.and_then(|idx| self.slots.get(idx))
+    }
+
+    fn set(
+        &mut self,
+        slot: Option<usize>,
+        measurement: Option<Rc<dyn Any>>,
+        measure_log: Option<Rc<MeasureLog>>,
+    ) -> usize {
+        if let Some(idx) = slot {
+            self.slots[idx] = MeasuredState {
+                measurement,
+                measure_log,
+            };
+            idx
+        } else if let Some(idx) = self.free.pop() {
+            let idx = idx as usize;
+            self.slots[idx] = MeasuredState {
+                measurement,
+                measure_log,
+            };
+            idx
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(MeasuredState {
+                measurement,
+                measure_log,
+            });
+            idx
+        }
+    }
+
+    fn release(&mut self, slot: Option<usize>) {
+        if let Some(idx) = slot {
+            self.slots[idx] = MeasuredState::default();
+            self.free.push(idx as u32);
+        }
+    }
+}
+
+const MEASURED_FLAG: u32 = 1 << 31;
+const LINGERS_FLAG: u32 = 1 << 30;
+const MEASURED_SLOT_MASK: u32 = (1 << 30) - 1;
+const NO_MEASURED_SLOT: u32 = MEASURED_SLOT_MASK;
+
 /// A node kept from one frame to the next, alongside enough of the request
 /// that produced it to tell whether this frame can leave it alone.
 ///
@@ -319,31 +391,87 @@ fn remove_node(taffy: &mut TaffyTree<NodeContext>, id: LayoutId) {
 /// previous frame asked for and comparing against it first.
 struct RetainedNode {
     id: LayoutId,
-    /// Frame in which this node was last claimed. A node that goes a whole
-    /// frame unclaimed has left the element tree and is released.
-    claimed_in_frame: u64,
-    /// Whether the node measures its own size.
-    measured: bool,
     /// [`layout_fingerprint`] of the style the node was last asked for. While
     /// the request is the same, converting it to a Taffy style and comparing
     /// that against the node's is work with only one possible outcome.
     style_fingerprint: u64,
-    /// What the element measuring this node left for the next frame's element
-    /// to take its measurement over from. See
-    /// [`TaffyLayoutEngine::request_retained_carried_measured_layout`].
-    measurement: Option<Rc<dyn Any>>,
-    /// The sizes Taffy has taken from the node since it was last dirtied,
-    /// for a new measurement to be checked against. See [`MeasureLog`].
-    measure_log: Option<Rc<MeasureLog>>,
-    /// Whether the node was claimed laying out a list row, and is kept for
-    /// [`LIST_ROW_NODE_LINGER_FRAMES`] after it goes unclaimed. A list lays
-    /// out only the rows it shows, or, on a scroll layer, those it paints
-    /// ahead of the viewport, so a row scrolled out and back in again would
-    /// otherwise be laid out, and its text shaped, from scratch. It stays
-    /// set when the node is claimed again elsewhere: a view in a row that
-    /// moved is laid out again as the list prepaints the row, outside the
-    /// row's own layout, and its nodes are still the row's.
-    lingers: bool,
+    /// Frame in which this node was last claimed. A node that goes a whole
+    /// frame unclaimed has left the element tree and is released.
+    claimed_in_frame: u32,
+    /// Bit 31: `measured`, bit 30: `lingers`, bits 0..30: index into
+    /// [`LayoutRetention::measured_pool`] (`NO_MEASURED_SLOT` when absent).
+    meta: u32,
+}
+
+const _: () = assert!(mem::size_of::<RetainedNode>() == 24);
+
+impl RetainedNode {
+    #[inline]
+    fn new(
+        id: LayoutId,
+        style_fingerprint: u64,
+        claimed_in_frame: u32,
+        measured: bool,
+        lingers: bool,
+    ) -> Self {
+        let mut meta = NO_MEASURED_SLOT;
+        if measured {
+            meta |= MEASURED_FLAG;
+        }
+        if lingers {
+            meta |= LINGERS_FLAG;
+        }
+        Self {
+            id,
+            style_fingerprint,
+            claimed_in_frame,
+            meta,
+        }
+    }
+
+    #[inline]
+    fn is_measured(&self) -> bool {
+        self.meta & MEASURED_FLAG != 0
+    }
+
+    #[inline]
+    fn set_measured(&mut self, measured: bool) {
+        if measured {
+            self.meta |= MEASURED_FLAG;
+        } else {
+            self.meta &= !MEASURED_FLAG;
+        }
+    }
+
+    #[inline]
+    fn lingers(&self) -> bool {
+        self.meta & LINGERS_FLAG != 0
+    }
+
+    #[inline]
+    fn set_lingers(&mut self, lingers: bool) {
+        if lingers {
+            self.meta |= LINGERS_FLAG;
+        }
+    }
+
+    #[inline]
+    fn measured_slot(&self) -> Option<usize> {
+        let slot = self.meta & MEASURED_SLOT_MASK;
+        (slot != NO_MEASURED_SLOT).then_some(slot as usize)
+    }
+
+    #[inline]
+    fn set_measured_slot(&mut self, slot: Option<usize>) {
+        let bits = match slot {
+            Some(idx) => {
+                debug_assert!(idx < NO_MEASURED_SLOT as usize);
+                idx as u32
+            }
+            None => NO_MEASURED_SLOT,
+        };
+        self.meta = (self.meta & !MEASURED_SLOT_MASK) | bits;
+    }
 }
 
 /// The measurements Taffy took of one measured node since the node was last
@@ -484,30 +612,35 @@ impl TaffyLayoutEngine {
         self.taffy.total_node_count()
     }
 
-    /// Takes the node retained under `key` for use in this frame.
-    fn claim(&mut self, key: Option<u64>) -> Claim {
+    /// Takes the node retained under `key` for use in this frame, also
+    /// returning whether it was previously a measured node and its stored
+    /// style fingerprint, avoiding redundant `FxHashMap` probes by callers.
+    fn claim_with_info(&mut self, key: Option<u64>) -> (Claim, bool, u64) {
         let Some(key) = key else {
-            return Claim::Unkeyed;
+            return (Claim::Unkeyed, false, 0);
         };
         let retention = &mut self.retention;
         let frame = retention.frame;
         let Some(node) = retention.retained.get_mut(&key) else {
-            return Claim::Vacant(key);
+            return (Claim::Vacant(key), false, 0);
         };
         if node.claimed_in_frame == frame {
             // Two elements resolved to one key. Letting both use the node would
             // corrupt the tree, and retaining the second under the same key
             // would strand the first, so the second goes unkeyed.
-            return Claim::Unkeyed;
+            return (Claim::Unkeyed, false, 0);
         }
         node.claimed_in_frame = frame;
-        node.lingers |= retention.list_rows > 0;
+        node.set_lingers(retention.list_rows > 0);
+        let id = node.id;
+        let measured = node.is_measured();
+        let style_fingerprint = node.style_fingerprint;
         retention.claimed_this_frame += 1;
         retention.stats.nodes_reused += 1;
         if retention.open_key_recordings > 0 {
             retention.claimed_key_log.push(key);
         }
-        Claim::Reused(key, node.id)
+        (Claim::Reused(key, id), measured, style_fingerprint)
     }
 
     /// Starts recording the keys of the nodes claimed or allocated from now
@@ -680,15 +813,13 @@ impl TaffyLayoutEngine {
         };
         retention.retained.insert(
             key,
-            RetainedNode {
+            RetainedNode::new(
                 id,
-                claimed_in_frame: retention.frame,
-                measured,
                 style_fingerprint,
-                measurement: None,
-                measure_log: None,
-                lingers: retention.list_rows > 0,
-            },
+                retention.frame,
+                measured,
+                retention.list_rows > 0,
+            ),
         );
         retention.claimed_this_frame += 1;
         if retention.open_key_recordings > 0 {
@@ -698,21 +829,17 @@ impl TaffyLayoutEngine {
 
     /// Brings a retained node's style up to date with `style`, converting and
     /// comparing it only when it is not the request the node was last given.
-    fn apply_requested_style(
+    fn apply_requested_style_with_fingerprint(
         &mut self,
         key: u64,
         id: LayoutId,
+        previous_fingerprint: u64,
         style: &Style,
         rem_size: Pixels,
         scale_factor: f32,
     ) {
         let fingerprint = layout_fingerprint(style, rem_size, scale_factor);
-        let node = self
-            .retention
-            .retained
-            .get_mut(&key)
-            .expect("a claimed key is always present");
-        if node.style_fingerprint == fingerprint {
+        if previous_fingerprint == fingerprint {
             self.retention.stats.style_compares += 1;
             // A field `layout_fingerprint` fails to read would leave the node
             // with a stale style whenever only that field changed, and nothing
@@ -728,6 +855,11 @@ impl TaffyLayoutEngine {
             );
             return;
         }
+        let node = self
+            .retention
+            .retained
+            .get_mut(&key)
+            .expect("a claimed key is always present");
         node.style_fingerprint = fingerprint;
         self.apply_style(id, style.to_taffy(rem_size, scale_factor));
     }
@@ -875,22 +1007,40 @@ impl TaffyLayoutEngine {
             }
         };
         let frame = self.retention.frame;
-        let reusable = key
-            .and_then(|key| self.retention.retained.get(&key))
-            .filter(|node| {
-                node.claimed_in_frame != frame
-                    && node.measured
-                    && node.style_fingerprint == style_fingerprint
-            })
-            .map(|node| {
-                (
-                    node.measurement.clone(),
-                    node.measure_log.clone(),
-                    node.claimed_in_frame,
-                )
-            });
-        if let Some((previous, log, last_claimed)) = reusable {
-            let adopted = previous.map_or(Adopted::No, |previous| adopt(&state, &*previous));
+        if let Some(key) = key
+            && let Some(node) = self.retention.retained.get_mut(&key)
+            && node.claimed_in_frame != frame
+            && node.is_measured()
+            && node.style_fingerprint == style_fingerprint
+        {
+            let last_claimed = node.claimed_in_frame;
+            let slot = node.measured_slot();
+            let adopted = self
+                .retention
+                .measured_pool
+                .get(slot)
+                .and_then(|s| s.measurement.as_deref())
+                .map_or(Adopted::No, |previous| adopt(&state, previous));
+            if adopted == Adopted::Node {
+                let id = node.id;
+                node.claimed_in_frame = frame;
+                node.set_lingers(self.retention.list_rows > 0);
+                self.retention.claimed_this_frame += 1;
+                self.retention.stats.nodes_reused += 1;
+                self.retention.stats.measurements_kept += 1;
+                if self.retention.open_key_recordings > 0 {
+                    self.retention.claimed_key_log.push(key);
+                }
+                if frame.wrapping_sub(last_claimed) > 1 {
+                    self.retention.carried_leaves.push(id.into());
+                }
+                return id;
+            }
+            let log = self
+                .retention
+                .measured_pool
+                .get(slot)
+                .and_then(|s| s.measure_log.clone());
             let kept = if adopted != Adopted::No {
                 self.retention.stats.measurements_kept += 1;
                 true
@@ -910,17 +1060,13 @@ impl TaffyLayoutEngine {
                 false
             };
             if kept
-                && let Claim::Reused(key, id) = self.claim(key)
-                && let Some(context) = self.taffy.get_node_context_mut(id.into())
+                && let Some(node) = self.retention.retained.get_mut(&key)
+                && node.claimed_in_frame != frame
+                && let Some(context) = self.taffy.get_node_context_mut(node.id.into())
             {
-                // A node left unclaimed for a frame (a lingering list row's)
-                // may carry lines another node measured in the meantime.
-                if last_claimed.saturating_add(1) < frame {
-                    self.retention.carried_leaves.push(id.into());
-                }
-                if adopted == Adopted::Node {
-                    return id;
-                }
+                let id = node.id;
+                node.claimed_in_frame = frame;
+                node.set_lingers(self.retention.list_rows > 0);
                 let state = Rc::new(state);
                 let memo: Rc<dyn Any> = state.clone();
                 let log = log.unwrap_or_default();
@@ -930,13 +1076,21 @@ impl TaffyLayoutEngine {
                 #[cfg(feature = "stacker")]
                 let measure = crate::taffy::StackSafe::new(measure);
                 context.measure = measure;
-                let node = self
-                    .retention
-                    .retained
-                    .get_mut(&key)
-                    .expect("a claimed key is always present");
-                node.measurement = Some(memo);
-                node.measure_log = Some(log);
+                let new_slot =
+                    self.retention
+                        .measured_pool
+                        .set(node.measured_slot(), Some(memo), Some(log));
+                node.set_measured_slot(Some(new_slot));
+                self.retention.claimed_this_frame += 1;
+                self.retention.stats.nodes_reused += 1;
+                if self.retention.open_key_recordings > 0 {
+                    self.retention.claimed_key_log.push(key);
+                }
+                // A node left unclaimed for a frame (a lingering list row's)
+                // may carry lines another node measured in the meantime.
+                if frame.wrapping_sub(last_claimed) > 1 {
+                    self.retention.carried_leaves.push(id.into());
+                }
                 return id;
             }
             forget(&state);
@@ -963,8 +1117,11 @@ impl TaffyLayoutEngine {
         if let Some(node) = key.and_then(|key| self.retention.retained.get_mut(&key))
             && node.id == id
         {
-            node.measurement = Some(memo);
-            node.measure_log = Some(log);
+            let new_slot =
+                self.retention
+                    .measured_pool
+                    .set(node.measured_slot(), Some(memo), Some(log));
+            node.set_measured_slot(Some(new_slot));
         }
         id
     }
@@ -988,12 +1145,7 @@ impl TaffyLayoutEngine {
         cx: &mut App,
     ) {
         let scale_factor = window.scale_factor();
-        let bounds = self.layout_bounds(id, scale_factor);
-        let origin = self
-            .absolute_outer_origins
-            .get(&id)
-            .copied()
-            .expect("layout_bounds caches the absolute origin");
+        let saved = self.absolute_layout(id, scale_factor);
         let requested = self.taffy.style(id.into()).expect(EXPECT_MESSAGE).clone();
         let given = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size;
         let mut held = requested.clone();
@@ -1015,8 +1167,7 @@ impl TaffyLayoutEngine {
         let stack = &mut self.layout_bounds_scratch_space;
         stack.push(id);
         while let Some(id) = stack.pop() {
-            self.absolute_layout_bounds.remove(&id);
-            self.absolute_outer_origins.remove(&id);
+            self.absolute_layouts.remove(&id);
             stack.extend(
                 self.taffy
                     .children(id.into())
@@ -1025,8 +1176,7 @@ impl TaffyLayoutEngine {
                     .map(LayoutId::from),
             );
         }
-        self.absolute_outer_origins.insert(id, origin);
-        self.absolute_layout_bounds.insert(id, bounds);
+        self.absolute_layouts.insert(id, saved);
     }
 }
 
@@ -1063,13 +1213,15 @@ pub(crate) fn release_unclaimed_nodes(engine: &mut TaffyLayoutEngine) {
         let taffy = &mut engine.taffy;
         let unstretched_styles = &mut retention.unstretched_styles;
         let robbed_parents = &mut retention.robbed_parents;
+        let measured_pool = &mut retention.measured_pool;
         let freed = &mut retention.stats.nodes_freed;
         retention.retained.retain(|_, node| {
             if node.claimed_in_frame == frame
-                || node.lingers && frame - node.claimed_in_frame < linger_frames
+                || node.lingers() && frame.wrapping_sub(node.claimed_in_frame) < linger_frames
             {
                 return true;
             }
+            measured_pool.release(node.measured_slot());
             unstretched_styles.remove(&node.id);
             robbed_parents.remove(&node.id);
             remove_node(taffy, node.id);
@@ -1080,7 +1232,7 @@ pub(crate) fn release_unclaimed_nodes(engine: &mut TaffyLayoutEngine) {
 
     retention.claimed_this_frame = 0;
     retention.carried_leaves.clear();
-    retention.frame += 1;
+    retention.frame = retention.frame.wrapping_add(1);
 }
 
 /// [`Window::request_layout`] for a style the caller keeps, and children it
@@ -1122,25 +1274,27 @@ pub(crate) fn request_retained_layout(
     scale_factor: f32,
     children: &[LayoutId],
 ) -> LayoutId {
-    let key = match engine.claim(key) {
-        Claim::Reused(key, id) => {
-            engine.apply_requested_style(key, id, style, rem_size, scale_factor);
+    let key = match engine.claim_with_info(key) {
+        (Claim::Reused(key, id), was_measured, prev_fingerprint) => {
+            engine.apply_requested_style_with_fingerprint(
+                key,
+                id,
+                prev_fingerprint,
+                style,
+                rem_size,
+                scale_factor,
+            );
             engine.apply_children(id, children);
             // A node that measured itself on an earlier frame no longer does.
-            if engine
-                .retention
-                .retained
-                .get(&key)
-                .is_some_and(|node| node.measured)
-            {
+            if was_measured {
                 let node = engine
                     .retention
                     .retained
                     .get_mut(&key)
                     .expect("a claimed key is always present");
-                node.measured = false;
-                node.measurement = None;
-                node.measure_log = None;
+                node.set_measured(false);
+                engine.retention.measured_pool.release(node.measured_slot());
+                node.set_measured_slot(None);
                 engine
                     .taffy
                     .set_node_context(id.into(), None)
@@ -1148,8 +1302,8 @@ pub(crate) fn request_retained_layout(
             }
             return id;
         }
-        Claim::Vacant(key) => Some(key),
-        Claim::Unkeyed => None,
+        (Claim::Vacant(key), _, _) => Some(key),
+        (Claim::Unkeyed, _, _) => None,
     };
 
     engine.retention.stats.nodes_created += 1;
@@ -1228,7 +1382,8 @@ fn request_measured_node(
             .retention
             .retained
             .get(key)
-            .and_then(|node| node.measure_log.clone())
+            .and_then(|node| engine.retention.measured_pool.get(node.measured_slot()))
+            .and_then(|state| state.measure_log.clone())
             .filter(|log| log.vouches()),
         _ => None,
     };
@@ -1237,9 +1392,9 @@ fn request_measured_node(
     #[cfg(feature = "stacker")]
     let measure = crate::taffy::StackSafe::new(measure);
 
-    let (key, id) = match engine.claim(key) {
-        Claim::Reused(key, id) => (key, id),
-        claim => {
+    let (key, id, prev_fingerprint) = match engine.claim_with_info(key) {
+        (Claim::Reused(key, id), _, prev_fingerprint) => (key, id, prev_fingerprint),
+        (claim, _, _) => {
             let key = match claim {
                 Claim::Vacant(key) => Some(key),
                 _ => None,
@@ -1257,13 +1412,25 @@ fn request_measured_node(
             if let Some(node) = key.and_then(|key| engine.retention.retained.get_mut(&key))
                 && node.id == id
             {
-                node.measure_log = Some(log);
+                let new_slot =
+                    engine
+                        .retention
+                        .measured_pool
+                        .set(node.measured_slot(), None, Some(log));
+                node.set_measured_slot(Some(new_slot));
             }
             return id;
         }
     };
 
-    engine.apply_requested_style(key, id, style, rem_size, scale_factor);
+    engine.apply_requested_style_with_fingerprint(
+        key,
+        id,
+        prev_fingerprint,
+        style,
+        rem_size,
+        scale_factor,
+    );
     engine.apply_children(id, &[]);
 
     // Nothing says whether the measurement still stands, and what it
@@ -1288,9 +1455,12 @@ fn request_measured_node(
         .retained
         .get_mut(&key)
         .expect("a claimed key is always present");
-    node.measured = true;
-    node.measurement = None;
-    node.measure_log = Some(log);
+    node.set_measured(true);
+    let new_slot = engine
+        .retention
+        .measured_pool
+        .set(node.measured_slot(), None, Some(log));
+    node.set_measured_slot(Some(new_slot));
 
     id
 }
@@ -1475,14 +1645,21 @@ fn layout_fingerprint(style: &Style, rem_size: Pixels, scale_factor: f32) -> u64
 
     let mut hasher = FxHasher::default();
     let hasher = &mut hasher;
-    rem_size.0.to_bits().hash(hasher);
-    scale_factor.to_bits().hash(hasher);
+    ((u64::from(rem_size.0.to_bits()) << 32) | u64::from(scale_factor.to_bits())).hash(hasher);
 
-    mem::discriminant(&style.display).hash(hasher);
-    mem::discriminant(&style.overflow.x).hash(hasher);
-    mem::discriminant(&style.overflow.y).hash(hasher);
+    let packed_enums: u64 = (style.display as u64)
+        | ((style.overflow.x as u64) << 4)
+        | ((style.overflow.y as u64) << 8)
+        | ((style.position as u64) << 12)
+        | ((style.flex_direction as u64) << 16)
+        | ((style.flex_wrap as u64) << 20)
+        | (style.align_items.map_or(0, |x| x as u64 + 1) << 24)
+        | (style.align_self.map_or(0, |x| x as u64 + 1) << 28)
+        | (style.align_content.map_or(0, |x| x as u64 + 1) << 32)
+        | (style.justify_content.map_or(0, |x| x as u64 + 1) << 36);
+    packed_enums.hash(hasher);
+
     absolute(hasher, &style.scrollbar_width);
-    mem::discriminant(&style.position).hash(hasher);
     edges(hasher, &style.inset, length);
     sizes(hasher, &style.size, length);
     sizes(hasher, &style.min_size, length);
@@ -1491,25 +1668,10 @@ fn layout_fingerprint(style: &Style, rem_size: Pixels, scale_factor: f32) -> u64
     edges(hasher, &style.margin, length);
     edges(hasher, &style.padding, definite);
     edges(hasher, &style.border_widths, absolute);
-    style
-        .align_items
-        .map(|x| mem::discriminant(&x))
-        .hash(hasher);
-    style.align_self.map(|x| mem::discriminant(&x)).hash(hasher);
-    style
-        .align_content
-        .map(|x| mem::discriminant(&x))
-        .hash(hasher);
-    style
-        .justify_content
-        .map(|x| mem::discriminant(&x))
-        .hash(hasher);
     sizes(hasher, &style.gap, definite);
-    mem::discriminant(&style.flex_direction).hash(hasher);
-    mem::discriminant(&style.flex_wrap).hash(hasher);
     length(hasher, &style.flex_basis);
-    style.flex_grow.to_bits().hash(hasher);
-    style.flex_shrink.to_bits().hash(hasher);
+    ((u64::from(style.flex_grow.to_bits()) << 32) | u64::from(style.flex_shrink.to_bits()))
+        .hash(hasher);
     template(hasher, &style.grid_rows);
     template(hasher, &style.grid_cols);
     match &style.grid_location {

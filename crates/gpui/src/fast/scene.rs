@@ -172,7 +172,9 @@ struct SpriteRange {
 }
 
 /// Packs the narrow keys of `items` into `keys`, as many, and returns whether
-/// they all fit, and their range if it is small enough to count them.
+/// they all fit, and a counting-sort range when the key span fits in L2 cache
+/// (<= 16384 buckets) and stays dense enough relative to the sprite count
+/// (<= 8 buckets/sprite).
 #[inline]
 fn pack_sprite_keys<T>(
     items: &[T],
@@ -206,7 +208,8 @@ fn pack_sprite_keys<T>(
     let size = u64::from(max_order - min_order + 1) * width;
     let tile_order_preserves_texture_order =
         texture_id_differences == 0 || texture_tile_offset_differences == 0;
-    if keys.len() < 1024 || !tile_order_preserves_texture_order || size > 8192 {
+    let max_buckets = (keys.len() as u64 * 8).min(16384);
+    if keys.len() < 256 || !tile_order_preserves_texture_order || size > max_buckets {
         return (true, None);
     }
     let range = SpriteRange {
@@ -688,6 +691,20 @@ mod tests {
         keys[0] = 8192 << 16;
         let (fit, range) = super::pack_sprite_keys(&keys, &mut [0; 1024], &key);
         assert!(fit && range.is_none());
+        let mut small: Vec<u64> = (0..256).collect();
+        small[0] = 100 << 16;
+        let (fit, range) = super::pack_sprite_keys(&small, &mut [0; 256], &key);
+        assert!(fit && range.is_some());
+        small[0] = 2048 << 16;
+        let (fit, range) = super::pack_sprite_keys(&small, &mut [0; 256], &key);
+        assert!(fit && range.is_none());
+        let mut large: Vec<u64> = (0..4096).collect();
+        large[0] = 16000 << 16;
+        let (fit, range) = super::pack_sprite_keys(&large, &mut [0; 4096], &key);
+        assert!(fit && range.is_some());
+        large[0] = 16384 << 16;
+        let (fit, range) = super::pack_sprite_keys(&large, &mut [0; 4096], &key);
+        assert!(fit && range.is_none());
     }
 
     #[test]
@@ -816,9 +833,65 @@ pub fn painted_path_key(path: &PaintedPath) -> (DrawOrder, u64) {
     ] {
         value.to_bits().hash(&mut hasher);
     }
-    format!("{:?}", path.paint.color).hash(&mut hasher);
+    let bg = &path.paint.color;
+    (bg.tag as u8).hash(&mut hasher);
+    (bg.color_space as u8).hash(&mut hasher);
+    bg.solid.h.to_bits().hash(&mut hasher);
+    bg.solid.s.to_bits().hash(&mut hasher);
+    bg.solid.l.to_bits().hash(&mut hasher);
+    bg.solid.a.to_bits().hash(&mut hasher);
+    bg.gradient_angle_or_pattern_height
+        .to_bits()
+        .hash(&mut hasher);
+    for stop in &bg.colors {
+        stop.color.h.to_bits().hash(&mut hasher);
+        stop.color.s.to_bits().hash(&mut hasher);
+        stop.color.l.to_bits().hash(&mut hasher);
+        stop.color.a.to_bits().hash(&mut hasher);
+        stop.percentage.to_bits().hash(&mut hasher);
+    }
     (path.paint.even_odd == true.into()).hash(&mut hasher);
     (path.order, hasher.finish())
+}
+
+/// Returns `primitive`'s bounds clipped to its content mask, skipping
+/// `TransformationMatrix::unit()` construction and `transform_bounds` on
+/// non-sprite and untransformed primitives.
+#[inline]
+pub(crate) fn clipped_bounds(
+    primitive: &crate::scene::Primitive,
+) -> crate::Bounds<crate::ScaledPixels> {
+    use crate::scene::{Primitive, TransformationMatrix};
+    let (bounds, mask) = match primitive {
+        Primitive::MonochromeSprite(sprite)
+            if sprite.transformation != TransformationMatrix::unit() =>
+        {
+            return sprite
+                .transformation
+                .transform_bounds(sprite.bounds)
+                .intersect(&sprite.content_mask.bounds);
+        }
+        Primitive::SubpixelSprite(sprite)
+            if sprite.transformation != TransformationMatrix::unit() =>
+        {
+            return sprite
+                .transformation
+                .transform_bounds(sprite.bounds)
+                .intersect(&sprite.content_mask.bounds);
+        }
+        Primitive::Shadow(shadow) => (shadow.bounds, &shadow.content_mask.bounds),
+        Primitive::Quad(quad) => (quad.bounds, &quad.content_mask.bounds),
+        Primitive::Path(path) => (path.bounds, &path.paint.content_mask.bounds),
+        Primitive::Underline(underline) => (underline.bounds, &underline.content_mask.bounds),
+        Primitive::MonochromeSprite(sprite) => (sprite.bounds, &sprite.content_mask.bounds),
+        Primitive::SubpixelSprite(sprite) => (sprite.bounds, &sprite.content_mask.bounds),
+        Primitive::PolychromeSprite(sprite) => (sprite.bounds, &sprite.content_mask.bounds),
+        Primitive::Surface(surface) => (surface.bounds, &surface.content_mask.bounds),
+        Primitive::NativeView(native_view) => {
+            (native_view.bounds, &native_view.content_mask.bounds)
+        }
+    };
+    bounds.intersect(mask)
 }
 
 /// Sets the draw order of `primitive`, as the scene keeps it in its paint

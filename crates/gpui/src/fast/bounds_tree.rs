@@ -146,6 +146,10 @@ struct Cell {
     cover: u32,
     /// The greatest ordering among all the cell's bounds, covering or not.
     max: u32,
+    /// The greatest ordering among entries in the cell's linked list, so
+    /// [`Grid::add_area`] needn't chase `entries[head]` and searches can skip
+    /// the list when `list_max <= max`.
+    list_max: u32,
 }
 
 impl Cell {
@@ -153,6 +157,7 @@ impl Cell {
         head: NONE,
         cover: 0,
         max: 0,
+        list_max: 0,
     };
 }
 
@@ -436,23 +441,37 @@ where
 
     fn add_area(&mut self, rect: &Rect<U>, (x, y): (Span, Span), order: u32) {
         self.dirty = true;
+        let first_cov_col = if x.covers(x.first_cell, self.columns) {
+            x.first_cell
+        } else {
+            x.first_cell + 1
+        };
+        let last_cov_col_excl = if x.covers(x.last_cell, self.columns) {
+            x.last_cell + 1
+        } else {
+            x.last_cell
+        };
+        let first_cov_row = if y.covers(y.first_cell, self.rows) {
+            y.first_cell
+        } else {
+            y.first_cell + 1
+        };
+        let last_cov_row_excl = if y.covers(y.last_cell, self.rows) {
+            y.last_cell + 1
+        } else {
+            y.last_cell
+        };
         for row in y.first_cell..=y.last_cell {
-            let covers_row = y.covers(row, self.rows);
+            let covers_row = row >= first_cov_row && row < last_cov_row_excl;
             let row_offset = row * self.columns;
             for column in x.first_cell..=x.last_cell {
                 let cell = &mut self.cells[row_offset + column];
                 cell.max = cell.max.max(order);
-                if covers_row && x.covers(column, self.columns) {
+                if covers_row && column >= first_cov_col && column < last_cov_col_excl {
                     cell.cover = cell.cover.max(order);
                 } else {
-                    let rest_max = if cell.max == order {
-                        order
-                    } else {
-                        match self.entries.get(cell.head as usize) {
-                            Some(next) => next.rest_max.max(order),
-                            None => order,
-                        }
-                    };
+                    let rest_max = cell.list_max.max(order);
+                    cell.list_max = rest_max;
                     let entry = self.entries.len() as u32;
                     self.entries.push(Entry {
                         rect: rect.clone(),
@@ -481,19 +500,43 @@ where
                 max = *order;
             }
         }
+        let first_ent_col = if x.enters(x.first_cell, self.columns) {
+            x.first_cell
+        } else {
+            x.first_cell + 1
+        };
+        let last_ent_col_excl = if x.enters(x.last_cell, self.columns) {
+            x.last_cell + 1
+        } else {
+            x.last_cell
+        };
+        let first_ent_row = if y.enters(y.first_cell, self.rows) {
+            y.first_cell
+        } else {
+            y.first_cell + 1
+        };
+        let last_ent_row_excl = if y.enters(y.last_cell, self.rows) {
+            y.last_cell + 1
+        } else {
+            y.last_cell
+        };
         for row in y.first_cell..=y.last_cell {
-            let enters_row = y.enters(row, self.rows);
+            let enters_row = row >= first_ent_row && row < last_ent_row_excl;
             let row_offset = row * self.columns;
             for column in x.first_cell..=x.last_cell {
                 let cell = &self.cells[row_offset + column];
                 if cell.max <= max {
                     continue;
                 }
-                if cell.cover > max && enters_row && x.enters(column, self.columns) {
+                if cell.cover > max
+                    && enters_row
+                    && column >= first_ent_col
+                    && column < last_ent_col_excl
+                {
                     max = cell.cover;
-                    if cell.max <= max {
-                        continue;
-                    }
+                }
+                if cell.list_max <= max {
+                    continue;
                 }
                 let mut entry_ix = cell.head;
                 while let Some(entry) = self.entries.get(entry_ix as usize) {

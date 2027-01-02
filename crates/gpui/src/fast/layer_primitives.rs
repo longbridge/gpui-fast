@@ -45,7 +45,7 @@ pub(super) fn push_layer_primitives(scene: &mut Scene, layer: Layer, order: supe
     for range in layer.primitives {
         let mut start = range.start;
         while start < range.end {
-            let len = scene.paint_operations[start..range.end]
+            let mono_len = scene.paint_operations[start..range.end]
                 .iter()
                 .take_while(|op| {
                     matches!(
@@ -54,24 +54,46 @@ pub(super) fn push_layer_primitives(scene: &mut Scene, layer: Layer, order: supe
                     )
                 })
                 .count();
-            if len == 0 {
-                crate::fast::scene::push_layer_primitive(scene, start, order);
-                start += 1;
+            if mono_len > 0 {
+                scene.monochrome_sprites.extend(
+                    scene.paint_operations[start..start + mono_len]
+                        .iter_mut()
+                        .map(|op| {
+                            let PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) = op
+                            else {
+                                unreachable!()
+                            };
+                            sprite.order = order;
+                            *sprite
+                        }),
+                );
+                start += mono_len;
                 continue;
             }
-            scene.monochrome_sprites.extend(
-                scene.paint_operations[start..start + len]
-                    .iter_mut()
-                    .map(|op| {
-                        let PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) = op
-                        else {
-                            unreachable!()
-                        };
-                        sprite.order = order;
-                        *sprite
-                    }),
-            );
-            start += len;
+            let sub_len = scene.paint_operations[start..range.end]
+                .iter()
+                .take_while(|op| {
+                    matches!(op, PaintOperation::Primitive(Primitive::SubpixelSprite(_)))
+                })
+                .count();
+            if sub_len > 0 {
+                scene.subpixel_sprites.extend(
+                    scene.paint_operations[start..start + sub_len]
+                        .iter_mut()
+                        .map(|op| {
+                            let PaintOperation::Primitive(Primitive::SubpixelSprite(sprite)) = op
+                            else {
+                                unreachable!()
+                            };
+                            sprite.order = order;
+                            *sprite
+                        }),
+                );
+                start += sub_len;
+                continue;
+            }
+            crate::fast::scene::push_layer_primitive(scene, start, order);
+            start += 1;
         }
     }
 }

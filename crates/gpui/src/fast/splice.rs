@@ -1234,7 +1234,7 @@ impl Window {
         let mut dependencies = self.rendered_frame.retained.records[previous]
             .dependencies
             .written_up_to(writes_now);
-        dependencies.states = kept_states;
+        dependencies = dependencies.with_states(kept_states);
         // Advance only the aggregate; each view keeps its own read checkpoint.
         dependencies.updates = entity_updates;
         for gap in &gaps {
@@ -1475,15 +1475,14 @@ impl Window {
         let [layout_writes, prepaint_writes] = gap_writes;
         let writes_now = cx.entities.write_generation();
         let record = &mut self.next_frame.retained.records[*index];
-        record.own_dependencies = record
-            .own_dependencies
-            .written_up_to(layout_writes.start)
-            .with_own_writes(layout_writes.start, layout_writes.end)
-            .with_own_writes(prepaint_writes.start, prepaint_writes.end)
-            .with_own_writes(writes_before, writes_now);
-        record.dependencies = record
+        let mut own_dependencies = record.own_dependencies.written_up_to(layout_writes.start);
+        own_dependencies.add_own_writes(layout_writes.start, layout_writes.end);
+        own_dependencies.add_own_writes(prepaint_writes.start, prepaint_writes.end);
+        own_dependencies.add_own_writes(writes_before, writes_now);
+        record.own_dependencies = own_dependencies;
+        record
             .dependencies
-            .with_own_writes(writes_before, writes_now);
+            .add_own_writes(writes_before, writes_now);
         record.paint_range = start..end;
         record.paint = PaintStatus::Painted { source: None };
         record.hover_dependencies = hovers.into();

@@ -1315,16 +1315,13 @@ fn row_changed(
     source: Option<&invalidate::ScrollSource>,
     owner_writes: Option<&Range<u64>>,
 ) -> bool {
-    let masked;
-    let dependencies = match owner_writes {
-        Some(writes) => {
-            masked = row.dependencies.with_own_writes(writes.start, writes.end);
-            &masked
-        }
-        None => &row.dependencies,
-    };
-    invalidate::row_changed(window, cx, dependencies, source)
-        || invalidate::views_notified(window, &row.views)
+    invalidate::row_changed(
+        window,
+        cx,
+        &row.dependencies,
+        source,
+        owner_writes.map(|writes| (writes.start, writes.end)),
+    ) || invalidate::views_notified(window, &row.views)
 }
 
 /// Whether the view `view` is drawn in a row the layer of the list `id`
@@ -3134,10 +3131,10 @@ pub(crate) fn paint_row(
 /// shown again for it, and marked the rows held besides to be before they
 /// show.
 fn handed_since(old: &RenderDependencies, now: &RenderDependencies) -> RenderDependencies {
-    RenderDependencies {
-        entities: crate::fast::dependencies::merge_sorted(&old.entities, &now.entities),
-        ..now.clone()
-    }
+    now.with_entities(crate::fast::dependencies::merge_sorted(
+        &old.entities,
+        &now.entities,
+    ))
 }
 
 /// Marks `row`, which the layer holds at `ix` and `frame` kept, rendered
@@ -3369,14 +3366,14 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         // So is what the row renderer wrote and notified rendering the rows,
         // which they read after it did: a list handing a row's view what it
         // draws, and notifying it, as it renders the row.
-        let mut dependencies = prepaint_writes
+        let mut dependencies = frame.dependencies.entities_only(read);
+        for &(since, now) in prepaint_writes
             .iter()
             .chain([&span.writes])
             .chain(frame.rendering.as_ref().map(|rendering| &rendering.writes))
-            .fold(
-                frame.dependencies.entities_only(read),
-                |dependencies, (since, now)| dependencies.with_own_writes(*since, *now),
-            );
+        {
+            dependencies.add_own_writes(since, now);
+        }
         if let Some(rendering) = &frame.rendering {
             dependencies.updates = dependencies.updates.max(rendering.updates);
         }

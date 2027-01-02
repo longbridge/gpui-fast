@@ -13,6 +13,7 @@
 
 use crate::key_dispatch::{DispatchNode, DispatchNodeId, DispatchTree};
 use crate::{EntityId, FocusId};
+use smallvec::SmallVec;
 use std::{mem, ops::Range};
 
 /// A dispatch node's list of listeners. Nearly every node has none: as a
@@ -47,6 +48,7 @@ pub(crate) fn copy_nodes(
     let mut still_open = open_len;
 
     let mut contains_focus = false;
+    let mut cached_view: Option<(Option<DispatchNodeId>, Option<EntityId>)> = None;
     target.nodes.reserve(range.len());
     for index in range.clone() {
         let node = &mut source.nodes[index];
@@ -82,9 +84,20 @@ pub(crate) fn copy_nodes(
         }
         // `DispatchTree::set_view_id` only marks a node whose view is not
         // already the innermost one around it.
-        let view_id = node
-            .view_id
-            .filter(|&view_id| innermost_view(target, parent) != Some(view_id));
+        let view_id = match node.view_id {
+            Some(vid) => {
+                let inner = match cached_view {
+                    Some((cached_parent, view)) if cached_parent == parent => view,
+                    _ => {
+                        let view = innermost_view(target, parent);
+                        cached_view = Some((parent, view));
+                        view
+                    }
+                };
+                if inner != Some(vid) { Some(vid) } else { None }
+            }
+            None => None,
+        };
         if let Some(view_id) = view_id {
             target.view_node_ids.insert(view_id, id);
         }
@@ -110,7 +123,7 @@ pub(crate) fn copy_nodes(
     }
     let end = target.nodes.len();
     if end > start {
-        let mut chain = Vec::new();
+        let mut chain = SmallVec::<[DispatchNodeId; 16]>::new();
         let mut node = Some(DispatchNodeId(end - 1));
         while let Some(id) = node.filter(|id| id.0 >= start) {
             chain.push(id);
