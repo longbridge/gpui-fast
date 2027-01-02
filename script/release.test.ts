@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { writeReadme } from "./prepare-release";
+import { lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { adaptToReleasedWgpu, dependency } from "./prepare-release";
@@ -166,6 +167,28 @@ test("Cargo can update only gpui-fast while its platform remains locked", () => 
     expect(versions("gpui-fast-macros")).toEqual(["0.1.6"]);
     expect(versions("gpui-fast-platform")).toEqual(["0.1.5"]);
     cargo("check", "--locked");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The self-hosted Windows runner may not create symbolic links.
+test.skipIf(process.platform === "win32")("each prepared crate gets its own README and the linked one stays unchanged", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "gpui-fast-readme-"));
+  const shared = resolve(root, "README.md");
+  try {
+    writeFileSync(shared, "# GPUI Fast\n");
+    for (const crate of ["gpui", "gpui_platform"]) {
+      mkdirSync(resolve(root, crate));
+      symlinkSync(shared, resolve(root, crate, "README.md"));
+      writeReadme(resolve(root, crate), fastName(crate), "0.1.6", config.repository);
+    }
+    for (const crate of ["gpui", "gpui_platform"]) {
+      const readme = resolve(root, crate, "README.md");
+      expect(lstatSync(readme).isSymbolicLink()).toBe(false);
+      expect(readFileSync(readme, "utf8")).toStartWith(`# ${fastName(crate)}\n`);
+    }
+    expect(readFileSync(shared, "utf8")).toBe("# GPUI Fast\n");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
