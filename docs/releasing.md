@@ -93,6 +93,10 @@ Versions already published with exact sibling requirements cannot be changed.
 Consumers must first update the full `gpui-fast-*` set to a release using caret
 requirements before subsequent core-only updates can work.
 
+`gpui-fast` and the crates built on it declare `rust_version` from
+`release.toml` as their `rust-version`. Raise it when they start to need a newer
+Rust, for example after an upstream sync.
+
 Applications should alias the released libraries to their original names:
 
 ```toml

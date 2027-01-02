@@ -2,11 +2,17 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { adaptToReleasedWgpu, dependency } from "./prepare-release";
+import { adaptToReleasedWgpu, dependency, usesGpui } from "./prepare-release";
 import { validate } from "./publish-release";
-import { fastName, readConfig, readToml } from "./release-common";
+import { ROOT, fastName, readConfig, readToml } from "./release-common";
 
 const config = readConfig();
+
+test("every published crate but the macros and the scheduler needs the Rust that gpui needs", () => {
+  const others = config.crates.filter(crate =>
+    !usesGpui(crate, readToml(resolve(ROOT, "crates", crate, "Cargo.toml"))));
+  expect(others).toEqual(["gpui_scheduler", "gpui_macros"]);
+});
 
 test("publication validates caret sibling requirements and rejects exact pins", () => {
   const root = mkdtempSync(resolve(tmpdir(), "gpui-fast-validate-"));

@@ -8,6 +8,7 @@ export const DEST = resolve(ROOT, "target/release-workspace");
 export interface ReleaseConfig {
   upstream_version: string;
   repository: string;
+  rust_version: string;
   windows_capture_version: string;
   wgpu_version: string;
   xim_version: string;
