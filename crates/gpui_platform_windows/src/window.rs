@@ -71,6 +71,7 @@ pub(crate) struct WindowsWindowState {
     pub(crate) last_visibility: Cell<Option<WindowVisibility>>,
     pub(crate) fast_teardown: crate::fast::teardown::Teardown,
     pub(crate) fast_resize_background: crate::fast::resize_background::ResizeBackground,
+    pub(crate) fast_backdrop: crate::fast::backdrop::BackdropFrame,
     pub(crate) direct_manipulation: DirectManipulationHandler,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
@@ -92,7 +93,7 @@ pub(crate) struct WindowsWindowState {
     pub(crate) display: Cell<WindowsDisplay>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
-    fullscreen: Cell<Option<StyleAndBounds>>,
+    pub(crate) fullscreen: Cell<Option<StyleAndBounds>>,
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
@@ -120,7 +121,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
-    windows_build_number: u32,
+    pub(crate) windows_build_number: u32,
 }
 
 impl WindowsWindowState {
@@ -200,6 +201,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             fast_teardown: crate::fast::teardown::Teardown::default(),
             fast_resize_background: Default::default(),
+            fast_backdrop: Default::default(),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
@@ -248,8 +250,14 @@ impl WindowsWindowState {
         };
         (
             calculate_client_rect(
-                placement.rcNormalPosition,
-                &self.border_offset,
+                crate::fast::backdrop::effective_normal_rect(
+                    &self.fast_backdrop,
+                    placement.rcNormalPosition,
+                ),
+                &crate::fast::backdrop::windowed_border_offset(
+                    &self.fast_backdrop,
+                    &self.border_offset,
+                ),
                 self.scale_factor.get(),
             ),
             placement.showCmd == SW_SHOWMAXIMIZED.0 as u32,
@@ -404,6 +412,7 @@ impl WindowsWindowInner {
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
         }
+        let _ = crate::fast::backdrop::flush_pending_normal_rect(self);
     }
 
     pub(crate) fn system_settings(&self) -> &WindowsSystemSettings {
@@ -730,7 +739,13 @@ impl PlatformWindow for WindowsWindow {
     fn resize(&mut self, size: Size<Pixels>) {
         let hwnd = self.inner.hwnd;
         let bounds = gpui::bounds(self.bounds().origin, size).to_device_pixels(self.scale_factor());
-        let rect = calculate_window_rect(bounds, &self.state.border_offset);
+        let rect = calculate_window_rect(
+            bounds,
+            &crate::fast::backdrop::windowed_border_offset(
+                &self.state.fast_backdrop,
+                &self.state.border_offset,
+            ),
+        );
 
         self.inner
             .executor
@@ -988,6 +1003,7 @@ impl PlatformWindow for WindowsWindow {
                 dwm_set_window_composition_attribute(hwnd, build_number, 4);
             }
         }
+        crate::fast::backdrop::sync_frame(&self.inner, background_appearance);
     }
 
     fn minimize(&self) {
@@ -1570,12 +1586,12 @@ const FRAME_STYLE: WINDOW_STYLE = WINDOW_STYLE(
 const WINDOWED_STYLE: WINDOW_STYLE = WINDOW_STYLE(FRAME_STYLE.0 | WS_POPUP.0);
 
 #[derive(Copy, Clone)]
-struct StyleAndBounds {
-    style: WINDOW_STYLE,
-    x: i32,
-    y: i32,
-    cx: i32,
-    cy: i32,
+pub(crate) struct StyleAndBounds {
+    pub(crate) style: WINDOW_STYLE,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) cx: i32,
+    pub(crate) cy: i32,
 }
 
 #[repr(C)]

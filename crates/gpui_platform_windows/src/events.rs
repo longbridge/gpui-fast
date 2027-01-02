@@ -106,6 +106,7 @@ impl WindowsWindowInner {
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
+            WM_SIZING => crate::fast::backdrop::on_sizing(self),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
@@ -221,7 +222,10 @@ impl WindowsWindowInner {
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
         let min_size = self.state.min_size?;
         let scale_factor = self.state.scale_factor.get();
-        let boarder_offset = &self.state.border_offset;
+        let boarder_offset = crate::fast::backdrop::windowed_border_offset(
+            &self.state.fast_backdrop,
+            &self.state.border_offset,
+        );
 
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
@@ -242,6 +246,10 @@ impl WindowsWindowInner {
         // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
         if wparam.0 == SIZE_MINIMIZED as usize {
             crate::fast::minimize_restore::on_minimized(self);
+            return Some(0);
+        }
+
+        if crate::fast::backdrop::flush_pending_normal_rect(self) {
             return Some(0);
         }
 
@@ -278,6 +286,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
+        crate::fast::backdrop::on_enter_size_move(self);
         unsafe {
             let ret = SetTimer(
                 Some(handle),
@@ -299,6 +308,7 @@ impl WindowsWindowInner {
         unsafe {
             KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
         }
+        crate::fast::backdrop::on_exit_size_move(self);
         None
     }
 
@@ -816,6 +826,9 @@ impl WindowsWindowInner {
         if !self.hide_title_bar || self.state.is_fullscreen() {
             return None;
         }
+        if let Some(result) = crate::fast::backdrop::calc_client_size(self) {
+            return Some(result);
+        }
 
         unsafe {
             let rect = if wparam.0 == 0 {
@@ -1068,6 +1081,12 @@ impl WindowsWindowInner {
 
         if !self.is_resizable || self.state.is_maximized() {
             return drag_area;
+        }
+
+        if let Some(hit) =
+            crate::fast::backdrop::hit_test_resize_border(self, handle, lparam, drag_area)
+        {
+            return hit;
         }
 
         // With a custom title bar, ask the system theme where the resize border is
