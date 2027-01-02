@@ -39,6 +39,20 @@ struct Rect<U> {
     max_y: U,
 }
 
+/// Makes room in a full `vec` for a quarter more. It is kept as large as its
+/// fullest frame, and doubling would leave up to half of that unused.
+#[inline(always)]
+fn make_room<T>(vec: &mut Vec<T>) {
+    #[cold]
+    #[inline(never)]
+    fn grow<T>(vec: &mut Vec<T>) {
+        vec.reserve_exact((vec.len() / 4).max(32));
+    }
+    if vec.len() == vec.capacity() {
+        grow(vec);
+    }
+}
+
 impl<U> Rect<U>
 where
     U: Clone + Debug + Default + PartialOrd + Add<U, Output = U>,
@@ -454,6 +468,7 @@ where
                         }
                     };
                     let entry = self.entries.len() as u32;
+                    make_room(&mut self.entries);
                     self.entries.push(Entry {
                         rect: rect.clone(),
                         order,
@@ -556,6 +571,7 @@ where
     pub fn insert(&mut self, new_bounds: Bounds<U>) -> u32 {
         if self.replaying {
             if let Some(ordering) = self.replay(&new_bounds) {
+                make_room(&mut self.recorded);
                 self.recorded.push((new_bounds, ordering));
                 return ordering;
             }
@@ -600,6 +616,7 @@ where
         if self.max.as_ref().is_none_or(|(_, max)| *max < ordering) {
             self.max = Some((rect, ordering));
         }
+        make_room(&mut self.recorded);
         self.recorded.push((new_bounds, ordering));
         ordering
     }
