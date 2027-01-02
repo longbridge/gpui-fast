@@ -16,6 +16,18 @@ export function versionFromTag(tag: string): string {
   return tag.slice(1);
 }
 
+/** Gives a prepared crate its own README, replacing the copied link to the repository's. */
+export function writeReadme(dir: string, name: string, version: string, repository: string): void {
+  const path = resolve(dir, "README.md");
+  // Writing through the link would overwrite the repository's README instead.
+  rmSync(path, { force: true });
+  writeFileSync(path,
+    `# ${name}\n\nGPUI with gpui-fast rendering and layout optimizations.\n\n`
+    + `Source and documentation: [${repository}](${repository}).\n\n`
+    + "Forked from Zed's GPUI; distributed under Apache-2.0.\n\n"
+    + `Use the core as \`gpui = { package = "gpui-fast", version = "${version}" }\` to preserve paths emitted by its macros.\n`);
+}
+
 /** The official GPUI crate on crates.io that a shared upstream crate is published as. */
 export function upstreamName(name: string): string {
   // gpui_util is distinct from Zed's util crate; the others gain the `gpui_` prefix.
@@ -130,11 +142,7 @@ export function prepare(config: ReleaseConfig, version: string, dest = DEST): vo
     const notices = [resolve(ROOT, "NOTICE"), resolve(source, "NOTICE")]
       .filter(existsSync).map(path => readFileSync(path, "utf8"));
     if (notices.length) writeFileSync(resolve(target, "NOTICE"), notices.join("\n\n"));
-    writeFileSync(resolve(target, "README.md"),
-      `# ${fastName(name)}\n\nGPUI with gpui-fast rendering and layout optimizations.\n\n`
-      + `Source and documentation: [${config.repository}](${config.repository}).\n\n`
-      + "Forked from Zed's GPUI; distributed under Apache-2.0.\n\n"
-      + `Use the core as \`gpui = { package = "gpui-fast", version = "${version}" }\` to preserve paths emitted by its macros.\n`);
+    writeReadme(target, fastName(name), version, config.repository);
   }
 
   // gpui_platform_apple finds gpui's sources through gpui's `links` metadata
