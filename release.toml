@@ -3,6 +3,9 @@
 # release on crates.io (gpui_util, gpui_sum_tree, gpui_refineable, ...).
 upstream_version = "0.3.0"
 repository = "https://github.com/longbridge/gpui-fast"
+# Lowest Rust that compiles `gpui` and the crates built on it: `gpui` uses
+# `std::mem::DropGuard`, stable since 1.100.
+rust_version = "1.100"
 # zed-scap's Windows backend requires the five-argument capture settings API.
 windows_capture_version = "=1.4.2"
 # Upstream depends on registry wgpu; releases use the same version.

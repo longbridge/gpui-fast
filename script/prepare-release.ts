@@ -70,6 +70,12 @@ export function adaptToReleasedWgpu(source: string): string {
   return adapted;
 }
 
+/** Whether a crate is `gpui` or depends on it on some target, and so needs the Rust that `gpui` needs. */
+export function usesGpui(name: string, manifest: Manifest): boolean {
+  const groups = [manifest, ...Object.values(manifest.target ?? {})] as Manifest[];
+  return name === "gpui" || groups.some(group => group.dependencies?.gpui);
+}
+
 export function prepare(config: ReleaseConfig, version: string, dest = DEST): void {
   versionFromTag("v" + version);
   const workspace = readToml(resolve(ROOT, "Cargo.toml")).workspace;
@@ -100,6 +106,7 @@ export function prepare(config: ReleaseConfig, version: string, dest = DEST): vo
     // about (`cargo::redundant_homepage`), and upstream's points at gpui.rs.
     delete pkg.homepage;
     delete pkg.metadata;
+    if (usesGpui(name, manifest)) pkg["rust-version"] = config.rust_version;
     manifest.lib.name = name;
     for (const field of ["lints", "example", "bench", "test", "dev-dependencies"]) delete manifest[field];
     // Published crates have no workspace to inherit lints from; keep its rustc
