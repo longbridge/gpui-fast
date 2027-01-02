@@ -26,10 +26,11 @@ use crate::{
             record::LayerRecord,
             scene::{
                 LayerContent, LayerFrame, LayerKey, decode_layer_tile, insert_clipped,
-                layer_tile_id, layer_tile_texture_id, translate_primitive, visible_bounds,
+                layer_tile_id, layer_tile_texture_id, visible_bounds,
             },
             tiles::{dirty_tiles, tile_hashes},
         },
+        timed_sprites,
     },
     point,
     scene::{PaintOperation, Primitive},
@@ -51,8 +52,9 @@ pub(crate) struct Painting {
     /// the overscan around it, within the content.
     pub(crate) painted_region: Bounds<Pixels>,
     /// While the content paints, the frame's scene, swapped out for the
-    /// layer's; otherwise the layer's scene, in window space.
-    pub(crate) scene: Scene,
+    /// layer's; otherwise the layer's scene, in window space. None for a list
+    /// with no rows to paint, and boxed, as a list moves this on every frame.
+    pub(crate) scene: Option<Box<Scene>>,
     /// The offset the content is painted at, snapped.
     pub(crate) scroll_offset: Point<Pixels>,
     /// The layer's translation, `scroll_offset` in whole device pixels.
@@ -256,7 +258,7 @@ fn begin_scrolling_children(
                 id: id.clone(),
                 viewport,
                 painted_region,
-                scene: Scene::default(),
+                scene: None,
                 scroll_offset,
                 translation: translation(window, scroll_offset),
                 prepaint_range: start.clone()..start,
@@ -495,11 +497,11 @@ pub(crate) fn composite_at(
             // content is drawn into the frame, and painted afresh next time.
             let record = layer.record.take().expect("checked above");
             crate::fast::layers::policy::defer_unbaked(window, id);
-            draw_into_frame(window, record.content.operations(), translation);
+            draw_into_frame(window, &record.content, None, translation);
             let viewports = viewports(window);
             insert_overlay(
                 &mut window.next_frame.scene,
-                &record.overlay,
+                &record,
                 translation,
                 viewports,
             );
@@ -534,7 +536,7 @@ pub(crate) fn insert_layer(
             origin: viewport.origin - translation,
             size: viewport.size,
         };
-        draw_into_frame(window, content.operations_over(in_content), translation);
+        draw_into_frame(window, &content, Some(in_content), translation);
         let stats = &mut window.layout_engine.as_mut().unwrap().retention.stats;
         stats.layer_frames_composited += 1;
         policy::note_work(window, id, 0.);
@@ -542,17 +544,12 @@ pub(crate) fn insert_layer(
     }
     if record.has_paths {
         let content = record.content.clone();
-        draw_into_frame(window, content.operations(), translation);
+        draw_into_frame(window, &content, None, translation);
         return;
     }
     let viewports = viewports(window);
     insert_tile_quads(&mut window.next_frame.scene, layer, viewport, translation);
-    insert_overlay(
-        &mut window.next_frame.scene,
-        &record.overlay,
-        translation,
-        viewports,
-    );
+    insert_overlay(&mut window.next_frame.scene, record, translation, viewports);
     let stats = &mut window.layout_engine.as_mut().unwrap().retention.stats;
     stats.layer_frames_composited += 1;
     stats.tiles_dirtied += dirtied as u64;
@@ -639,12 +636,19 @@ pub(crate) fn insert_tile_quads(
 /// so that it is drawn over them (see `fast::layers::overlay`).
 fn insert_overlay(
     scene: &mut Scene,
-    overlay: &[Primitive],
+    record: &LayerRecord,
     translation: Point<ScaledPixels>,
     viewports: Viewports,
 ) {
-    for primitive in overlay {
-        insert_clipped(scene, primitive, translation, &viewports);
+    let overlay = &record.overlay;
+    for primitive in overlay.iter() {
+        timed_sprites::insert_clipped(
+            scene,
+            primitive,
+            &overlay.animations,
+            translation,
+            &viewports,
+        );
     }
 }
 
@@ -653,8 +657,8 @@ fn insert_overlay(
 /// primitive's but a path's, and on [`snap_path`]'s grid, as
 /// `Window::paint_path` takes it, for paths.
 #[derive(Clone, Copy)]
-pub(super) struct Viewports {
-    pub(super) snapped: Bounds<ScaledPixels>,
+pub(crate) struct Viewports {
+    pub(crate) snapped: Bounds<ScaledPixels>,
     pub(super) exact: Bounds<ScaledPixels>,
 }
 
@@ -823,17 +827,43 @@ pub(crate) fn replay_layers(scene: &mut Scene, range: Range<usize>, previous: &S
 /// Draws the primitives of `content`, moved by `delta` into window space,
 /// straight into the frame, clipped to the viewport, the current content
 /// mask: what painting the content into the frame would have drawn.
-pub(crate) fn draw_into_frame<'a>(
+///
+/// `over` is the part of the content that shows, if the rest is left out.
+pub(crate) fn draw_into_frame(
     window: &mut Window,
-    operations: impl IntoIterator<Item = &'a PaintOperation>,
+    content: &LayerContent,
+    over: Option<Bounds<ScaledPixels>>,
     delta: Point<ScaledPixels>,
 ) {
     let viewports = viewports(window);
-    let viewport = viewports.snapped;
     let scene = &mut window.next_frame.scene;
+    for part in content.parts_over(over) {
+        let (mut rest, animations) = (part.operations(), part.animations());
+        loop {
+            let (still, moving) = timed_sprites::split_at_moving(rest, animations);
+            // Called only here, which keeps it inlined in the loop.
+            draw_operations(scene, still, delta, &viewports);
+            let Some((sprite, animation, after)) = moving else {
+                break;
+            };
+            timed_sprites::insert_sprite_clipped(scene, sprite, animation, delta, &viewports);
+            rest = after;
+        }
+    }
+}
+
+/// Draws `operations`, none of them a sprite that moves, into `scene`.
+#[inline]
+fn draw_operations(
+    scene: &mut Scene,
+    operations: &[PaintOperation],
+    delta: Point<ScaledPixels>,
+    viewports: &Viewports,
+) {
+    let viewport = viewports.snapped;
     // A split quad's pieces are inserted together, as they were painted.
     let mut quads = crate::fast::scene::QuadRun::default();
-    let mut operations = operations.into_iter().peekable();
+    let mut operations = operations.iter().peekable();
     while let Some(operation) = operations.next() {
         if let PaintOperation::Primitive(Primitive::Quad(quad)) = operation {
             let mut quad = *quad;
@@ -847,7 +877,7 @@ pub(crate) fn draw_into_frame<'a>(
         match operation {
             PaintOperation::Primitive(primitive) => {
                 if !scene.insert_text_run(primitive, &mut operations, delta, viewport) {
-                    insert_clipped(scene, primitive, delta, &viewports);
+                    insert_clipped(scene, primitive, delta, viewports);
                 }
             }
             PaintOperation::StartLayer(bounds) => {
@@ -884,7 +914,10 @@ fn repaint(
     window.content_mask_stack.push(ContentMask {
         bounds: painting.painted_region,
     });
-    mem::swap(&mut window.next_frame.scene, &mut painting.scene);
+    mem::swap(
+        &mut window.next_frame.scene,
+        painting.scene.get_or_insert_default(),
+    );
     let paint_start = window.paint_index();
     window.take_hover_reads();
     let hovers_start = window.retained_state.hover_dependencies.len();
@@ -902,7 +935,10 @@ fn repaint(
     window.take_hover_reads();
     let hovers: Rc<[_]> = window.retained_state.hover_dependencies[hovers_start..].into();
     let paint_end = window.paint_index();
-    mem::swap(&mut window.next_frame.scene, &mut painting.scene);
+    mem::swap(
+        &mut window.next_frame.scene,
+        painting.scene.get_or_insert_default(),
+    );
     window.content_mask_stack.pop();
 
     let scale_factor = window.scale_factor();
@@ -911,17 +947,18 @@ fn repaint(
         ScaledPixels(-translation.x.0),
         ScaledPixels(-translation.y.0),
     );
-    let content = translated_scene(&painting.scene, to_content);
+    let content = translated_scene(painting.scene.get_or_insert_default(), to_content);
     let region = painting.painted_region.scale(scale_factor);
     let region = Bounds {
         origin: region.origin + to_content,
         size: region.size,
     };
     let (content, overlay) = crate::fast::layers::overlay::lift(content);
-    let has_paths = content
-        .paint_operations
-        .iter()
-        .any(|operation| matches!(operation, PaintOperation::Primitive(Primitive::Path(_))));
+    let has_paths = !content.animations.is_empty()
+        || content
+            .paint_operations
+            .iter()
+            .any(|operation| matches!(operation, PaintOperation::Primitive(Primitive::Path(_))));
     let mut visible = painting.viewport.scale(scale_factor);
     visible.origin += to_content;
     let mut rendered_work = 0;
@@ -1089,7 +1126,7 @@ pub(crate) fn translated_scene(scene: &Scene, delta: Point<ScaledPixels>) -> Sce
     for operation in &scene.paint_operations {
         match operation {
             PaintOperation::Primitive(primitive) => {
-                translated.insert_primitive(translate_primitive(primitive, delta))
+                timed_sprites::insert_moved(&mut translated, primitive, &scene.animations, delta)
             }
             PaintOperation::StartLayer(bounds) => translated.push_layer(Bounds {
                 origin: bounds.origin + delta,

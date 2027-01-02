@@ -77,6 +77,17 @@ pub(super) fn push_layer_primitives(scene: &mut Scene, layer: Layer, order: supe
 }
 
 impl Scene {
+    /// Notes a primitive of `kind` that draws over `bounds`, about to be
+    /// pushed to the paint operations, in the open layer or the row being
+    /// recorded, which orders it later. Returns whether there is one.
+    pub(crate) fn record_in_layer(
+        &mut self,
+        kind: PrimitiveKind,
+        bounds: Bounds<ScaledPixels>,
+    ) -> bool {
+        record(self, kind, bounds)
+    }
+
     pub(crate) fn insert_text_run<'a>(
         &mut self,
         first: &Primitive,
@@ -175,7 +186,9 @@ impl Scene {
             self.paint_operations
                 .push(PaintOperation::Primitive(primitive));
         } else {
-            self.try_insert_primitive(primitive);
+            let index = self.paint_operations.len();
+            let order = crate::fast::beyond_window::bands::order(self, clipped, index);
+            self.fast_push_painted(primitive, order);
         }
     }
 }

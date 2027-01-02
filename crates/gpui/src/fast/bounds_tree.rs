@@ -39,6 +39,20 @@ struct Rect<U> {
     max_y: U,
 }
 
+/// Makes room in a full `vec` for a quarter more. It is kept as large as its
+/// fullest frame, and doubling would leave up to half of that unused.
+#[inline(always)]
+fn make_room<T>(vec: &mut Vec<T>) {
+    #[cold]
+    #[inline(never)]
+    fn grow<T>(vec: &mut Vec<T>) {
+        vec.reserve_exact((vec.len() / 4).max(32));
+    }
+    if vec.len() == vec.capacity() {
+        grow(vec);
+    }
+}
+
 impl<U> Rect<U>
 where
     U: Clone + Debug + Default + PartialOrd + Add<U, Output = U>,
@@ -128,7 +142,7 @@ where
     /// Row by row.
     cells: Vec<Cell>,
     /// Every cell's list, linked through `next`.
-    entries: Vec<Entry<U>>,
+    entries: Vec<Entry>,
     /// Bounds without a positive width and height. Such bounds may still
     /// meet others, `intersects` being what it is, but have no cells.
     degenerate: Vec<(Rect<U>, u32)>,
@@ -157,12 +171,11 @@ impl Cell {
 }
 
 #[derive(Clone, Debug)]
-struct Entry<U>
-where
-    U: Clone + Debug + Default + PartialEq,
-{
-    rect: Rect<U>,
-    order: u32,
+struct Entry {
+    /// The place of its bounds and their ordering in [`BoundsTree::recorded`],
+    /// rather than a copy of them: bounds have an entry in every cell they
+    /// reach into.
+    recorded: u32,
     /// The greatest ordering of this entry and every one after it in its
     /// list, so a search stops as soon as the rest can't raise its result.
     rest_max: u32,
@@ -419,11 +432,11 @@ where
         self.dirty = false;
     }
 
-    fn add_bounds(&mut self, bounds: &Bounds<U>, order: u32) {
+    fn add_bounds(&mut self, bounds: &Bounds<U>, recorded: u32, order: u32) {
         let rect = Rect::from_bounds(bounds);
         if rect.has_area() {
             let spans = self.spans(&rect);
-            self.add_area(&rect, spans, order);
+            self.add_area(spans, recorded, order);
         } else {
             self.add_degenerate(rect, order);
         }
@@ -434,7 +447,7 @@ where
         self.degenerate.push((rect, order));
     }
 
-    fn add_area(&mut self, rect: &Rect<U>, (x, y): (Span, Span), order: u32) {
+    fn add_area(&mut self, (x, y): (Span, Span), recorded: u32, order: u32) {
         self.dirty = true;
         for row in y.first_cell..=y.last_cell {
             let covers_row = y.covers(row, self.rows);
@@ -454,9 +467,9 @@ where
                         }
                     };
                     let entry = self.entries.len() as u32;
+                    make_room(&mut self.entries);
                     self.entries.push(Entry {
-                        rect: rect.clone(),
-                        order,
+                        recorded,
                         rest_max,
                         next: cell.head,
                     });
@@ -474,7 +487,14 @@ where
     /// the query reaches into its interior. A bounds that covers a cell whole
     /// meets every query that reaches into its interior, so the cell's cover
     /// counts there without looking at the bounds.
-    fn max_intersecting(&self, query: &Rect<U>, (x, y): (Span, Span)) -> u32 {
+    ///
+    /// `recorded` is what the entries were added from.
+    fn max_intersecting(
+        &self,
+        recorded: &[(Bounds<U>, u32)],
+        query: &Rect<U>,
+        (x, y): (Span, Span),
+    ) -> u32 {
         let mut max = 0;
         for (rect, order) in &self.degenerate {
             if *order > max && rect.intersects(query) {
@@ -500,8 +520,9 @@ where
                     if entry.rest_max <= max {
                         break;
                     }
-                    if entry.order > max && entry.rect.intersects(query) {
-                        max = entry.order;
+                    let (bounds, order) = &recorded[entry.recorded as usize];
+                    if *order > max && Rect::from_bounds(bounds).intersects(query) {
+                        max = *order;
                     }
                     entry_ix = entry.next;
                 }
@@ -556,6 +577,7 @@ where
     pub fn insert(&mut self, new_bounds: Bounds<U>) -> u32 {
         if self.replaying {
             if let Some(ordering) = self.replay(&new_bounds) {
+                make_room(&mut self.recorded);
                 self.recorded.push((new_bounds, ordering));
                 return ordering;
             }
@@ -571,17 +593,19 @@ where
             {
                 *max
             } else {
-                self.grid.max_intersecting(&rect, spans)
+                self.grid.max_intersecting(&self.recorded, &rect, spans)
             };
             let ordering = max_order + 1;
             if let Some((columns, rows)) = self.grid.needs_edges(spans.0.end, spans.1.end) {
                 self.grid.resize(columns, rows);
-                for (recorded, recorded_ordering) in &self.recorded {
-                    self.grid.add_bounds(recorded, *recorded_ordering);
+                for (ix, (recorded, recorded_ordering)) in self.recorded.iter().enumerate() {
+                    self.grid
+                        .add_bounds(recorded, ix as u32, *recorded_ordering);
                 }
                 spans = self.grid.spans(&rect);
             }
-            self.grid.add_area(&rect, spans, ordering);
+            self.grid
+                .add_area(spans, self.recorded.len() as u32, ordering);
             ordering
         } else {
             let max_order = if let Some((max_rect, max)) = &self.max
@@ -600,6 +624,7 @@ where
         if self.max.as_ref().is_none_or(|(_, max)| *max < ordering) {
             self.max = Some((rect, ordering));
         }
+        make_room(&mut self.recorded);
         self.recorded.push((new_bounds, ordering));
         ordering
     }
@@ -718,11 +743,11 @@ where
         if size != (self.grid.columns, self.grid.rows) {
             self.grid.resize(size.0, size.1);
         }
-        for (bounds, ordering) in &self.recorded {
+        for (ix, (bounds, ordering)) in self.recorded.iter().enumerate() {
             let rect = Rect::from_bounds(bounds);
             if rect.has_area() {
                 let spans = self.grid.spans(&rect);
-                self.grid.add_area(&rect, spans, *ordering);
+                self.grid.add_area(spans, ix as u32, *ordering);
             } else {
                 self.grid.add_degenerate(rect.clone(), *ordering);
             }

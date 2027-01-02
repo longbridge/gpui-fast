@@ -242,8 +242,8 @@ impl InteractiveElement for Svg {
 /// A transformation to apply to an SVG element.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transformation {
-    scale: Size<f32>,
-    translate: Point<Pixels>,
+    pub(crate) scale: Size<f32>,
+    pub(crate) translate: Point<Pixels>,
     rotate: Radians,
     alpha: f32,
 }
@@ -374,8 +374,8 @@ impl Easing {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimedTransformation {
     period: Duration,
-    from: Transformation,
-    to: Transformation,
+    pub(crate) from: Transformation,
+    pub(crate) to: Transformation,
     scale_easing: Easing,
     translation_easing: Easing,
     rotation_easing: Easing,
@@ -480,6 +480,9 @@ impl TimedTransformation {
     }
 
     /// The transformation `elapsed` time after the animation clock started.
+    // fast::timed_sprites calls it too, which must not take it out of line in
+    // the loop that moves every sprite before each present.
+    #[inline(always)]
     pub(crate) fn at(&self, elapsed: Duration) -> Transformation {
         let period_nanos = self.period.as_nanos();
         if period_nanos == 0 {

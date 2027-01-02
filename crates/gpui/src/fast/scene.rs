@@ -252,7 +252,7 @@ fn sprite_order(keys: &[u64], range: SpriteRange, counts: &mut Vec<u32>, order: 
 /// its key on every comparison. Sprites already in that order are left as they
 /// are.
 #[inline(never)]
-fn sort_sprites<T: Clone>(
+fn sort_sprites<T: Copy>(
     items: &mut Vec<T>,
     permutation: &mut Permutation,
     gathered: &mut Vec<T>,
@@ -276,13 +276,16 @@ fn sort_sprites<T: Clone>(
             if !keys.is_sorted() {
                 if let Some(range) = range {
                     sprite_order(keys, range, counts, order);
-                    gather(items, order.iter().copied(), gathered);
+                    let set_index = |order: &mut u32, ix| *order = ix as u32;
+                    gather_sprites(items, order, |&ix| ix as usize, set_index, gathered);
                     return;
                 }
                 keys.sort_unstable();
-                gather(
+                gather_sprites(
                     items,
-                    keys.iter().map(|&key| u32::from(key as u16)),
+                    keys,
+                    |&key| usize::from(key as u16),
+                    |key, ix| *key = ix as u64,
                     gathered,
                 );
             }
@@ -305,7 +308,54 @@ fn sort_sprites<T: Clone>(
     }
     packing.for_each(drop);
     keys.sort_unstable_by_key(wide_key);
-    gather(items, keys.iter().map(|key| key[0] as u32), gathered);
+    gather_sprites(
+        items,
+        keys,
+        |key| key[0] as u32 as usize,
+        |key, ix| key[0] = ix as u64,
+        gathered,
+    );
+}
+
+/// How many sprites are worth gathering in place. Fewer are faster copied, and
+/// their copy is small.
+const MIN_GATHERED_IN_PLACE: usize = 128;
+
+/// Puts the sprite at the index `order[i]` holds at place `i`. `order` is left
+/// unspecified.
+///
+/// Many are moved without a second copy of them all, each once and straight to
+/// its place: one is taken out, the sprite that belongs there moves in, the one
+/// that belongs where that was follows, until the one taken out fills the last
+/// place. A place that is filled holds its own index from then on.
+#[inline]
+fn gather_sprites<T: Copy, K>(
+    items: &mut Vec<T>,
+    order: &mut [K],
+    index: impl Fn(&K) -> usize,
+    set_index: impl Fn(&mut K, usize),
+    gathered: &mut Vec<T>,
+) {
+    if order.len() < MIN_GATHERED_IN_PLACE {
+        gather(items, order.iter().map(|key| index(key) as u32), gathered);
+        return;
+    }
+    for start in 0..order.len() {
+        let mut from = index(&order[start]);
+        if from == start {
+            continue;
+        }
+        let taken = items[start];
+        let mut to = start;
+        while from != start {
+            items[to] = items[from];
+            set_index(&mut order[to], to);
+            to = from;
+            from = index(&order[to]);
+        }
+        items[to] = taken;
+        set_index(&mut order[to], to);
+    }
 }
 
 #[inline]
@@ -715,6 +765,8 @@ mod tests {
                 let integers = if orders <= 256 { 1 } else { 2 };
                 assert_eq!(keys.storage.capacity(), 5000 * integers, "{orders} orders");
                 assert_eq!((order.capacity(), counts.capacity()), (0, 0));
+                // Nor is there a second copy of the sprites.
+                assert_eq!(gathered.capacity(), 0);
             }
         }
     }
@@ -1017,7 +1069,7 @@ pub(crate) fn replay_flat_layer(
             if let PaintOperation::Primitive(primitive) = operation
                 && !clipped_away.contains(&index)
             {
-                scene.fast_push_painted(primitive, order);
+                scene.fast_push_painted(primitive.clone(), order);
             }
         }
     }

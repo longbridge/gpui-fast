@@ -176,6 +176,9 @@ pub(crate) struct SceneClips {
     /// Whether a clip group of the compiled scene, or one nested in it, holds
     /// an animated sprite.
     pub(crate) animated: bool,
+    /// Here because it fits beside the flags: every scene would be larger for
+    /// it anywhere else.
+    pub(crate) animated_to: crate::fast::timed_sprites::AnimatedTo,
     pub(crate) native_batches: Option<Box<super::rounded_clip_scene::NativeBatches>>,
     /// The bounds trees `compile` orders the clip scenes with, kept from one
     /// frame to the next so each is replayed rather than built from scratch.

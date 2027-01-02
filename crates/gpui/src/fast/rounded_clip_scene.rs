@@ -10,7 +10,10 @@
 
 use std::{mem, time::Duration};
 
-use crate::fast::rounded_clip::{ClipOperation, Shape};
+use crate::fast::{
+    rounded_clip::{ClipOperation, Shape},
+    timed_sprites,
+};
 use crate::{
     AtlasTextureId, AtlasTextureKind, AtlasTile, ContentMask, LayerContent, LayerFrame, LayerKey,
     PolychromeSprite, Primitive, Rgba, ScaledPixels, Scene, TileId, bounds_tree::BoundsTree,
@@ -140,9 +143,14 @@ pub(crate) fn compile(scene: &mut Scene) {
                 }
             }
             PaintOperation::Primitive(Primitive::MonochromeSprite(sprite))
-                if stack.len() > 1
-                    && let Some(animation) = animations.get(sprite.animation.0 as usize) =>
+                if let Some(animation) = animations.get(sprite.animation.0 as usize) =>
             {
+                if let [root] = stack.as_mut_slice() {
+                    // The scene keeps its animations, and the sprite's place
+                    // among them.
+                    timed_sprites::try_insert(root, *sprite, animation);
+                    continue;
+                }
                 // Each clip scene moves the sprites it draws.
                 scene.fast_rounded_clip.animated = true;
                 for clip in &mut stack[1..] {

@@ -4,7 +4,7 @@
 
 use crate::{
     AtlasTextureId, AtlasTextureKind, Bounds, Point, Rgba, ScaledPixels, Scene, TileId, point,
-    scene::{PaintOperation, Primitive, TransformationMatrix},
+    scene::{PaintOperation, Primitive, SpriteAnimation, TransformationMatrix},
     size,
 };
 use std::rc::Rc;
@@ -156,6 +156,11 @@ pub(crate) enum LayerPart {
         bounds: Option<Bounds<ScaledPixels>>,
         operations: Rc<Vec<PaintOperation>>,
     },
+    /// A row with sprites that move, and the animations they name.
+    MovingRow {
+        bounds: Option<Bounds<ScaledPixels>>,
+        row: Rc<(Vec<PaintOperation>, Vec<SpriteAnimation>)>,
+    },
 }
 
 impl LayerPart {
@@ -163,11 +168,23 @@ impl LayerPart {
         match self {
             Self::Scene { scene, .. } => &scene.paint_operations,
             Self::Row { operations, .. } => operations,
+            Self::MovingRow { row, .. } => &row.0,
+        }
+    }
+
+    /// The animations the sprites of [`Self::operations`] name.
+    pub(crate) fn animations(&self) -> &[SpriteAnimation] {
+        match self {
+            Self::Scene { scene, .. } => &scene.animations,
+            Self::Row { .. } => &[],
+            Self::MovingRow { row, .. } => &row.1,
         }
     }
 
     fn intersects(&self, viewport: &Bounds<ScaledPixels>) -> bool {
-        let (Self::Row { bounds, .. } | Self::Scene { bounds, .. }) = self;
+        let (Self::Row { bounds, .. }
+        | Self::Scene { bounds, .. }
+        | Self::MovingRow { bounds, .. }) = self;
         bounds.is_none_or(|bounds| bounds.intersects(viewport))
     }
 }
@@ -196,11 +213,22 @@ impl LayerContent {
     ) -> Self {
         if parts.len() == 1 {
             let part = parts.next().unwrap();
-            if let LayerPart::Row { bounds, operations } = part {
+            let row = match part {
+                LayerPart::Row { bounds, operations } => {
+                    let operations = std::mem::take(Rc::make_mut(operations));
+                    Some((*bounds, (operations, Vec::new())))
+                }
+                LayerPart::MovingRow { bounds, row } => {
+                    Some((*bounds, std::mem::take(Rc::make_mut(row))))
+                }
+                LayerPart::Scene { .. } => None,
+            };
+            if let Some((bounds, (operations, animations))) = row {
                 let mut scene = Scene::default();
-                scene.paint_operations = std::mem::take(Rc::make_mut(operations));
+                scene.paint_operations = operations;
+                scene.animations = animations;
                 *part = LayerPart::Scene {
-                    bounds: *bounds,
+                    bounds,
                     scene: Rc::new(scene),
                 };
             }
@@ -232,6 +260,16 @@ impl LayerContent {
     #[cfg(test)]
     pub(crate) fn parts(&self) -> &[LayerPart] {
         &self.parts
+    }
+
+    /// The parts that can draw over `bounds`, or all without it.
+    pub(crate) fn parts_over(
+        &self,
+        bounds: Option<Bounds<ScaledPixels>>,
+    ) -> impl Iterator<Item = &LayerPart> {
+        self.parts
+            .iter()
+            .filter(move |part| bounds.is_none_or(|bounds| part.intersects(&bounds)))
     }
 
     /// Whether `self` and `other` are the same content, shared.
@@ -366,7 +404,7 @@ pub(crate) fn move_primitive(primitive: &mut Primitive, delta: Point<ScaledPixel
     move_with_clip(primitive, delta, None);
 }
 
-pub(super) fn insert_clipped(
+pub(crate) fn insert_clipped(
     scene: &mut Scene,
     primitive: &Primitive,
     delta: Point<ScaledPixels>,
@@ -446,7 +484,7 @@ fn move_with_clip(
             mask(&mut sprite.content_mask.bounds);
             translate_transformation(&mut sprite.transformation, delta);
             // It names an animation of the scene it leaves, which in another
-            // scene would be a different one.
+            // scene would be a different one (see `fast::timed_sprites`).
             sprite.animation = crate::scene::SpriteAnimationId::NONE;
         }
         Primitive::SubpixelSprite(sprite) => {
@@ -473,7 +511,10 @@ fn move_with_clip(
 /// `to_device_position_transformed` in the shaders), so for the sprite to
 /// move by `delta` with it, `t` becomes `t + (I − R)·delta`. The unit
 /// transformation stays the unit.
-fn translate_transformation(matrix: &mut TransformationMatrix, delta: Point<ScaledPixels>) {
+pub(crate) fn translate_transformation(
+    matrix: &mut TransformationMatrix,
+    delta: Point<ScaledPixels>,
+) {
     let r = matrix.rotation_scale;
     let (dx, dy) = (delta.x.0, delta.y.0);
     matrix.translation[0] += dx - (r[0][0] * dx + r[0][1] * dy);

@@ -6,9 +6,8 @@ use crate::{
     Rgba, ScaledPixels, TileCoord,
     fast::{
         dependencies::RenderDependencies,
-        layers::{reuse::KeptLayout, scene::LayerContent},
+        layers::{overlay::Overlay, reuse::KeptLayout, scene::LayerContent},
     },
-    scene::Primitive,
 };
 use gpui_util::collections::FxHashMap;
 use std::{ops::Range, rc::Rc};
@@ -60,15 +59,15 @@ pub(crate) struct LayerRecord {
     /// as of the last frame that composited the layer, which either found it
     /// unchanged or rendered the rows shown again for it.
     pub(crate) handing: RenderDependencies,
-    /// Whether the content's overlay cannot be drawn over its tiles: a
-    /// list row drew over the overlay of a row before it. Such content is
-    /// drawn into the frame instead.
+    /// Whether `content` still holds paths or sprites that move, which its
+    /// tiles cannot: they are in a rounded clip, which an overlay does not
+    /// carry. Such content is drawn into the frame instead.
     pub(crate) has_paths: bool,
-    /// The paths the content painted, and what it drew over them, in
-    /// content space, in drawing order: left out of `content`, and drawn
-    /// into the frame over the layer's tiles wherever it is composited
+    /// The paths and moving sprites the content painted, and what it drew
+    /// over them, in content space, in drawing order: left out of `content`,
+    /// and drawn into the frame over the layer's tiles wherever it is composited
     /// (`fast::layers::overlay`).
-    pub(crate) overlay: Rc<[Primitive]>,
+    pub(crate) overlay: Rc<Overlay>,
     /// How the views drawn inside the content were laid out when it was
     /// painted, by the views' ids: a frame that composites the layer lays
     /// them out again from these instead of rendering them (spec §6.3).
