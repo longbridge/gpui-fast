@@ -312,15 +312,6 @@ fn remove_node(taffy: &mut TaffyTree<NodeContext>, id: LayoutId) {
     taffy.remove(id.into()).expect(EXPECT_MESSAGE);
 }
 
-/// A node kept from one frame to the next, alongside enough of the request
-/// that produced it to tell whether this frame can leave it alone.
-///
-/// Taffy caches layout results per node and discards that cache for a node and
-/// all of its ancestors whenever the node is dirtied. Every mutating call —
-/// `set_style`, `set_children`, `set_node_context` — dirties unconditionally,
-/// so keeping nodes across frames is worth nothing on its own: the value comes
-/// from *not writing* to them, which is only possible by remembering what the
-/// previous frame asked for and comparing against it first.
 /// Measurement state stored in [`LayoutRetention::measured_pool`] so plain
 /// (non-measured) [`RetainedNode`] entries stay 24 bytes (32 bytes per hash
 /// table slot) without per-node `Box` allocations.
@@ -389,6 +380,15 @@ const LINGERS_FLAG: u32 = 1 << 30;
 const MEASURED_SLOT_MASK: u32 = (1 << 30) - 1;
 const NO_MEASURED_SLOT: u32 = MEASURED_SLOT_MASK;
 
+/// A node kept from one frame to the next, alongside enough of the request
+/// that produced it to tell whether this frame can leave it alone.
+///
+/// Taffy caches layout results per node and discards that cache for a node and
+/// all of its ancestors whenever the node is dirtied. Every mutating call —
+/// `set_style`, `set_children`, `set_node_context` — dirties unconditionally,
+/// so keeping nodes across frames is worth nothing on its own: the value comes
+/// from *not writing* to them, which is only possible by remembering what the
+/// previous frame asked for and comparing against it first.
 struct RetainedNode {
     id: LayoutId,
     /// [`layout_fingerprint`] of the style the node was last asked for. While

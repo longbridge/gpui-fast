@@ -657,6 +657,22 @@ impl App {
     /// view notified since the last frame, which upstream builds again with
     /// everything under it, and which often changes a model it renders and
     /// notifies only itself.
+    pub(crate) fn dependencies_changed(
+        &self,
+        dependencies: &RenderDependencies,
+        inside_notified: bool,
+    ) -> bool {
+        self.entities.access_log.changed_since(
+            &dependencies.entities,
+            dependencies.updates,
+            inside_notified,
+        ) || self
+            .entities
+            .access_log
+            .written_since(&dependencies.entities, &dependencies.writes)
+            || self.globals_or_states_changed(dependencies)
+    }
+
     /// Whether anything in `dependencies` may have changed, ignoring
     /// `ignored_entity`, `ignored_state`, and writes inside `extra_own_writes`,
     /// without cloning or allocating filtered [`RenderDependencies`].
@@ -707,22 +723,6 @@ impl App {
             .states
             .iter()
             .any(|read| Some(read.version.id()) != ignored_state && read.version.get() != read.at)
-    }
-
-    pub(crate) fn dependencies_changed(
-        &self,
-        dependencies: &RenderDependencies,
-        inside_notified: bool,
-    ) -> bool {
-        self.entities.access_log.changed_since(
-            &dependencies.entities,
-            dependencies.updates,
-            inside_notified,
-        ) || self
-            .entities
-            .access_log
-            .written_since(&dependencies.entities, &dependencies.writes)
-            || self.globals_or_states_changed(dependencies)
     }
 
     /// Whether anything in `dependencies`, read by a cached view
