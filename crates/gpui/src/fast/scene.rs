@@ -1017,7 +1017,7 @@ pub(crate) fn replay_flat_layer(
             if let PaintOperation::Primitive(primitive) = operation
                 && !clipped_away.contains(&index)
             {
-                scene.fast_push_painted(primitive, order);
+                scene.fast_push_painted(primitive.clone(), order);
             }
         }
     }

@@ -186,7 +186,9 @@ impl Scene {
             self.paint_operations
                 .push(PaintOperation::Primitive(primitive));
         } else {
-            self.try_insert_primitive(primitive);
+            let index = self.paint_operations.len();
+            let order = crate::fast::beyond_window::bands::order(self, clipped, index);
+            self.fast_push_painted(primitive, order);
         }
     }
 }

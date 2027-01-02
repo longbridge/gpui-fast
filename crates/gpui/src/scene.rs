@@ -71,7 +71,6 @@ pub struct Scene {
     pub(crate) sort_scratch: crate::fast::scene::SortScratch,
     pub(crate) fast_purpose: crate::fast::scene::ScenePurpose,
     pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
-    pub(crate) fast_animated_to: crate::fast::timed_sprites::AnimatedTo,
     pub(crate) fast_quad_pieces: Option<smallvec::SmallVec<[Quad; 5]>>,
     pub layers: crate::fast::layers::scene::SceneLayers,
     pub(crate) fast_popups: crate::fast::beyond_window::bands::ScenePopups,
@@ -101,6 +100,8 @@ impl Scene {
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
     /// sprite's color is taken as its color before the animation's alpha.
+    // fast: out of line, which keeps it off the path of sprites that stand still.
+    #[inline(never)]
     pub(crate) fn insert_animated_sprite(
         &mut self,
         mut sprite: MonochromeSprite,
@@ -236,7 +237,7 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
+    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -249,8 +250,8 @@ impl Scene {
                 self.paint_operations.len(),
             );
             // fast: the painted primitive keeps its draw order too (fast::layers reads it).
-            crate::fast::scene::set_draw_order(&mut primitive, order);
-            self.push_primitive(primitive.clone(), order);
+            self.fast_push_painted(primitive, order);
+            return true;
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
@@ -263,15 +264,24 @@ impl Scene {
     }
 
     /// Pushes a primitive painted at `order` to its batch and the paint operations.
-    pub(crate) fn fast_push_painted(&mut self, primitive: &Primitive, order: DrawOrder) {
-        let mut primitive = primitive.clone();
-        crate::fast::scene::set_draw_order(&mut primitive, order);
-        match &primitive {
-            Primitive::Quad(quad) => self.quads.push(*quad),
-            Primitive::MonochromeSprite(sprite) => self.monochrome_sprites.push(*sprite),
-            Primitive::SubpixelSprite(sprite) => self.subpixel_sprites.push(*sprite),
-            Primitive::PolychromeSprite(sprite) => self.polychrome_sprites.push(*sprite),
-            _ => self.push_primitive(primitive.clone(), order),
+    // Inlined, as every primitive goes through it and a call would copy it once more.
+    #[inline(always)]
+    pub(crate) fn fast_push_painted(&mut self, mut primitive: Primitive, order: DrawOrder) {
+        macro_rules! push {
+            ($batch:ident, $primitive:ident) => {{
+                $primitive.order = order;
+                self.$batch.push(*$primitive);
+            }};
+        }
+        match &mut primitive {
+            Primitive::Quad(quad) => push!(quads, quad),
+            Primitive::MonochromeSprite(sprite) => push!(monochrome_sprites, sprite),
+            Primitive::SubpixelSprite(sprite) => push!(subpixel_sprites, sprite),
+            Primitive::PolychromeSprite(sprite) => push!(polychrome_sprites, sprite),
+            other => {
+                crate::fast::scene::set_draw_order(other, order);
+                self.push_primitive(other.clone(), order);
+            }
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
@@ -369,11 +379,15 @@ impl Scene {
         self.keep_first_painted_native_views();
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
-        if !self.animations.is_empty() {
-            for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
-                if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
-                    animation.sprite_index = index;
-                }
+        // fast: up to the last that moves, as most sprites are glyphs that don't.
+        let mut left = self.animations.len();
+        for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
+            if left == 0 {
+                break;
+            }
+            if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
+                animation.sprite_index = index;
+                left -= 1;
             }
         }
     }

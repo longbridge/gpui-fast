@@ -40,7 +40,7 @@
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, ElementId, EntityId, GlobalElementId,
     Hitbox, HitboxId, PaintIndex, PathHash, Pixels, Point, PrepaintStateIndex, Rgba, ScaledPixels,
-    Scene, Size, TextStyle, Window,
+    Size, TextStyle, Window,
     fast::{
         dependencies::{DependencyRecording, RenderDependencies, StateVersion},
         layers::{
@@ -649,8 +649,12 @@ fn ahead(toward_end: Option<bool>) -> (f32, f32) {
 /// The rows of `needed` that `held` lacks, in runs.
 fn plan(held: &BTreeSet<usize>, needed: Range<usize>) -> RowPlan {
     let mut render: Vec<Range<usize>> = Vec::new();
+    // Gone through along with `needed`, rather than searched for each of it.
+    let mut held = held
+        .range(needed.start..needed.end.max(needed.start))
+        .peekable();
     for row in needed {
-        if !held.contains(&row) {
+        if held.next_if_eq(&&row).is_none() {
             match render.last_mut() {
                 Some(run) if run.end == row => run.end = row + 1,
                 _ => render.push(row..row + 1),
@@ -1340,6 +1344,24 @@ pub(crate) fn held_row_view(window: &Window, id: &GlobalElementId, view: EntityI
     })
 }
 
+/// Those of `rows` at `indices`, in ascending order, found by going through
+/// the rows once rather than searching for each.
+fn rows_at<'a, T>(
+    rows: &'a mut BTreeMap<usize, T>,
+    indices: &'a [usize],
+) -> impl Iterator<Item = (&'a usize, &'a mut T)> {
+    debug_assert!(indices.is_sorted());
+    let span = match (indices.first(), indices.last()) {
+        (Some(first), Some(last)) => *first..*last + 1,
+        _ => 0..0,
+    };
+    let mut indices = indices.iter().peekable();
+    rows.range_mut(span).filter(move |(ix, _)| {
+        while indices.next_if(|next| next < ix).is_some() {}
+        indices.next_if_eq(ix).is_some()
+    })
+}
+
 /// Carries into the frame being drawn the prepaint records of `carried`,
 /// rows the layer of the list `id` keeps this frame, where prepainting them
 /// would add them, their hitboxes moved by the scroll since each was painted.
@@ -1374,10 +1396,7 @@ fn carry_prepaint_rows(window: &mut Window, id: &GlobalElementId, carried: &[usi
             );
         }
     }
-    for ix in carried {
-        let Some(row) = rows.get_mut(ix) else {
-            continue;
-        };
+    for (ix, row) in rows_at(&mut rows, carried) {
         let delta = row.delta(translation, scale_factor);
         let element_states = !row.dropped && !leaving.contains(ix);
         window.keep_retained_layout(&row.layout_keys);
@@ -1436,10 +1455,7 @@ fn carry_paint_rows(window: &mut Window, id: &GlobalElementId) {
     let (translation, viewport) = (frame.translation, frame.viewport);
     let last_translation = layer.rows.last_translation;
     let mut rows = mem::take(&mut layer.rows.rows);
-    for ix in &carried {
-        let Some(row) = rows.get_mut(ix) else {
-            continue;
-        };
+    for (ix, row) in rows_at(&mut rows, &carried) {
         let delta = row.delta(translation, scale_factor);
         // The rendered frame holds the row's debug bounds where it showed.
         let scrolled = last_translation.map_or(delta, |last| delta - row.delta(last, scale_factor));
@@ -1465,7 +1481,7 @@ fn marker(id: &GlobalElementId, frame: &RowsFrame) -> Painting {
         id: id.clone(),
         viewport: frame.viewport,
         painted_region: frame.painted_region,
-        scene: Scene::default(),
+        scene: None,
         scroll_offset: frame.scroll_offset,
         translation: frame.translation,
         prepaint_range: frame.prepaint_start.clone()..frame.prepaint_start.clone(),
@@ -2991,11 +3007,12 @@ pub(crate) fn begin_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Gl
         spans: Vec::new(),
     };
     if has_rows {
-        marker.scene.fast_purpose = crate::fast::scene::ScenePurpose::RowRecording;
+        let scene = marker.scene.get_or_insert_default();
+        scene.fast_purpose = crate::fast::scene::ScenePurpose::RowRecording;
         window
             .content_mask_stack
             .push(ContentMask { bounds: region });
-        mem::swap(&mut window.next_frame.scene, &mut marker.scene);
+        mem::swap(&mut window.next_frame.scene, scene);
         state.recording = Some(cx.begin_recording_dependencies());
         state.reads_start = reads_len();
     }
@@ -3154,7 +3171,10 @@ fn note_suspect(row: &mut Row, ix: usize, rerendered: bool, frame: &RowsFrame) {
 
 fn swap_scenes(window: &mut Window) {
     let painting = window.fast_layers.painting.as_mut().unwrap();
-    mem::swap(&mut window.next_frame.scene, &mut painting.scene);
+    mem::swap(
+        &mut window.next_frame.scene,
+        painting.scene.get_or_insert_default(),
+    );
 }
 
 fn set_current_row(window: &mut Window, id: &GlobalElementId, row: Option<usize>) {
@@ -3194,8 +3214,10 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         0
     };
     let animations = match &mut window.fast_layers.painting {
-        Some(painting) => mem::take(&mut painting.scene.animations),
-        None => Vec::new(),
+        Some(Painting {
+            scene: Some(scene), ..
+        }) => mem::take(&mut scene.animations),
+        _ => Vec::new(),
     };
     window.fast_layers.painting = None;
     if frame.slots.is_empty() {
@@ -3529,8 +3551,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         views,
         handing,
         has_paths: false,
-        overlay: Rc::from([]),
-        overlay_animations: Vec::new(),
+        overlay: Rc::default(),
         view_layouts: Rc::default(),
         a11y: None,
     });
@@ -3601,5 +3622,41 @@ fn clear_rows(window: &mut Window, id: &GlobalElementId, frame: &RowsFrame) {
     if let Some(layer) = window.fast_layers.layers.get_mut(id) {
         layer.rows.clear();
         layer.rows.visible = Some((frame_number, frame.visible.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{plan, rows_at};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn going_through_rows_once_finds_those_that_searching_for_each_does() {
+        for held in 0_u32..1 << 6 {
+            for wanted in 0_u32..1 << 6 {
+                let of = |bits: u32| (0..6_usize).filter(move |ix| bits & (1 << ix) != 0);
+                let mut rows: BTreeMap<usize, usize> = of(held).map(|ix| (ix, ix * 10)).collect();
+                let wanted: Vec<usize> = of(wanted).collect();
+                let searched: Vec<(usize, usize)> = wanted
+                    .iter()
+                    .filter_map(|ix| Some((*ix, *rows.get(ix)?)))
+                    .collect();
+                let found: Vec<(usize, usize)> = rows_at(&mut rows, &wanted)
+                    .map(|(ix, row)| (*ix, *row))
+                    .collect();
+                assert_eq!(found, searched);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn a_plan_renders_the_rows_needed_that_are_not_held() {
+        let held = BTreeSet::from([1, 2, 5, 9]);
+        assert_eq!(plan(&held, 0..8).render, [0..1, 3..5, 6..8]);
+        assert!(plan(&held, 1..3).render.is_empty());
+        assert_eq!(plan(&held, 20..22).render, [20..22]);
+        assert!(plan(&held, 4..4).render.is_empty());
+        assert!(plan(&held, 6..4).render.is_empty());
     }
 }

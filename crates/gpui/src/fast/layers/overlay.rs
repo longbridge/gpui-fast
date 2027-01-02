@@ -25,7 +25,7 @@
 //! pixels the window holds after the primitives they were rasterized from,
 //! and the overlay is drawn over them by the frame's own pipelines.
 
-use std::{mem, rc::Rc};
+use std::{mem, ops::Deref, rc::Rc};
 
 use crate::{
     Bounds, ScaledPixels, Scene,
@@ -36,6 +36,22 @@ use crate::{
     point,
     scene::{PaintOperation, Primitive, SpriteAnimation},
 };
+
+/// What a layer draws over its tiles, in drawing order, and the animations
+/// its sprites name.
+#[derive(Default)]
+pub(crate) struct Overlay {
+    primitives: Box<[Primitive]>,
+    pub(crate) animations: Vec<SpriteAnimation>,
+}
+
+impl Deref for Overlay {
+    type Target = [Primitive];
+
+    fn deref(&self) -> &[Primitive] {
+        &self.primitives
+    }
+}
 
 /// Where `primitive` can change pixels: its visible bounds, and for a path
 /// the pixels around them its antialiased edge reaches.
@@ -140,11 +156,10 @@ impl Clone for PaintOperation {
 }
 
 /// `content`, a layer's finished content scene, split into the finished
-/// scene its tiles are rasterized from, its overlay (see [`split`]) and the
-/// animations the overlay's sprites name.
-pub(crate) fn lift(mut content: Scene) -> (Scene, Rc<[Primitive]>, Vec<SpriteAnimation>) {
+/// scene its tiles are rasterized from and its overlay (see [`split`]).
+pub(crate) fn lift(mut content: Scene) -> (Scene, Rc<Overlay>) {
     let Some((in_overlay, overlay)) = split(&content.paint_operations, &content.animations) else {
-        return (content, Rc::from([]), Vec::new());
+        return (content, Rc::default());
     };
     let operations = mem::take(&mut content.paint_operations);
     let animations = mem::take(&mut content.animations);
@@ -165,5 +180,9 @@ pub(crate) fn lift(mut content: Scene) -> (Scene, Rc<[Primitive]>, Vec<SpriteAni
         }
     }
     rest.finish();
-    (rest, overlay.into(), animations)
+    let overlay = Overlay {
+        primitives: overlay.into(),
+        animations,
+    };
+    (rest, Rc::new(overlay))
 }

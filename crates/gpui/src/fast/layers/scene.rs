@@ -143,8 +143,6 @@ impl LayerFrame {
 #[derive(Clone, Default)]
 pub struct LayerContent {
     parts: Rc<[LayerPart]>,
-    /// Whether a part holds sprites that move by a timed transformation.
-    animated: bool,
 }
 
 /// A part of a layer's content.
@@ -200,7 +198,6 @@ impl From<Scene> for LayerContent {
 impl From<Rc<Scene>> for LayerContent {
     fn from(scene: Rc<Scene>) -> Self {
         LayerContent {
-            animated: !scene.animations.is_empty(),
             parts: Rc::new([LayerPart::Scene {
                 bounds: None,
                 scene,
@@ -236,18 +233,12 @@ impl LayerContent {
                 };
             }
             return Self {
-                animated: !part.animations().is_empty(),
                 parts: Rc::new([part.clone()]),
             };
         }
-        let mut animated = false;
-        let parts = parts
-            .map(|part| {
-                animated |= !part.animations().is_empty();
-                part.clone()
-            })
-            .collect();
-        Self { parts, animated }
+        Self {
+            parts: parts.map(|part| part.clone()).collect(),
+        }
     }
 
     /// The content's scene, when it is one part, as a `div`'s is.
@@ -269,10 +260,6 @@ impl LayerContent {
     #[cfg(test)]
     pub(crate) fn parts(&self) -> &[LayerPart] {
         &self.parts
-    }
-
-    pub(crate) fn is_animated(&self) -> bool {
-        self.animated
     }
 
     /// The parts that can draw over `bounds`, or all without it.
@@ -417,17 +404,6 @@ pub(crate) fn move_primitive(primitive: &mut Primitive, delta: Point<ScaledPixel
     move_with_clip(primitive, delta, None);
 }
 
-/// `primitive` moved by `delta` and clipped to `viewports`.
-pub(crate) fn translate_clipped(
-    primitive: &Primitive,
-    delta: Point<ScaledPixels>,
-    viewports: &super::paint::Viewports,
-) -> Primitive {
-    let mut primitive = primitive.clone();
-    move_with_clip(&mut primitive, delta, Some(viewports));
-    primitive
-}
-
 pub(crate) fn insert_clipped(
     scene: &mut Scene,
     primitive: &Primitive,
@@ -463,7 +439,9 @@ pub(crate) fn insert_clipped(
         Primitive::PolychromeSprite(p) if visible(p.bounds).is_none() => {}
         Primitive::Underline(p) if visible(p.bounds).is_none() => {}
         _ => {
-            scene.insert_primitive(translate_clipped(primitive, delta, viewports));
+            let mut moved = primitive.clone();
+            move_with_clip(&mut moved, delta, Some(viewports));
+            scene.insert_primitive(moved);
         }
     }
 }
@@ -533,7 +511,10 @@ fn move_with_clip(
 /// `to_device_position_transformed` in the shaders), so for the sprite to
 /// move by `delta` with it, `t` becomes `t + (I − R)·delta`. The unit
 /// transformation stays the unit.
-fn translate_transformation(matrix: &mut TransformationMatrix, delta: Point<ScaledPixels>) {
+pub(crate) fn translate_transformation(
+    matrix: &mut TransformationMatrix,
+    delta: Point<ScaledPixels>,
+) {
     let r = matrix.rotation_scale;
     let (dx, dy) = (delta.x.0, delta.y.0);
     matrix.translation[0] += dx - (r[0][0] * dx + r[0][1] * dy);

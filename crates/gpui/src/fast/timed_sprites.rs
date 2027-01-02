@@ -18,14 +18,28 @@ use crate::{
 };
 
 /// The time on the animation clock a scene's animated sprites were last moved
-/// to.
+/// to, in microseconds, the low 16 bits first.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct AnimatedTo(Duration);
+pub(crate) struct AnimatedTo([u16; 3]);
+
+impl AnimatedTo {
+    fn new(elapsed: Duration) -> Self {
+        let micros = elapsed.as_micros() as u64;
+        Self([micros as u16, (micros >> 16) as u16, (micros >> 32) as u16])
+    }
+
+    fn elapsed(self) -> Duration {
+        let [low, middle, high] = self.0.map(u64::from);
+        Duration::from_micros(low | middle << 16 | high << 32)
+    }
+}
 
 /// Notes that the animations of `scene` were advanced to `elapsed`, and
 /// advances those of its clip groups.
 pub(crate) fn advance(scene: &mut Scene, elapsed: Duration) {
-    scene.fast_animated_to = AnimatedTo(elapsed);
+    if !scene.animations.is_empty() {
+        scene.fast_rounded_clip.animated_to = AnimatedTo::new(elapsed);
+    }
     crate::fast::rounded_clip_scene::advance_animations(scene, elapsed);
 }
 
@@ -40,23 +54,34 @@ fn animation_of<'a>(
     }
 }
 
-/// The first sprite in `operations`, painted in a scene with `animations`,
-/// that moves, with the operations before and after it.
-pub(crate) fn next_moving<'a>(
+/// The operations before the first sprite in `operations`, painted in a scene
+/// with `animations`, that moves, and if there is one, the sprite, its
+/// animation and the operations after it.
+#[inline]
+pub(crate) fn split_at_moving<'a>(
     operations: &'a [PaintOperation],
-    animations: &[SpriteAnimation],
-) -> Option<(&'a [PaintOperation], &'a Primitive, &'a [PaintOperation])> {
+    animations: &'a [SpriteAnimation],
+) -> (&'a [PaintOperation], Option<Moving<'a>>) {
     if animations.is_empty() {
-        return None;
+        return (operations, None);
     }
-    operations.iter().enumerate().find_map(|(ix, operation)| {
-        let PaintOperation::Primitive(primitive) = operation else {
-            return None;
-        };
-        animation_of(primitive, animations)?;
-        Some((&operations[..ix], primitive, &operations[ix + 1..]))
-    })
+    for (ix, operation) in operations.iter().enumerate() {
+        if let PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) = operation
+            && let Some(animation) = animations.get(sprite.animation.0 as usize)
+        {
+            let after = &operations[ix + 1..];
+            return (&operations[..ix], Some((sprite, animation, after)));
+        }
+    }
+    (operations, None)
 }
+
+/// A sprite that moves, its animation, and the operations after it.
+type Moving<'a> = (
+    &'a MonochromeSprite,
+    &'a SpriteAnimation,
+    &'a [PaintOperation],
+);
 
 /// `animation` for its sprite moved by `delta`.
 fn moved(animation: &SpriteAnimation, delta: Point<ScaledPixels>) -> SpriteAnimation {
@@ -96,11 +121,31 @@ pub(crate) fn insert_clipped(
     delta: Point<ScaledPixels>,
     viewports: &Viewports,
 ) {
-    let Some(animation) = animation_of(primitive, animations) else {
-        return layer_scene::insert_clipped(scene, primitive, delta, viewports);
-    };
-    let clipped = layer_scene::translate_clipped(primitive, delta, viewports);
-    insert(scene, clipped, Some(moved(animation, delta)));
+    match primitive {
+        Primitive::MonochromeSprite(sprite)
+            if let Some(animation) = animations.get(sprite.animation.0 as usize) =>
+        {
+            insert_sprite_clipped(scene, sprite, animation, delta, viewports)
+        }
+        _ => layer_scene::insert_clipped(scene, primitive, delta, viewports),
+    }
+}
+
+/// [`insert_clipped`] for a sprite that moves by `animation`.
+pub(crate) fn insert_sprite_clipped(
+    scene: &mut Scene,
+    sprite: &MonochromeSprite,
+    animation: &SpriteAnimation,
+    delta: Point<ScaledPixels>,
+    viewports: &Viewports,
+) {
+    let mut sprite = *sprite;
+    let mask = &mut sprite.content_mask.bounds;
+    sprite.bounds.origin += delta;
+    mask.origin += delta;
+    *mask = mask.intersect(&viewports.snapped);
+    layer_scene::translate_transformation(&mut sprite.transformation, delta);
+    scene.insert_animated_sprite(sprite, moved(animation, delta));
 }
 
 /// The animations of the sprites in `operations`, a list row's painted in a
@@ -220,6 +265,8 @@ fn sprite_reach(sprite: &MonochromeSprite, animation: &SpriteAnimation) -> Bound
 /// whether it was kept rather than clipped away. All it can reach as it moves
 /// decides that, and its place in the drawing order, so that it is there when
 /// it moves into view and stays under what is painted over it.
+// Inlined, as a call would copy the sprite once more.
+#[inline(always)]
 pub(crate) fn try_insert(
     scene: &mut Scene,
     mut sprite: MonochromeSprite,
@@ -257,7 +304,9 @@ pub(crate) fn insert_posed(
     if let Primitive::MonochromeSprite(mut sprite) =
         layer_scene::translate_primitive(primitive, delta)
     {
-        let pose = animation.transformation.at(source.fast_animated_to.0);
+        let pose = animation
+            .transformation
+            .at(source.fast_rounded_clip.animated_to.elapsed());
         sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
         sprite.color = sprite.color.opacity(pose.alpha_factor());
         try_insert(scene, sprite, &animation);

@@ -6,9 +6,8 @@ use crate::{
     Rgba, ScaledPixels, TileCoord,
     fast::{
         dependencies::RenderDependencies,
-        layers::{reuse::KeptLayout, scene::LayerContent},
+        layers::{overlay::Overlay, reuse::KeptLayout, scene::LayerContent},
     },
-    scene::{Primitive, SpriteAnimation},
 };
 use gpui_util::collections::FxHashMap;
 use std::{ops::Range, rc::Rc};
@@ -68,9 +67,7 @@ pub(crate) struct LayerRecord {
     /// over them, in content space, in drawing order: left out of `content`,
     /// and drawn into the frame over the layer's tiles wherever it is composited
     /// (`fast::layers::overlay`).
-    pub(crate) overlay: Rc<[Primitive]>,
-    /// The animations the sprites of `overlay` name.
-    pub(crate) overlay_animations: Vec<SpriteAnimation>,
+    pub(crate) overlay: Rc<Overlay>,
     /// How the views drawn inside the content were laid out when it was
     /// painted, by the views' ids: a frame that composites the layer lays
     /// them out again from these instead of rendering them (spec §6.3).

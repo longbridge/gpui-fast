@@ -52,8 +52,9 @@ pub(crate) struct Painting {
     /// the overscan around it, within the content.
     pub(crate) painted_region: Bounds<Pixels>,
     /// While the content paints, the frame's scene, swapped out for the
-    /// layer's; otherwise the layer's scene, in window space.
-    pub(crate) scene: Scene,
+    /// layer's; otherwise the layer's scene, in window space. None for a list
+    /// with no rows to paint, and boxed, as a list moves this on every frame.
+    pub(crate) scene: Option<Box<Scene>>,
     /// The offset the content is painted at, snapped.
     pub(crate) scroll_offset: Point<Pixels>,
     /// The layer's translation, `scroll_offset` in whole device pixels.
@@ -257,7 +258,7 @@ fn begin_scrolling_children(
                 id: id.clone(),
                 viewport,
                 painted_region,
-                scene: Scene::default(),
+                scene: None,
                 scroll_offset,
                 translation: translation(window, scroll_offset),
                 prepaint_range: start.clone()..start,
@@ -639,9 +640,15 @@ fn insert_overlay(
     translation: Point<ScaledPixels>,
     viewports: Viewports,
 ) {
-    let animations = &record.overlay_animations;
-    for primitive in &*record.overlay {
-        timed_sprites::insert_clipped(scene, primitive, animations, translation, &viewports);
+    let overlay = &record.overlay;
+    for primitive in overlay.iter() {
+        timed_sprites::insert_clipped(
+            scene,
+            primitive,
+            &overlay.animations,
+            translation,
+            &viewports,
+        );
     }
 }
 
@@ -651,7 +658,7 @@ fn insert_overlay(
 /// `Window::paint_path` takes it, for paths.
 #[derive(Clone, Copy)]
 pub(crate) struct Viewports {
-    pub(super) snapped: Bounds<ScaledPixels>,
+    pub(crate) snapped: Bounds<ScaledPixels>,
     pub(super) exact: Bounds<ScaledPixels>,
 }
 
@@ -830,38 +837,33 @@ pub(crate) fn draw_into_frame(
 ) {
     let viewports = viewports(window);
     let scene = &mut window.next_frame.scene;
-    // Each kind of content draws through a loop of its own, which keeps the
-    // one without sprites that move inlined here.
-    if content.is_animated() {
-        for part in content.parts_over(over) {
-            let (mut rest, animations) = (part.operations(), part.animations());
-            // What is drawn between the sprites that move is drawn as content
-            // without any is.
-            while let Some((still, moving, after)) = timed_sprites::next_moving(rest, animations) {
-                draw_operations(scene, still, delta, &viewports);
-                timed_sprites::insert_clipped(scene, moving, animations, delta, &viewports);
-                rest = after;
-            }
-            draw_operations(scene, rest, delta, &viewports);
+    for part in content.parts_over(over) {
+        let (mut rest, animations) = (part.operations(), part.animations());
+        loop {
+            let (still, moving) = timed_sprites::split_at_moving(rest, animations);
+            // Called only here, which keeps it inlined in the loop.
+            draw_operations(scene, still, delta, &viewports);
+            let Some((sprite, animation, after)) = moving else {
+                break;
+            };
+            timed_sprites::insert_sprite_clipped(scene, sprite, animation, delta, &viewports);
+            rest = after;
         }
-    } else if let Some(bounds) = over {
-        draw_operations(scene, content.operations_over(bounds), delta, &viewports);
-    } else {
-        draw_operations(scene, content.operations(), delta, &viewports);
     }
 }
 
 /// Draws `operations`, none of them a sprite that moves, into `scene`.
-fn draw_operations<'a>(
+#[inline]
+fn draw_operations(
     scene: &mut Scene,
-    operations: impl IntoIterator<Item = &'a PaintOperation>,
+    operations: &[PaintOperation],
     delta: Point<ScaledPixels>,
     viewports: &Viewports,
 ) {
     let viewport = viewports.snapped;
     // A split quad's pieces are inserted together, as they were painted.
     let mut quads = crate::fast::scene::QuadRun::default();
-    let mut operations = operations.into_iter().peekable();
+    let mut operations = operations.iter().peekable();
     while let Some(operation) = operations.next() {
         if let PaintOperation::Primitive(Primitive::Quad(quad)) = operation {
             let mut quad = *quad;
@@ -912,7 +914,10 @@ fn repaint(
     window.content_mask_stack.push(ContentMask {
         bounds: painting.painted_region,
     });
-    mem::swap(&mut window.next_frame.scene, &mut painting.scene);
+    mem::swap(
+        &mut window.next_frame.scene,
+        painting.scene.get_or_insert_default(),
+    );
     let paint_start = window.paint_index();
     window.take_hover_reads();
     let hovers_start = window.retained_state.hover_dependencies.len();
@@ -930,7 +935,10 @@ fn repaint(
     window.take_hover_reads();
     let hovers: Rc<[_]> = window.retained_state.hover_dependencies[hovers_start..].into();
     let paint_end = window.paint_index();
-    mem::swap(&mut window.next_frame.scene, &mut painting.scene);
+    mem::swap(
+        &mut window.next_frame.scene,
+        painting.scene.get_or_insert_default(),
+    );
     window.content_mask_stack.pop();
 
     let scale_factor = window.scale_factor();
@@ -939,13 +947,13 @@ fn repaint(
         ScaledPixels(-translation.x.0),
         ScaledPixels(-translation.y.0),
     );
-    let content = translated_scene(&painting.scene, to_content);
+    let content = translated_scene(painting.scene.get_or_insert_default(), to_content);
     let region = painting.painted_region.scale(scale_factor);
     let region = Bounds {
         origin: region.origin + to_content,
         size: region.size,
     };
-    let (content, overlay, overlay_animations) = crate::fast::layers::overlay::lift(content);
+    let (content, overlay) = crate::fast::layers::overlay::lift(content);
     let has_paths = !content.animations.is_empty()
         || content
             .paint_operations
@@ -993,7 +1001,6 @@ fn repaint(
         handing: RenderDependencies::default(),
         has_paths,
         overlay,
-        overlay_animations,
         view_layouts: Rc::new(mem::take(&mut painting.view_layouts)),
         a11y: painting.a11y.take(),
     });
